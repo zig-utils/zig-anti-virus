@@ -114,6 +114,33 @@ pub fn walk(w: *Walker, src: Source) Error!void {
     }
     const listed = files[0..n];
 
+    // .cdb signatures see the file list, in table order, before any folder is decoded:
+    // libclamav checks it whatever the folder's method, a decoder it cannot set up, or files
+    // that overlap, and files continued from or into another cabinet too. A file naming a
+    // folder the cabinet does not have is left out, and is not counted (black-box, cdb.case).
+    // The stored name (backslashes kept), no size in the container, and the position from 0.
+    if (w.options.cdb) |hook| {
+        var name_buf: [max_name]u8 = undefined;
+        var raw_buf: [max_name]u8 = undefined;
+        var position: u32 = 0;
+        for (listed) |f| {
+            if (w.halt != null) return error.Halted;
+            if (f.folder < 0xFFFD and f.folder >= folders.len) continue;
+            defer position += 1;
+            w.path.push(readName(w, src, f, &name_buf));
+            defer w.path.pop();
+            hook.check(w, .{
+                .container_type = .mscab,
+                .container_size = src.len().?,
+                .name = rawName(w, src, f, &raw_buf),
+                .size_in_container = 0,
+                .size_real = f.size,
+                .encrypted = false,
+                .position = position,
+            });
+        }
+    }
+
     // Files grouped by folder, in offset order (stable, so equal ranges keep table order).
     const order = w.alloc(u32, listed.len) orelse return;
     defer w.free(order);
@@ -216,19 +243,6 @@ fn scanFolder(w: *Walker, src: Source, folder: Folder, data_reserve: u8, files: 
             reported_overlap.* = true;
             continue;
         }
-        if (w.options.cdb) |hook| {
-            w.path.push(name);
-            defer w.path.pop();
-            hook.check(w, .{
-                .container_type = .mscab,
-                .container_size = src.len().?,
-                .name = name,
-                .size_in_container = f.size,
-                .size_real = f.size,
-                .encrypted = false,
-                .position = idx + 1,
-            });
-        }
         // Skip what lies between the previous file and this one.
         fr.interface.discardAll64(f.off - cursor) catch |e| return fr.finish(e);
         cursor = f.off;
@@ -247,6 +261,12 @@ fn scanFolder(w: *Walker, src: Source, folder: Folder, data_reserve: u8, files: 
         cursor += f.size;
     }
     fr.finish(null) catch {};
+}
+
+fn rawName(w: *Walker, src: Source, f: File, buf: *[max_name]u8) []const u8 {
+    const name = buf[0..@min(f.name_len, max_name)];
+    src.readAllAt(w.io, f.name_off, name) catch return "?";
+    return name;
 }
 
 fn readName(w: *Walker, src: Source, f: File, buf: *[max_name]u8) []const u8 {

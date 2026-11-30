@@ -129,7 +129,6 @@ const TreeWalker = struct {
     sector_at: ?u64 = null,
     reported_depth: bool = false,
     reported_dag: bool = false,
-    position: u32 = 0,
 
     fn walkTree(t: *TreeWalker, tree: Tree) Error!void {
         const w = t.w;
@@ -179,6 +178,22 @@ const TreeWalker = struct {
             const size = le32(rec[10..]);
             const name = recordName(rec, id, tree.joliet, &name_buf);
             const parent_len = f.path_len;
+            if (w.options.cdb) |hook| {
+                // libclamav checks every record as it lists it, directories too, by its own
+                // name (Joliet, or the primary identifier: no Rock Ridge name), with position 0
+                // (black-box, cdb.case).
+                w.path.push(name);
+                defer w.path.pop();
+                hook.check(w, .{
+                    .container_type = .iso9660,
+                    .container_size = t.total,
+                    .name = if (tree.joliet) name else plainName(id),
+                    .size_in_container = size,
+                    .size_real = size,
+                    .encrypted = false,
+                    .position = 0,
+                });
+            }
             if (flags & 2 != 0) {
                 if (depth >= max_depth) {
                     if (!t.reported_depth) w.notice(.malformed, "iso9660: directory tree deeper than 32 levels");
@@ -221,20 +236,6 @@ const TreeWalker = struct {
         const w = t.w;
         _ = multi_extent; // each extent of a multi-extent file is its own slice, under the same name
         const off = @as(u64, lba) * t.block;
-        t.position +|= 1;
-        if (w.options.cdb) |hook| {
-            w.path.push(name);
-            defer w.path.pop();
-            hook.check(w, .{
-                .container_type = .iso9660,
-                .container_size = t.total,
-                .name = name,
-                .size_in_container = size,
-                .size_real = size,
-                .encrypted = false,
-                .position = t.position,
-            });
-        }
         if (off >= t.total) {
             w.path.push(name);
             defer w.path.pop();
@@ -272,6 +273,11 @@ fn recordName(rec: []const u8, id: []const u8, joliet: bool, out: []u8) []const 
         return out[0..n];
     }
     if (rockRidgeName(rec, id.len, out)) |nm| return nm;
+    return plainName(id);
+}
+
+/// A primary volume identifier without its version (";1") and a trailing '.'.
+fn plainName(id: []const u8) []const u8 {
     var name = id;
     if (std.mem.lastIndexOfScalar(u8, name, ';')) |semi| name = name[0..semi];
     if (name.len > 1 and name[name.len - 1] == '.') name = name[0 .. name.len - 1];

@@ -120,7 +120,7 @@ fn walkMessage(w: *Walker, src: Source) Error!void {
     const state = w.scratch.allocator().create(State) catch return w.limit(.memory);
     const hdr = w.alloc(u8, 64 * 1024) orelse return;
     const block = w.alloc(u8, container.block_len) orelse return;
-    state.* = .{ .w = w, .collector = .init(w), .walker = undefined };
+    state.* = .{ .w = w, .collector = .init(w), .walker = undefined, .size = total };
     defer state.collector.deinit();
     // The walker's nesting counts against the recursion limit like any other container level.
     const room = w.tracker.limits.max_recursion -| w.tracker.depth;
@@ -146,6 +146,9 @@ const State = struct {
     leaf: ?*const mime.Part = null,
     halted: bool = false,
     name_buf: [256]u8 = undefined,
+    cdb_buf: [256]u8 = undefined,
+    /// The message's size, for `.cdb` ContainerSize.
+    size: u64,
 
     pub fn onEvent(s: *State, event: mime.Event) mime.Sink.Error!void {
         switch (event) {
@@ -172,6 +175,7 @@ const State = struct {
                 if (s.leaf != e.part) return;
                 s.leaf = null;
                 const name = s.leafName(e.part);
+                if (s.w.options.cdb) |hook| s.checkCdb(hook, e.part, name);
                 s.collector.emit(name, .member) catch {
                     s.halted = true;
                     return error.Aborted;
@@ -198,6 +202,39 @@ const State = struct {
             out.print("{d}", .{idx}) catch break;
         }
         return out.buffered();
+    }
+
+    /// Check the part against `.cdb` signatures as libclamav 1.5.4 does (black-box, cdb.case):
+    /// under its Content-Disposition filename or Content-Type name with every byte but letters,
+    /// digits and '.' made '_' (no directories are stripped); an unnamed part is "attachment",
+    /// or "mixedtextportion" when it is text other than unencoded text/plain; the body of a
+    /// single-part message without a name is not checked. Both sizes are the decoded size, the
+    /// position is 0 and nothing is encrypted.
+    fn checkCdb(s: *State, hook: *const container.CdbHook, p: *const mime.Part, path_name: []const u8) void {
+        const named: ?[]const u8 = if (p.filename orelse p.name) |f| (if (f.len > 0) f else null) else null;
+        const name: []const u8 = if (named) |f| blk: {
+            const n = @min(f.len, s.cdb_buf.len);
+            for (f[0..n], s.cdb_buf[0..n]) |c, *o| o.* = if (std.ascii.isAlphanumeric(c) or c == '.') c else '_';
+            break :blk s.cdb_buf[0..n];
+        } else if (p.path.len == 0)
+            return
+        else if (std.ascii.eqlIgnoreCase(p.content_type.media_type, "text") and
+            !(std.ascii.eqlIgnoreCase(p.content_type.media_subtype, "plain") and p.encoding != .base64 and p.encoding != .quoted_printable))
+            "mixedtextportion"
+        else
+            "attachment";
+        const size = s.collector.size();
+        s.w.path.push(path_name);
+        defer s.w.path.pop();
+        hook.check(s.w, .{
+            .container_type = .mail,
+            .container_size = s.size,
+            .name = name,
+            .size_in_container = size,
+            .size_real = size,
+            .encrypted = false,
+            .position = 0,
+        });
     }
 
     fn stopped(s: *State) Error {

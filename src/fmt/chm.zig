@@ -9,6 +9,8 @@
 //! reported as `overlap` and skipped, so work is bounded by the section's size. Internal
 //! "::DataSpace" entries are not scanned as members (their bytes are part of the file's own raw
 //! scan). Directory chunks, entry counts and every offset and length are bounded by the file.
+//! Members are not checked against `.cdb` signatures: libclamav 1.5.4 checks none in a CHM
+//! (black-box, tests/differential/cases/cdb.case).
 const std = @import("std");
 const Io = std.Io;
 const container = @import("../engine/container.zig");
@@ -106,11 +108,9 @@ pub fn walk(w: *Walker, src: Source) Error!void {
 
     // Section 0 members.
     var name_buf: [max_name]u8 = undefined;
-    var position: u32 = 0;
     for (entries[0..n]) |e| {
         if (w.halt != null) return error.Halted;
         if (e.section != 0) continue;
-        position +|= 1;
         const name = readName(w, src, e, &name_buf);
         const at = content_off +| e.off;
         if (at >= total) {
@@ -125,7 +125,6 @@ pub fn walk(w: *Walker, src: Source) Error!void {
             w.notice(.malformed, "chm: file runs past the end");
             w.path.pop();
         }
-        checkCdb(w, src, name, e, position);
         try w.child(name, src.slice(at, avail) catch unreachable, .member);
     }
 
@@ -142,7 +141,7 @@ pub fn walk(w: *Walker, src: Source) Error!void {
     if (!any1) return;
     const ctl = control orelse return w.notice(.malformed, "chm: compressed files without control data");
     const cnt = content orelse return w.notice(.malformed, "chm: compressed files without content");
-    try section1(w, src, content_off, ctl, cnt, reset_table, entries[0..n], &position);
+    try section1(w, src, content_off, ctl, cnt, reset_table, entries[0..n]);
 }
 
 fn readName(w: *Walker, src: Source, e: Entry, buf: *[max_name]u8) []const u8 {
@@ -150,21 +149,6 @@ fn readName(w: *Walker, src: Source, e: Entry, buf: *[max_name]u8) []const u8 {
     src.readAllAt(w.io, e.name_off, name) catch return "?";
     // Names are absolute ("/index.html"); the member path drops the leading slash.
     return if (name.len > 1 and name[0] == '/') name[1..] else name;
-}
-
-fn checkCdb(w: *Walker, src: Source, name: []const u8, e: Entry, position: u32) void {
-    const hook = w.options.cdb orelse return;
-    w.path.push(name);
-    defer w.path.pop();
-    hook.check(w, .{
-        .container_type = .mschm,
-        .container_size = src.len().?,
-        .name = name,
-        .size_in_container = e.len,
-        .size_real = e.len,
-        .encrypted = false,
-        .position = position,
-    });
 }
 
 /// Read a whole section 0 file of at most `max` bytes into `buf`.
@@ -175,7 +159,7 @@ fn readSmall(w: *Walker, src: Source, content_off: u64, e: Entry, buf: []u8) ?[]
     return b;
 }
 
-fn section1(w: *Walker, src: Source, content_off: u64, ctl: Entry, cnt: Entry, rt: ?Entry, entries: []const Entry, position: *u32) Error!void {
+fn section1(w: *Walker, src: Source, content_off: u64, ctl: Entry, cnt: Entry, rt: ?Entry, entries: []const Entry) Error!void {
     var cbuf: [32]u8 = undefined;
     const c = readSmall(w, src, content_off, ctl, &cbuf) orelse return w.notice(.malformed, "chm: bad control data");
     if (c.len < 24 or !std.mem.eql(u8, c[4..8], "LZXC")) return w.notice(.unsupported, "chm: compression other than LZX");
@@ -246,7 +230,6 @@ fn section1(w: *Walker, src: Source, content_off: u64, ctl: Entry, cnt: Entry, r
     for (order) |i| {
         if (w.halt != null) return error.Halted;
         const e = entries[i];
-        position.* +|= 1;
         const name = readName(w, src, e, &name_buf);
         if (e.off < cursor) {
             if (!reported_overlap) {
@@ -262,7 +245,6 @@ fn section1(w: *Walker, src: Source, content_off: u64, ctl: Entry, cnt: Entry, r
             w.notice(.malformed, "chm: file runs past the end of the compressed section");
             w.path.pop();
         }
-        checkCdb(w, src, name, e, position.*);
         sec.interface.discardAll64(e.off - cursor) catch return sec.finish();
         cursor = e.off;
         if (e.len > w.tracker.limits.max_file_size) {

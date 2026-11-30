@@ -231,19 +231,7 @@ fn partition(w: *Walker, data: Source, mish: []const u8, index: u32) Error!void 
     if (!pr.prepare(&tokens)) return;
     const buf = w.alloc(u8, container.block_len) orelse return;
     pr.interface = .{ .vtable = container.fillVTable(PartitionReader), .buffer = buf, .seek = 0, .end = 0 };
-    if (w.options.cdb) |hook| {
-        w.path.push(name);
-        defer w.path.pop();
-        hook.check(w, .{
-            .container_type = .dmg,
-            .container_size = null,
-            .name = name,
-            .size_in_container = pr.size,
-            .size_real = pr.size,
-            .encrypted = false,
-            .position = index + 1,
-        });
-    }
+    // No `.cdb` check: libclamav 1.5.4 checks no DMG partition (black-box, cdb.case).
     try w.child(name, .{ .stream = .{ .reader = &pr.interface, .len_hint = pr.size } }, .member);
     w.path.push(name);
     defer w.path.pop();
