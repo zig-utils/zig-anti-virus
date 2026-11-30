@@ -9,6 +9,7 @@ const ir = @import("../compile/ir.zig");
 const types = @import("../fmt/types.zig");
 const regex = @import("regex");
 const regex_pool = @import("regex_pool.zig");
+const hashidx = @import("hashidx.zig");
 
 pub const CdbHeader = extern struct {
     magic: [4]u8 = "CDBT".*,
@@ -24,6 +25,9 @@ pub const has_size_real: u16 = 1 << 3;
 pub const has_encrypted: u16 = 1 << 4;
 pub const encrypted_value: u16 = 1 << 5;
 pub const has_file_pos: u16 = 1 << 6;
+/// Reserved: Res1, documented as the member's CRC, is never compared (libclamav 1.5.4 matches
+/// whatever it says) and the compiler no longer sets it. Kept in `known_flags` so tables
+/// written while it was still set open.
 pub const has_crc: u16 = 1 << 7;
 pub const has_regex: u16 = 1 << 8;
 pub const known_flags: u16 = (1 << 9) - 1;
@@ -32,6 +36,7 @@ pub const CdbRecord = extern struct {
     sig: u32,
     flags: u16,
     container: u16,
+    /// Reserved (`has_crc`), always 0; kept for the 72-byte layout.
     crc: u32,
     /// REGEX_POOL index of the filename regex (with `has_regex`).
     regex: u32 = 0,
@@ -65,11 +70,9 @@ pub const CdbRecord = extern struct {
         }
         if (r.file_pos) |x| {
             rec.flags |= has_file_pos;
-            rec.file_pos = .{ @intCast(@min(x.lo, std.math.maxInt(u32))), @intCast(@min(x.hi, std.math.maxInt(u32))) };
-        }
-        if (r.crc) |c| {
-            rec.flags |= has_crc;
-            rec.crc = c;
+            const max = std.math.maxInt(u32);
+            // No position is past a u32: a range starting there matches nothing (reversed).
+            rec.file_pos = if (x.lo > max) .{ max, 0 } else .{ @intCast(x.lo), @intCast(@min(x.hi, max)) };
         }
         if (regex_index) |i| {
             rec.flags |= has_regex;
@@ -94,10 +97,9 @@ pub const Member = struct {
     size_in_container: u64,
     size_real: u64,
     encrypted: bool,
-    /// 1-based position in the container.
+    /// Position in the container, as libclamav counts it for that container type: from 1 for
+    /// ZIP, tar and cpio, from 0 for CAB and 7z, always 0 for mail.
     position: u32,
-    /// The member's CRC, for containers that carry one (ZIP, RAR).
-    crc: ?u32 = null,
 };
 
 pub const CdbTable = struct {
@@ -117,20 +119,32 @@ pub const CdbTable = struct {
         for (t.records) |rec| {
             if (rec.flags & ~known_flags != 0) return error.BadCdbTable;
             if (rec.flags & has_regex != 0 and rec.regex >= nregex) return error.BadCdbTable;
-            if (rec.container_size[0] > rec.container_size[1] or rec.size_in_container[0] > rec.size_in_container[1] or rec.size_real[0] > rec.size_real[1] or rec.file_pos[0] > rec.file_pos[1]) return error.BadCdbTable;
         }
         return t;
     }
 
-    /// The first signature matching this member, or null. Called once per member. `scratch`
+    /// The signature matching this member, or null: of several, the one loaded last, which is
+    /// the one libclamav 1.5.4 reports without --allmatch (black-box; with --allmatch it reports
+    /// them all, which zav-diff compares one signature at a time). Called once per member. `scratch`
     /// must fit `regexes.capacity` when any record has a filename regex. A record that cannot
     /// be decided is reported, never taken as no match: `error.RegexBudget` when a regex search
     /// ran out of steps (or there is no scratch), `error.UnknownContainerSize` when a record
     /// constrains the container size and the container is a stream of unknown length.
     pub fn check(t: CdbTable, m: Member, scratch: ?*regex_pool.Scratch) error{ RegexBudget, UnknownContainerSize }!?u32 {
+        return t.checkReported(m, scratch, null, true);
+    }
+
+    /// `check` over the records that would be reported: with `detect_pua` off, a .cdu (PUA)
+    /// record is passed over and the next matching record is tried, as libclamav does by not
+    /// loading .cdu at all. A skipped record raises no limit either.
+    pub fn checkReported(t: CdbTable, m: Member, scratch: ?*regex_pool.Scratch, meta: ?hashidx.SigMeta, detect_pua: bool) error{ RegexBudget, UnknownContainerSize }!?u32 {
         var limited = false;
         var unknown_size = false;
-        for (t.records) |rec| {
+        var i = t.records.len;
+        while (i > 0) {
+            i -= 1;
+            const rec = t.records[i];
+            if (!hashidx.SigMeta.reported(meta, rec.sig, detect_pua)) continue;
             if (rec.flags & has_container_size != 0 and m.container_size == null) {
                 var known = rec;
                 known.flags &= ~has_container_size;
@@ -173,11 +187,7 @@ pub fn matches(rec: CdbRecord, m: Member) bool {
     if (f & has_size_real != 0 and !within(rec.size_real, m.size_real)) return false;
     if (f & has_encrypted != 0 and m.encrypted != (f & encrypted_value != 0)) return false;
     if (f & has_file_pos != 0 and (m.position < rec.file_pos[0] or m.position > rec.file_pos[1])) return false;
-    // Res1 is a CRC for ZIP and RAR and ignored for other containers.
-    if (f & has_crc != 0 and (m.container_type == .zip or m.container_type == .rar)) {
-        const crc = m.crc orelse return false;
-        if (crc != rec.crc) return false;
-    }
+    // `has_crc` is reserved and never compared.
     return true;
 }
 
@@ -197,7 +207,7 @@ pub fn build(gpa: std.mem.Allocator, rules: []const ir.CdbRule, sigs: []const u3
 const testing = std.testing;
 const cdb = @import("../compile/cdb.zig");
 
-test "member checks: every field, wildcards, the ZIP/RAR CRC rule and filename regexes" {
+test "member checks: every field, wildcards, reversed ranges, Res1 ignored and filename regexes" {
     const gpa = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -208,6 +218,8 @@ test "member checks: every field, wildcards, the ZIP/RAR CRC rule and filename r
         try cdb.parseLine(arena, "Any.B-2-0:*:*:*:*:1000:0:*:*:*", &column),
         try cdb.parseLine(arena, "Tar.C-3-0:CL_TYPE_POSIX_TAR:*:*:*:*:*:1:abcdef:*", &column),
         try cdb.parseLine(arena, "Rar.D-4-0:CL_TYPE_RAR:*:\\.(scr|pif)$:*:*:*:*:*:*", &column),
+        // A reversed range loads and matches nothing.
+        try cdb.parseLine(arena, "Rev.E-5-0:*:*:*:*:1001-999:*:*:*:*", &column),
     };
     const pool_bytes = try regex_pool.build(gpa, &.{rules[3].filename_program.?});
     defer gpa.free(pool_bytes);
@@ -215,7 +227,7 @@ test "member checks: every field, wildcards, the ZIP/RAR CRC rule and filename r
     defer gpa.free(pool_image);
     @memcpy(pool_image, pool_bytes);
     const pool = try regex_pool.RegexPool.init(pool_image);
-    const bytes = try build(gpa, &rules, &.{ 10, 11, 12, 13 }, &.{ null, null, null, 0 });
+    const bytes = try build(gpa, &rules, &.{ 10, 11, 12, 13, 14 }, &.{ null, null, null, 0, null });
     defer gpa.free(bytes);
     const image = try gpa.alignedAlloc(u8, .@"8", bytes.len);
     defer gpa.free(image);
@@ -225,12 +237,10 @@ test "member checks: every field, wildcards, the ZIP/RAR CRC rule and filename r
     defer gpa.free(mem);
     var scratch = try regex_pool.Scratch.initBuffer(mem, pool, 64);
 
-    const zip: Member = .{ .container_type = .zip, .container_size = 150, .name = "a.exe", .size_in_container = 50, .size_real = 70, .encrypted = true, .position = 3, .crc = 0x8a4f1c2e };
+    const zip: Member = .{ .container_type = .zip, .container_size = 150, .name = "a.exe", .size_in_container = 50, .size_real = 70, .encrypted = true, .position = 3 };
     try std.testing.expectEqual(@as(?u32, 10), try t.check(zip, &scratch));
+    try std.testing.expectEqual(@as(u16, 0), t.records[0].flags & has_crc);
     var m = zip;
-    m.crc = 0x1234;
-    try std.testing.expectEqual(@as(?u32, null), try t.check(m, &scratch));
-    m = zip;
     m.position = 5;
     try std.testing.expectEqual(@as(?u32, null), try t.check(m, &scratch));
     m = zip;
@@ -242,7 +252,7 @@ test "member checks: every field, wildcards, the ZIP/RAR CRC rule and filename r
     // Any container, real size 1000, not encrypted.
     const rar: Member = .{ .container_type = .rar, .container_size = 5, .name = "x", .size_in_container = 400, .size_real = 1000, .encrypted = false, .position = 9 };
     try std.testing.expectEqual(@as(?u32, 11), try t.check(rar, &scratch));
-    // The CRC field is ignored for tar.
+    // Res1 is ignored for tar as for ZIP.
     try std.testing.expectEqual(@as(?u32, 12), try t.check(.{ .container_type = .posix_tar, .container_size = 5, .name = "x", .size_in_container = 1, .size_real = 1, .encrypted = false, .position = 1 }, &scratch));
     // Filename regex: searched in the member name.
     m = rar;
@@ -258,6 +268,35 @@ test "member checks: every field, wildcards, the ZIP/RAR CRC rule and filename r
     scratch.linear.step_budget = 1;
     try std.testing.expectError(error.RegexBudget, t.check(m, &scratch));
     scratch.linear.step_budget = null;
+
+    // Of two records matching one member, the one loaded last is reported.
+    {
+        const both = [_]ir.CdbRule{
+            try cdb.parseLine(arena, "First-20-0:CL_TYPE_ZIP:*:*:*:*:*:*:*:*", &column),
+            try cdb.parseLine(arena, "Last-21-0:*:*:*:*:70:*:*:*:*", &column),
+        };
+        const two = try build(gpa, &both, &.{ 20, 21 }, &.{ null, null });
+        defer gpa.free(two);
+        const two_image = try gpa.alignedAlloc(u8, .@"8", two.len);
+        defer gpa.free(two_image);
+        @memcpy(two_image, two);
+        const t2 = try CdbTable.init(two_image, null);
+        try std.testing.expectEqual(@as(?u32, 21), try t2.check(zip, null));
+        try std.testing.expectEqual(@as(?u32, 20), try t2.check(.{ .container_type = .zip, .container_size = 1, .name = "y", .size_in_container = 1, .size_real = 1, .encrypted = false, .position = 1 }, null));
+    }
+
+    // A position range starting past a u32 matches nothing, even reversed past it, rather
+    // than clamping to position 4294967295.
+    {
+        const far = [_]ir.CdbRule{try cdb.parseLine(arena, "Far-30-0:*:*:*:*:*:*:5000000000-4294967296:*:*", &column)};
+        const far_bytes = try build(gpa, &far, &.{30}, &.{null});
+        defer gpa.free(far_bytes);
+        const far_image = try gpa.alignedAlloc(u8, .@"8", far_bytes.len);
+        defer gpa.free(far_image);
+        @memcpy(far_image, far_bytes);
+        const t3 = try CdbTable.init(far_image, null);
+        try std.testing.expectEqual(@as(?u32, null), try t3.check(.{ .container_type = .zip, .container_size = 1, .name = "y", .size_in_container = 1, .size_real = 1, .encrypted = false, .position = std.math.maxInt(u32) }, null));
+    }
 
     // A container size the record needs but a stream does not tell: undecided, reported.
     m = zip;

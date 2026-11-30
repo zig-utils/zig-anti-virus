@@ -33,18 +33,25 @@ pub const CdbHook = struct {
     /// reported only with `detect_pua`.
     meta: ?@import("../match/hashidx.zig").SigMeta = null,
     detect_pua: bool = false,
+    /// The type the caller gave the top-level object, when it knows better than the format's
+    /// own guess: an OOXML document is a ZIP that libclamav names CL_TYPE_OOXML_*.
+    root_type: ?@import("../fmt/types.zig").ClType = null,
+
+    /// `root_type` while the walker is in the top-level object, else null.
+    pub fn rootType(hook: *const CdbHook, w: *const Walker) ?@import("../fmt/types.zig").ClType {
+        return if (w.tracker.depth == 0) hook.root_type else null;
+    }
 
     /// Check one member and report a match (or an undecidable regex) as a notice at the
     /// member's path. Callers push the member name first.
     pub fn check(hook: *const CdbHook, w: *Walker, member: cdb_match.Member) void {
-        const sig = hook.table.check(member, hook.scratch) catch |err| {
+        const sig = hook.table.checkReported(member, hook.scratch, hook.meta, hook.detect_pua) catch |err| {
             w.limit(switch (err) {
                 error.RegexBudget => .regex_steps,
                 error.UnknownContainerSize => .container_size_unknown,
             });
             return;
         } orelse return;
-        if (!@import("../match/hashidx.zig").SigMeta.reported(hook.meta, sig, hook.detect_pua)) return;
         w.notice(.{ .container_signature = sig }, "cdb");
     }
 };

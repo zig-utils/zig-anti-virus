@@ -619,10 +619,9 @@ pub const CdbRule = struct {
     size_in_container: ?Range = null,
     size_real: ?Range = null,
     encrypted: ?bool = null,
-    /// Position in the container, counting from 1.
+    /// Position in the container, as libclamav counts it for that container type (from 1 for
+    /// ZIP, tar and cpio, from 0 for CAB and 7z, 0 for mail; 0 loads for any type).
     file_pos: ?Range = null,
-    /// Res1: CRC of the member, for ZIP and RAR containers.
-    crc: ?u32 = null,
     flevel_min: u16 = 0,
     flevel_max: u16 = 0,
     source: Source = .cdb,
