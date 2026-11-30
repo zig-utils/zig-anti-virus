@@ -12,6 +12,9 @@ pub const small_window: u64 = 1024 * 1024;
 pub const Budget = struct {
     capacity: u64,
     used: std.atomic.Value(u64) = .init(0),
+    /// The most `used` has been since `init`: the figure DESIGN section 8 reports as the
+    /// budget's peak.
+    peak: std.atomic.Value(u64) = .init(0),
 
     pub fn init(capacity: u64) Budget {
         return .{ .capacity = capacity };
@@ -32,7 +35,10 @@ pub const Budget = struct {
         var current = b.used.load(.monotonic);
         while (true) {
             if (current + bytes > b.capacity) return null;
-            current = b.used.cmpxchgWeak(current, current + bytes, .acquire, .monotonic) orelse return .{ .budget = b, .bytes = bytes };
+            current = b.used.cmpxchgWeak(current, current + bytes, .acquire, .monotonic) orelse {
+                _ = b.peak.fetchMax(current + bytes, .monotonic);
+                return .{ .budget = b, .bytes = bytes };
+            };
         }
     }
 
@@ -69,5 +75,20 @@ test "small windows are free, large ones share the pool" {
     const c = b.tryAcquire(8 * 1024 * 1024).?;
     c.release();
     small.release();
+    try std.testing.expectEqual(@as(u64, 0), b.used.load(.monotonic));
+}
+
+test "the pool remembers its peak, never above its capacity" {
+    var b = Budget.init(10 * 1024 * 1024);
+    const a = b.tryAcquire(4 * 1024 * 1024).?;
+    const c = b.tryAcquire(6 * 1024 * 1024).?;
+    try std.testing.expectEqual(@as(?Budget.Token, null), b.tryAcquire(2 * 1024 * 1024));
+    a.release();
+    c.release();
+    const d = b.tryAcquire(2 * 1024 * 1024).?;
+    d.release();
+    // Small windows take no token and do not count.
+    _ = b.tryAcquire(512 * 1024).?;
+    try std.testing.expectEqual(@as(u64, 10 * 1024 * 1024), b.peak.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), b.used.load(.monotonic));
 }

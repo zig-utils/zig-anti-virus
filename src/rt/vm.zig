@@ -91,11 +91,18 @@ pub fn release(region: Region) void {
     posix.munmap(region);
 }
 
+/// How many Darwin discards fell back to MADV_FREE_REUSABLE (pages then hidden from
+/// phys_footprint until reused).
+pub var discard_fallbacks: std.atomic.Value(u64) = .init(0);
+
 /// Return the pages of `range` (page-aligned, inside a reserved region) to the system. The range
-/// stays usable; its contents afterwards are unspecified (zero on Linux and Windows, possibly the
-/// old bytes on Darwin), so callers must not read it before writing.
+/// stays usable; its contents afterwards are unspecified (zero, except on Darwin's fallback
+/// below, which may keep the old bytes), so callers must not read it before writing.
 pub fn discard(range: Region) void {
     if (range.len == 0) return;
+    // Darwin replaces whole pages with MAP_FIXED: a length that is not a page multiple would
+    // drop the bytes after it on the last page, where madvise only advised.
+    std.debug.assert(std.mem.isAligned(range.len, std.heap.pageSize()));
     if (is_windows) {
         // Decommit frees the pages; committing again hands back zeroed ones on first touch.
         var base: ?*anyopaque = range.ptr;
@@ -106,8 +113,23 @@ pub fn discard(range: Region) void {
         _ = windows.ntdll.NtAllocateVirtualMemory(windows.current_process, @ptrCast(&base), 0, &size, .{ .COMMIT = true }, .{ .READWRITE = true });
         return;
     }
-    const advice = if (builtin.os.tag.isDarwin()) std.c.MADV.FREE_REUSABLE else posix.MADV.DONTNEED;
-    posix.madvise(range.ptr, range.len, advice) catch {};
+    if (builtin.os.tag.isDarwin()) {
+        // Not MADV_FREE_REUSABLE: it takes the pages out of phys_footprint, but pages touched
+        // again are only charged after MADV_FREE_REUSE, so a trimmed scratch arena would hide
+        // its next working set from the memory metric (DESIGN section 8; measured in
+        // docs/experiments/P5-adversarial-memory.md). Fresh zero pages mapped over the range
+        // free the old ones at once and are charged again on first touch.
+        var flags: posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true };
+        if (@hasField(posix.MAP, "NORESERVE")) flags.NORESERVE = true;
+        if (posix.mmap(range.ptr, range.len, .{ .READ = true, .WRITE = true }, flags, -1, 0)) |_| return else |_| {}
+        // The mapping could not be replaced (out of map entries or memory; XNU keeps the old
+        // one): fall back to the advice, which brings back the undercount above until the
+        // pages are reused. Counted so it does not go unseen.
+        _ = discard_fallbacks.fetchAdd(1, .monotonic);
+        posix.madvise(range.ptr, range.len, std.c.MADV.FREE_REUSABLE) catch {};
+        return;
+    }
+    posix.madvise(range.ptr, range.len, posix.MADV.DONTNEED) catch {};
 }
 
 test "a file mapping sees the file's bytes" {
@@ -135,4 +157,29 @@ test "a reserved region is zeroed, writable, and usable after a discard" {
     @memset(tail, 7);
     try std.testing.expectEqual(@as(u8, 7), region[region.len - 1]);
     try std.testing.expectEqual(@as(u8, 0x5a), region[0]);
+}
+
+test "discarded pages leave the footprint and are charged again when touched" {
+    // phys_footprint is the macOS memory metric; Linux's MADV_DONTNEED has no such accounting.
+    if (!builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const footprint = struct {
+        fn get() u64 {
+            var info: std.c.task_vm_info_data_t = undefined;
+            var count: std.c.mach_msg_type_number_t = std.c.TASK.VM.INFO_COUNT;
+            if (std.c.task_info(std.c.mach_task_self(), std.c.TASK.VM.INFO, @ptrCast(&info), &count) != 0) return 0;
+            return info.phys_footprint;
+        }
+    }.get;
+    const len = 8 * 1024 * 1024;
+    const region = try reserve(2 * len);
+    defer release(region);
+    const half: Region = region[0..len];
+    @memset(half, 1);
+    const touched = footprint();
+    discard(half);
+    const trimmed = footprint();
+    try std.testing.expect(touched -| trimmed >= len - len / 8);
+    // The next working set counts again.
+    @memset(half, 2);
+    try std.testing.expect(footprint() -| trimmed >= len - len / 8);
 }

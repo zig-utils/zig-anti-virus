@@ -1,7 +1,7 @@
 //! Per-worker scratch memory. A large region is reserved as anonymous virtual memory; pages are
 //! only backed (and only count as private memory) once touched. Everything a scan needs comes from
 //! here, so the hot loop never calls the heap. After a burst the worker trims back to a small
-//! resident size with madvise, returning the pages to the system.
+//! resident size (`trim`, through vm.discard), returning the pages to the system.
 const std = @import("std");
 const vm = @import("../rt/vm.zig");
 
