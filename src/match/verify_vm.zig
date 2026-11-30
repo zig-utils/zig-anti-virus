@@ -32,6 +32,13 @@ pub const FileInfo = struct {
     size: u64,
     entry_point: ?u64 = null,
     sections: []const Section = &.{},
+    /// When the file has more sections than `sections` holds (a PE past pe.max_sections): its
+    /// true section count (NumberOfSections) and its last section (SL).
+    section_count: ?u64 = null,
+    last_section: ?Section = null,
+    /// An executable whose headers libclamav cannot read (its PE or ELF parse fails): then only
+    /// absolute and `*` offsets resolve, not even EOF-n, and whatever the target type.
+    broken_exe: bool = false,
 };
 
 /// Where a match may start and how far it may reach.
@@ -47,6 +54,7 @@ pub fn startWindow(off: ir.Offset, info: FileInfo) ?Window {
     const size = info.size;
     var base: i64 = 0;
     const end_limit = size;
+    if (info.broken_exe and off.kind != .any and off.kind != .absolute) return null;
     switch (off.kind) {
         .any => return .{ .lo = 0, .hi = size, .end_limit = size },
         .absolute => base = off.a,
@@ -57,15 +65,17 @@ pub fn startWindow(off: ir.Offset, info: FileInfo) ?Window {
             const s = info.sections[off.section];
             if (off.kind == .section_entire) {
                 // libclamav lets a match start anywhere from the section's first byte to one
-                // past its last, and run past its end (tests/differential/cases/ldb.case).
-                if (s.size == 0 or s.offset >= size) return null;
+                // past its last, and run past its end (tests/differential/cases/ldb.case); an
+                // empty section (the ELF null section, a PE section without raw data) at its
+                // first byte only (offsets-real.case).
+                if (s.offset >= size) return null;
                 return .{ .lo = s.offset, .hi = @min(size, s.offset +| s.size), .end_limit = size };
             }
             base = @as(i64, @intCast(s.offset)) + off.a;
         },
         .last_section => {
-            if (info.sections.len == 0) return null;
-            base = @as(i64, @intCast(info.sections[info.sections.len - 1].offset)) + off.a;
+            const last = info.last_section orelse if (info.sections.len == 0) return null else info.sections[info.sections.len - 1];
+            base = @as(i64, @intCast(last.offset)) + off.a;
         },
         _ => return null,
     }
@@ -914,6 +924,26 @@ test "offset kinds resolve against the file" {
     }
     // No entry point: EP signatures cannot apply.
     try testing.expect(try firstMatch("41424344", .{}, 0, .{ .kind = .entry_point }, .{ .size = data.len }, data) == null);
+    // An empty section: SEx matches at its first byte and nowhere after it.
+    const empty: FileInfo = .{ .size = data.len, .sections = &.{ .{ .offset = 0, .size = 0 }, .{ .offset = 4, .size = 0 } } };
+    try testing.expect(try firstMatch("4d5a", .{}, 0, .{ .kind = .section_entire, .section = 0 }, empty, data) != null);
+    try testing.expect(try firstMatch("41424344", .{}, 0, .{ .kind = .section_entire, .section = 1 }, empty, data) != null);
+    try testing.expect(try firstMatch("42434445", .{}, 0, .{ .kind = .section_entire, .section = 1 }, empty, data) == null);
+    // Headers libclamav cannot read: only absolute and `*` offsets resolve, EOF-n included.
+    var broken = info;
+    broken.broken_exe = true;
+    for ([_]struct { []const u8, ir.Offset, bool }{
+        .{ "41424344", .{ .kind = .absolute, .a = 4 }, true },
+        .{ "41424344", .{ .kind = .any }, true },
+        .{ "58595a57", .{ .kind = .eof_minus, .a = 4 }, false },
+        .{ "41424344", .{ .kind = .entry_point, .a = 0 }, false },
+        .{ "45464748", .{ .kind = .section_start, .section = 1, .a = 0 }, false },
+        .{ "4344", .{ .kind = .section_entire, .section = 0 }, false },
+        .{ "45464748", .{ .kind = .last_section, .a = 0 }, false },
+    }) |c| {
+        const got = try firstMatch(c[0], .{}, 0, c[1], broken, data);
+        try testing.expectEqual(c[2], got != null);
+    }
     // The reported match covers every part.
     const m = (try firstMatch("4142*4546", .{}, 0, .{}, info, data)).?;
     try testing.expectEqual(@as(usize, 4), m.start);

@@ -16,7 +16,10 @@ const heuristics = @import("../engine/heuristics.zig");
 const Walker = container.Walker;
 const Io = std.Io;
 
-/// The loader accepts at most 96 sections; tolerate more but cap the table.
+/// Section headers kept in `Info.sections`. Windows loads files with far more than the 96
+/// sections older loaders took (NumberOfSections is a u16); past the cap the headers are still
+/// read, without being kept, for what libclamav takes from them: the section count, the last
+/// section (SL), the entry point's section and header damage.
 pub const max_sections = 1024;
 pub const max_import_descriptors = 4096;
 pub const max_imports = 65536;
@@ -57,7 +60,9 @@ pub const Anomalies = packed struct(u16) {
     zero_sections: bool = false,
     bad_alignment: bool = false,
     headers_overlap_sections: bool = false,
-    _: u8 = 0,
+    /// A section's VirtualAddress or VirtualSize has its top bit set.
+    section_sign_bit: bool = false,
+    _: u7 = 0,
 };
 
 pub const Info = struct {
@@ -76,10 +81,45 @@ pub const Info = struct {
     size_of_headers: u32,
     dirs: [16]DataDir,
     sections: []Section,
+    /// The last section header when NumberOfSections is over `max_sections` (and the table is
+    /// whole): what SL and NumberOfSections see beyond the kept headers.
+    last_section: ?Section = null,
+    /// The entry point EP-relative signatures resolve against (`matchEntryPoint`).
+    match_ep: ?u64 = null,
     /// Where data the loader never maps begins (end of the last section's raw data).
     overlay_off: u64,
     file_size: u64,
     anomalies: Anomalies,
+
+    /// Whether libclamav fails to read the headers, so that only absolute offsets resolve
+    /// (verify_vm.FileInfo.broken_exe): no sections ("Invalid NumberOfSections (0)"), an entry
+    /// point neither the header area nor a section maps (`matchEntryPoint`), a section table
+    /// past the end of the file, or a section address or size with its top bit set.
+    pub fn matchBroken(info: *const Info) bool {
+        return info.nsections == 0 or info.match_ep == null or info.anomalies.section_table_truncated or info.anomalies.section_sign_bit;
+    }
+
+    /// The entry point EP-relative signatures resolve against, as libclamav 1.5.4 does
+    /// (black-box, offsets-real.case): an RVA below SizeOfHeaders rounded up to a multiple of
+    /// SectionAlignment is its own file offset, ahead of any section that claims it, when it
+    /// is inside the file; else the first section whose raw data holds it maps it (sections
+    /// past `max_sections` included); else null, and null with no sections at all. It is also
+    /// the entry point `clamscan --debug` prints. `ep_offset` stays the loader's view.
+    pub fn matchEntryPoint(info: *const Info) ?u64 {
+        return info.match_ep;
+    }
+
+    fn headerArea(info: *const Info) u64 {
+        const soh: u64 = info.size_of_headers;
+        const sa: u64 = info.section_align;
+        if (sa == 0) return soh;
+        return (std.math.divCeil(u64, soh, sa) catch unreachable) * sa;
+    }
+
+    fn sectionOffset(s: Section, rva: u64) ?u64 {
+        if (s.raw_size != 0 and rva >= s.va and rva - s.va < s.raw_size) return s.raw_off + (rva - s.va);
+        return null;
+    }
 
     /// File offset of an RVA, or null when no section (or the headers) contain it.
     pub fn rvaToOffset(info: *const Info, rva: u64) ?u64 {
@@ -133,11 +173,10 @@ pub fn parse(io: Io, src: Source, sections: []Section) Error!Info {
     const got = src.readAt(io, opt_off, opt[0..opt_read]) catch return error.Truncated;
     if (got < 2) return error.Truncated;
     const magic = std.mem.readInt(u16, opt[0..2], .little);
-    const is64 = switch (magic) {
-        0x10b => false,
-        0x20b => true,
-        else => return error.BadHeader,
-    };
+    // libclamav does not check the magic: a file with another one (0x107, a ROM image) still
+    // has its entry point and sections (black-box). The fields that matter there sit at the
+    // same offsets in both layouts; any magic but PE32+'s reads as PE32.
+    const is64 = magic == 0x20b;
     const rd32 = struct {
         fn f(b: []const u8, off: usize) u32 {
             return std.mem.readInt(u32, b[off..][0..4], .little);
@@ -182,7 +221,9 @@ pub fn parse(io: Io, src: Source, sections: []Section) Error!Info {
     const size_align: u64 = if (alignmentValid(info.file_align) and info.file_align <= 0x10000) info.file_align else 1;
     var count: usize = 0;
     var last_end: u64 = 0;
-    for (0..n) |i| {
+    // The entry point through the section table, as the match sees it: past the kept headers.
+    var ep_beyond: ?u64 = null;
+    for (0..nsections) |i| {
         var sh: [40]u8 = undefined;
         src.readAllAt(io, table_off + i * 40, &sh) catch {
             info.anomalies.section_table_truncated = true;
@@ -198,8 +239,15 @@ pub fn parse(io: Io, src: Source, sections: []Section) Error!Info {
             .characteristics = rd32(&sh, 36),
         };
         const aligned_size = std.mem.alignForward(u64, s.stored_raw_size, size_align);
-        if (s.raw_off > file_size or aligned_size > file_size - s.raw_off) info.anomalies.raw_beyond_eof = true;
         s.raw_size = if (s.raw_off >= file_size) 0 else @min(aligned_size, file_size - s.raw_off);
+        if ((s.va | s.vsize) & 0x80000000 != 0) info.anomalies.section_sign_bit = true;
+        if (i >= n) {
+            // Past the cap: only what the match takes from it.
+            if (ep_beyond == null) ep_beyond = Info.sectionOffset(s, info.ep_rva);
+            if (i == nsections - 1) info.last_section = s;
+            continue;
+        }
+        if (s.raw_off > file_size or aligned_size > file_size - s.raw_off) info.anomalies.raw_beyond_eof = true;
         if (s.characteristics & Section.exec != 0 and s.characteristics & Section.write != 0) info.anomalies.write_exec_section = true;
         if (s.raw_size != 0 and s.raw_off < info.size_of_headers and s.raw_off < table_off + n * 40) info.anomalies.headers_overlap_sections = true;
         if (s.raw_size != 0) last_end = @max(last_end, s.raw_off + s.raw_size);
@@ -207,6 +255,7 @@ pub fn parse(io: Io, src: Source, sections: []Section) Error!Info {
         count += 1;
     }
     info.sections = sections[0..count];
+    if (info.anomalies.section_table_truncated) info.last_section = null;
     // Overlapping raw ranges (quadratic in a capped count; real files have a handful).
     outer: for (info.sections, 0..) |a, i| {
         if (a.raw_size == 0) continue;
@@ -222,6 +271,13 @@ pub fn parse(io: Io, src: Source, sections: []Section) Error!Info {
     info.overlay_off = @max(last_end, headers_end);
     info.ep_offset = info.rvaToOffset(info.ep_rva);
     if (info.ep_offset == null or !inSection(&info, info.ep_rva)) info.anomalies.ep_outside_sections = true;
+    info.match_ep = blk: {
+        if (nsections == 0) break :blk null;
+        const rva: u64 = info.ep_rva;
+        if (rva < info.headerArea() and rva < file_size) break :blk rva;
+        for (info.sections) |sec| if (Info.sectionOffset(sec, rva)) |o| break :blk o;
+        break :blk ep_beyond;
+    };
     return info;
 }
 
@@ -427,6 +483,124 @@ test "PE fixtures: entry point, sections, import hash, anomalies" {
     try std.testing.expectEqual(@as(u64, 0x1010), info.ep_rva);
     try std.testing.expectEqual(@as(u64, 0x400000), info.image_base);
     try std.testing.expect(info.overlay_off < pe32.bytes.len);
+}
+
+test "header damage that leaves EP- and section-relative signatures unresolved" {
+    var sections: [max_sections]Section = undefined;
+    for (fixtures.exes) |e| {
+        if (!std.mem.endsWith(u8, e.name, ".exe")) continue;
+        const info = try parse(std.testing.io, .{ .memory = e.bytes }, &sections);
+        const broken = std.mem.eql(u8, e.name, "pe-ep-outside.exe") or std.mem.eql(u8, e.name, "pe-many-sections.exe");
+        std.testing.expectEqual(broken, info.matchBroken()) catch |err| {
+            std.debug.print("{s}\n", .{e.name});
+            return err;
+        };
+    }
+    // pe32.exe with the last section's VirtualAddress or VirtualSize at 2^31: broken. A raw
+    // size or offset with that bit is a section past the end of the file, which is not.
+    const pe32 = fixtures.exes[0].bytes;
+    var buf: [4096]u8 = undefined;
+    const pe_off = std.mem.readInt(u32, pe32[0x3c..0x40], .little);
+    const table = pe_off + 24 + std.mem.readInt(u16, pe32[pe_off + 20 ..][0..2], .little);
+    const last = table + 40 * 2;
+    for ([_]struct { usize, u32, bool }{
+        .{ last + 8, 0x80000000, true },
+        .{ last + 12, 0x80003000, true },
+        .{ last + 8, 0x7fffffff, false },
+        .{ last + 16, 0x80000000, false },
+        .{ last + 20, 0x80000000, false },
+    }) |c| {
+        const bytes = buf[0..pe32.len];
+        @memcpy(bytes, pe32);
+        std.mem.writeInt(u32, bytes[c[0]..][0..4], c[1], .little);
+        const info = try parse(std.testing.io, .{ .memory = bytes }, &sections);
+        try std.testing.expectEqual(c[2], info.matchBroken());
+    }
+}
+
+test "the entry point EP-relative signatures see: the header area, then the sections" {
+    var sections: [max_sections]Section = undefined;
+    // pe32.exe (SizeOfHeaders 0x200, SectionAlignment 0x1000, .text at RVA 0x1000 from file
+    // offset 0x200, .rdata at 0x2000 from 0x400) padded to 0x2000 bytes.
+    const pe32 = fixtures.exes[0].bytes;
+    var buf: [0x2000]u8 = @splat(0);
+    @memcpy(buf[0..pe32.len], pe32);
+    const opt = 0x98;
+    // An RVA below SizeOfHeaders rounded up to SectionAlignment is its own file offset when it
+    // is inside the file (clamscan 1.5.4, offsets-real.case); at or past the end, or with no
+    // header area (SizeOfHeaders 0), nothing maps it unless a section does.
+    const T = struct { soh: u32, ep: u32, size: usize, want: ?u64 };
+    for ([_]T{
+        .{ .soh = 0x200, .ep = 0x1010, .size = 0x2000, .want = 0x210 },
+        .{ .soh = 0x200, .ep = 0x200, .size = 0x2000, .want = 0x200 },
+        .{ .soh = 0x200, .ep = 0x7ff, .size = 0x2000, .want = 0x7ff },
+        .{ .soh = 0x200, .ep = 0x7ff, .size = 0x800, .want = 0x7ff },
+        .{ .soh = 0x200, .ep = 0x900, .size = 0x800, .want = null },
+        .{ .soh = 0x200, .ep = 0x800, .size = 0x800, .want = null },
+        .{ .soh = 0x0, .ep = 0x300, .size = 0x2000, .want = null },
+        // Headers over the first section: the header area wins up to 0x2000.
+        .{ .soh = 0x1200, .ep = 0x1010, .size = 0x2000, .want = 0x1010 },
+        .{ .soh = 0x1200, .ep = 0x1ff0, .size = 0x2000, .want = 0x1ff0 },
+        .{ .soh = 0x1200, .ep = 0x2010, .size = 0x2000, .want = 0x410 },
+    }) |c| {
+        var bytes = buf;
+        std.mem.writeInt(u32, bytes[opt + 60 ..][0..4], c.soh, .little);
+        std.mem.writeInt(u32, bytes[opt + 16 ..][0..4], c.ep, .little);
+        const info = try parse(std.testing.io, .{ .memory = bytes[0..c.size] }, &sections);
+        std.testing.expectEqual(c.want, info.matchEntryPoint()) catch |err| {
+            std.debug.print("SizeOfHeaders {x}, entry point {x}, {x} bytes\n", .{ c.soh, c.ep, c.size });
+            return err;
+        };
+        try std.testing.expectEqual(c.want == null, info.matchBroken());
+    }
+    // No sections at all: unreadable, though the header area maps the entry point.
+    var none = buf;
+    std.mem.writeInt(u16, none[0x80 + 6 ..][0..2], 0, .little);
+    std.mem.writeInt(u32, none[opt + 16 ..][0..4], 0x100, .little);
+    try std.testing.expect((try parse(std.testing.io, .{ .memory = &none }, &sections)).matchBroken());
+    // An optional header magic other than PE32's or PE32+'s still has its layout read.
+    var rom = buf;
+    std.mem.writeInt(u16, rom[opt..][0..2], 0x107, .little);
+    const info = try parse(std.testing.io, .{ .memory = &rom }, &sections);
+    try std.testing.expectEqual(@as(?u64, 0x210), info.matchEntryPoint());
+    try std.testing.expectEqual(@as(usize, 3), info.sections.len);
+}
+
+test "section headers past max_sections: the count, the last one and the entry point" {
+    const gpa = std.testing.allocator;
+    var sections: [max_sections]Section = undefined;
+    const pe32 = fixtures.exes[0].bytes;
+    const pe_off = 0x80;
+    const table = 0x178;
+    const n = 1100;
+    const data_off = 0xb000;
+    const bytes = try gpa.alloc(u8, data_off + 0x600);
+    defer gpa.free(bytes);
+    @memset(bytes, 0);
+    @memcpy(bytes[0..table], pe32[0..table]);
+    std.mem.writeInt(u16, bytes[pe_off + 6 ..][0..2], n, .little);
+    std.mem.writeInt(u32, bytes[0x98 + 16 ..][0..4], 0x9010, .little);
+    for (0..n) |i| {
+        const h = bytes[table + 40 * i ..][0..40];
+        // Every section is .text (RVA 0x1000) but section 1050 (RVA 0x9000, raw 0xb400) and the
+        // last (raw 0xb200).
+        const va: u32 = if (i == 1050) 0x9000 else 0x1000;
+        const raw: u32 = if (i == 1050) data_off + 0x400 else if (i == n - 1) data_off + 0x200 else data_off;
+        std.mem.writeInt(u32, h[8..12], 0x200, .little);
+        std.mem.writeInt(u32, h[12..16], va, .little);
+        std.mem.writeInt(u32, h[16..20], 0x200, .little);
+        std.mem.writeInt(u32, h[20..24], raw, .little);
+    }
+    const info = try parse(std.testing.io, .{ .memory = bytes }, &sections);
+    try std.testing.expectEqual(@as(usize, max_sections), info.sections.len);
+    try std.testing.expectEqual(@as(u16, n), info.nsections);
+    try std.testing.expectEqual(@as(u64, data_off + 0x200), info.last_section.?.raw_off);
+    try std.testing.expectEqual(@as(?u64, data_off + 0x410), info.matchEntryPoint());
+    try std.testing.expect(!info.matchBroken());
+    // The same table cut by the end of the file: unreadable, as at any length.
+    const cut = try parse(std.testing.io, .{ .memory = bytes[0 .. table + 40 * 1060] }, &sections);
+    try std.testing.expect(cut.matchBroken());
+    try std.testing.expect(cut.last_section == null);
 }
 
 test "not PE: a DOS executable and garbage" {

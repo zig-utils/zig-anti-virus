@@ -44,7 +44,12 @@ pub const Anomalies = packed struct(u8) {
     write_exec_segment: bool = false,
     data_beyond_eof: bool = false,
     headers_truncated: bool = false,
-    _: u4 = 0,
+    /// e_phentsize (with program headers) or e_shentsize (always) is not the size of a header
+    /// of this class.
+    bad_entry_size: bool = false,
+    /// The e_phentsize half of `bad_entry_size`: libclamav then reads no entry point at all.
+    bad_ph_entry_size: bool = false,
+    _: u2 = 0,
 };
 
 pub const Info = struct {
@@ -57,6 +62,31 @@ pub const Info = struct {
     segments: []Segment,
     sections: []Section,
     anomalies: Anomalies,
+
+    /// The entry point EP-relative signatures resolve against, as libclamav 1.5.4 does
+    /// (black-box): the file's first byte when it has no program headers or a zero e_entry
+    /// (whatever the sections say); else through the first program header of any type whose
+    /// memory range (p_vaddr up to p_vaddr + p_memsz) holds e_entry, as p_offset + (e_entry -
+    /// p_vaddr), even past p_filesz or the end of the file (a PT_NOTE, a .bss tail, the
+    /// p_filesz 0 segments of an objcopy --only-keep-debug file); null when no header holds it.
+    /// `ep_offset` stays the loader's view, through the bytes a PT_LOAD segment maps.
+    pub fn matchEntryPoint(info: *const Info) ?u64 {
+        if (info.entry == 0 or info.segments.len == 0) return 0;
+        for (info.segments) |s| {
+            if (info.entry < s.vaddr or info.entry - s.vaddr >= s.memsz) continue;
+            return std.math.add(u64, s.offset, info.entry - s.vaddr) catch continue;
+        }
+        return null;
+    }
+
+    /// Whether libclamav fails to read the headers, so that only absolute offsets resolve
+    /// (verify_vm.FileInfo.broken_exe): a program header entry size that is not the class's
+    /// (with program headers), a section header entry size that is not the class's (even with
+    /// no section headers, as llvm-objcopy --strip-sections leaves it: 0), headers past the end
+    /// of the file, or an entry point no program header's memory range holds.
+    pub fn matchBroken(info: *const Info) bool {
+        return info.anomalies.headers_truncated or info.anomalies.bad_entry_size or info.matchEntryPoint() == null;
+    }
 
     /// File offset of a virtual address, through PT_LOAD segments, then allocated sections.
     pub fn vaddrToOffset(info: *const Info, addr: u64) ?u64 {
@@ -117,6 +147,9 @@ pub fn parse(io: Io, src: Source, segments: []Segment, sections: []Section) Erro
 
     // Program headers.
     const ph_len: u16 = if (is64) 56 else 32;
+    const sh_len: u16 = if (is64) 64 else 40;
+    if (phnum != 0 and phentsize != ph_len) info.anomalies.bad_ph_entry_size = true;
+    if (info.anomalies.bad_ph_entry_size or shentsize != sh_len) info.anomalies.bad_entry_size = true;
     if (phnum != 0 and phentsize >= ph_len) {
         const n = @min(phnum, segments.len);
         var count: usize = 0;
@@ -154,7 +187,6 @@ pub fn parse(io: Io, src: Source, segments: []Segment, sections: []Section) Erro
     }
 
     // Section headers.
-    const sh_len: u16 = if (is64) 64 else 40;
     if (shnum != 0 and shentsize >= sh_len and shoff != 0) {
         const n = @min(shnum, sections.len);
         var count: usize = 0;
@@ -224,4 +256,77 @@ test "ELF fixtures: entry point and headers" {
         if (!e.malformed) try std.testing.expectEqual(e.sections, info.sections.len);
     }
     try std.testing.expect(seen >= 3);
+}
+
+test "the entry point and header damage as EP- and section-relative signatures see them" {
+    var segments: [max_headers]Segment = undefined;
+    var sections: [max_headers]Section = undefined;
+    const Want = struct { name: []const u8, ep: ?u64, broken: bool };
+    for ([_]Want{
+        .{ .name = "x86_64.elf", .ep = 256, .broken = false },
+        .{ .name = "i386-32.elf", .ep = 256, .broken = false },
+        .{ .name = "ppc32-be.elf", .ep = 256, .broken = false },
+        // No program headers: the first byte, although e_entry is 0 and no section maps it.
+        .{ .name = "relocatable.elf", .ep = 0, .broken = false },
+        .{ .name = "ep-outside.elf", .ep = null, .broken = true },
+        .{ .name = "truncated.elf", .ep = 256, .broken = true },
+    }) |want| {
+        const e = for (fixtures.exes) |e| {
+            if (std.mem.eql(u8, e.name, want.name)) break e;
+        } else return error.TestUnexpectedResult;
+        const info = try parse(std.testing.io, .{ .memory = e.bytes }, &segments, &sections);
+        try std.testing.expectEqual(want.ep, info.matchEntryPoint());
+        try std.testing.expectEqual(want.broken, info.matchBroken());
+    }
+    // Patched copies of x86_64.elf (ELF64 little-endian, two program and four section headers).
+    const base = for (fixtures.exes) |e| {
+        if (std.mem.eql(u8, e.name, "x86_64.elf")) break e.bytes;
+    } else return error.TestUnexpectedResult;
+    var buf: [4096]u8 = undefined;
+    const Patch = struct { at: usize, value: u64, len: u8, ep: ?u64, broken: bool, at2: ?usize = null, value2: u64 = 0, len2: u8 = 2 };
+    for ([_]Patch{
+        // e_entry 0 with program headers: the first byte.
+        .{ .at = 24, .value = 0, .len = 8, .ep = 0, .broken = false },
+        // No program headers, e_entry inside .text: still the first byte.
+        .{ .at = 56, .value = 0, .len = 2, .ep = 0, .broken = false },
+        // e_phentsize or e_shentsize of another size.
+        .{ .at = 54, .value = 64, .len = 2, .ep = 256, .broken = true },
+        .{ .at = 54, .value = 8, .len = 2, .ep = 0, .broken = true },
+        .{ .at = 58, .value = 40, .len = 2, .ep = 256, .broken = true },
+        .{ .at = 58, .value = 72, .len = 2, .ep = 256, .broken = true },
+        // No sections at all is fine; a section header table past the end is not.
+        .{ .at = 60, .value = 0, .len = 2, .ep = 256, .broken = false },
+        .{ .at = 40, .value = 0x100000, .len = 8, .ep = 256, .broken = true },
+        // With no sections, e_shentsize still has to be the class's: llvm-objcopy
+        // --strip-sections leaves 0 (and e_shnum and e_shoff 0).
+        .{ .at = 60, .value = 0, .len = 2, .ep = 256, .broken = true, .at2 = 58, .value2 = 0 },
+        .{ .at = 60, .value = 0, .len = 2, .ep = 256, .broken = true, .at2 = 58, .value2 = 40 },
+        // The entry point through any program header whose memory range holds it: a PT_NOTE
+        // (the first segment's type 4), a .bss tail past p_filesz, a p_filesz of 0 (an
+        // objcopy --only-keep-debug file), and the second segment.
+        .{ .at = 64, .value = 4, .len = 4, .ep = 256, .broken = false },
+        .{ .at = 96, .value = 0x80, .len = 8, .ep = 256, .broken = false },
+        .{ .at = 96, .value = 0, .len = 8, .ep = 256, .broken = false },
+        .{ .at = 24, .value = 0x600280, .len = 8, .ep = 0x280, .broken = false },
+        .{ .at = 24, .value = 0x6002f0, .len = 8, .ep = 0x2f0, .broken = false, .at2 = 0x78 + 32, .value2 = 0x10, .len2 = 8 },
+        // In no header's memory range: unreadable.
+        .{ .at = 24, .value = 0x600300, .len = 8, .ep = null, .broken = true },
+    }) |c| {
+        const bytes = buf[0..base.len];
+        @memcpy(bytes, base);
+        for ([_]struct { ?usize, u64, u8 }{ .{ c.at, c.value, c.len }, .{ c.at2, c.value2, c.len2 } }) |p| {
+            const at = p[0] orelse continue;
+            switch (p[2]) {
+                2 => std.mem.writeInt(u16, bytes[at..][0..2], @intCast(p[1]), .little),
+                4 => std.mem.writeInt(u32, bytes[at..][0..4], @intCast(p[1]), .little),
+                else => std.mem.writeInt(u64, bytes[at..][0..8], p[1], .little),
+            }
+        }
+        const info = try parse(std.testing.io, .{ .memory = bytes }, &segments, &sections);
+        std.testing.expectEqual(c.ep, info.matchEntryPoint()) catch |err| {
+            std.debug.print("patch at {d}\n", .{c.at});
+            return err;
+        };
+        try std.testing.expectEqual(c.broken, info.matchBroken());
+    }
 }

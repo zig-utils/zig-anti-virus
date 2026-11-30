@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Write PE32 files with layout edge cases for formats.py: unaligned raw pointers and sizes,
-small and odd file alignments, entry points in the headers, outside every section and in the
-last byte of a section, truncated and empty sections, PE32+ and many sections.
+small and odd file alignments, entry points in the headers, in the header area past
+SizeOfHeaders, outside every section and in the last byte of a section, truncated and empty
+sections, headers over the first section, PE32+, an unknown optional header magic and many
+sections.
 
   gen_pe.py OUTDIR
 """
@@ -10,7 +12,7 @@ import struct
 import sys
 
 
-def pe(sections, ep, file_align=0x200, sect_align=0x1000, plus=False, size_of_headers=0x200, total=None, nsect_field=None):
+def pe(sections, ep, file_align=0x200, sect_align=0x1000, plus=False, size_of_headers=0x200, total=None, nsect_field=None, magic=None):
     """sections: [(name, va, vsize, raw_ptr, raw_size, flags)]"""
     opt_size = 0xF0 if plus else 0xE0
     h = bytearray(max(size_of_headers, 0x400))
@@ -19,7 +21,7 @@ def pe(sections, ep, file_align=0x200, sect_align=0x1000, plus=False, size_of_he
     h[0x40:0x44] = b"PE\0\0"
     struct.pack_into("<HHIIIHH", h, 0x44, 0x8664 if plus else 0x14C, nsect_field if nsect_field is not None else len(sections), 0, 0, 0, opt_size, 0x0102 if not plus else 0x0022)
     o = 0x58
-    struct.pack_into("<H", h, o, 0x20B if plus else 0x10B)
+    struct.pack_into("<H", h, o, magic if magic is not None else 0x20B if plus else 0x10B)
     struct.pack_into("<I", h, o + 16, ep)
     struct.pack_into("<I", h, o + 20, 0x1000)
     if plus:
@@ -75,6 +77,14 @@ def main():
         "zero-sections": pe([], 0x100),
         "big-filealign": pe([(b".text", 0x1000, 0x200, 0x1000, 0x200, TEXT)], 0x1010, file_align=0x1000),
         "odd-filealign": pe([(b".text", 0x1000, 0x200, 0x400, 0x200, TEXT)], 0x1010, file_align=0x300),
+        # The header area runs to SizeOfHeaders rounded up to SectionAlignment: an entry point
+        # there is its own file offset while it is inside the file, even where a section starts
+        # below it.
+        "ep-header-gap": pe([(b".text", 0x1000, 0x200, 0x400, 0x200, TEXT)], 0x300),
+        "ep-header-gap-past-eof": pe([(b".text", 0x1000, 0x200, 0x400, 0x200, TEXT)], 0x900),
+        "headers-over-section": pe([(b".text", 0x1000, 0x200, 0x1200, 0x200, TEXT), (b".data", 0x2000, 0x200, 0x1400, 0x200, DATA)], 0x1010, size_of_headers=0x1200),
+        "headers-over-section-next": pe([(b".text", 0x1000, 0x200, 0x1200, 0x200, TEXT), (b".data", 0x2000, 0x200, 0x1400, 0x200, DATA)], 0x2010, size_of_headers=0x1200),
+        "rom-magic": pe([(b".text", 0x1000, 0x200, 0x400, 0x200, TEXT), (b".data", 0x2000, 0x200, 0x600, 0x200, DATA)], 0x1010, magic=0x107),
     }
     for name, data in cases.items():
         with open(os.path.join(out, name + ".exe"), "wb") as f:
