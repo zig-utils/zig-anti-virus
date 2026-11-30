@@ -33,3 +33,14 @@ yara-unsupported sig1 zav=REJECTS
 yara-unsupported sig2 zav=REJECTS
 yara-unsupported sig3 zav=REJECTS
 yara-unsupported sig4 zav=REJECTS
+# .cdb on a ZIP64 archive: libclamav 1.5.4 checks the central directory's 32-bit size fields
+# as written (0xFFFFFFFF) and fewer members; zav checks the ZIP64 extended sizes it decodes.
+cdb-zip-methods s6 zav=Diff.Cdb.Method.Real3000
+# SEx on a PE file of 256 KiB or more: libclamav 1.5.4 matches a plain .ndb body (its
+# Boyer-Moore matcher) only at the section's first byte, and keeps the whole section for a body
+# with a wildcard, an .ldb subsignature or Sx+n,maxshift. zav keeps the section for all of them,
+# as documented. Only 4 .ndb signatures in the official databases use SEx.
+offsets-real-pe-large s2 zav=Off.Large.LdbSE1 Off.Large.S1Shift Off.Large.SE1 Off.Large.SE1Start Off.Large.SE1Wildcard
+# Sx past the 1024 section headers zav keeps (pe.max_sections): libclamav 1.5.4 resolves every
+# section. zav reads every header for the entry point, SL and NumberOfSections, and keeps 1024.
+offsets-real-pe-many-sections s1 zav=Off.Many.Count Off.Many.Ep Off.Many.SL

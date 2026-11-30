@@ -851,8 +851,51 @@ fn cdbLine(random: std.Random) void {
     var fba: std.heap.FixedBufferAllocator = .init(&mem);
     if (zav.compile.cdb.parseLine(fba.allocator(), line, &column)) |rule| {
         if ((rule.filename_regex != null) != (rule.filename_program != null)) @panic("fuzz: cdb regex without a program");
-        if (rule.filename_program) |blob| _ = zav.regex.Program.load(blob) catch @panic("fuzz: cdb regex program does not load");
-        if (rule.file_pos) |p| if (p.lo == 0) @panic("fuzz: cdb position 0");
+        // A filename regex is a linear program or, with word anchors, a backtracking one.
+        if (rule.filename_program) |blob| {
+            const loads = if (std.mem.startsWith(u8, blob, zav.regex.bt.magic))
+                if (zav.regex.bt.Program.load(blob)) |_| true else |_| false
+            else if (zav.regex.Program.load(blob)) |_| true else |_| false;
+            if (!loads) @panic("fuzz: cdb regex program does not load");
+        }
+        // Whatever loads builds a table that opens, and its record matches a member at the
+        // rule's own range endpoints exactly when no range is reversed (libclamav loads a
+        // reversed range, which matches nothing) and the position fits a u32 (none is larger).
+        if (rule.filename_program == null) {
+            const cdb_match = zav.match.container;
+            const bytes = cdb_match.build(fba.allocator(), &.{rule}, &.{1}, &.{null}) catch return;
+            const image = fba.allocator().alignedAlloc(u8, .@"8", bytes.len) catch return;
+            @memcpy(image, bytes);
+            const t = cdb_match.CdbTable.init(image, null) catch @panic("fuzz: cdb table does not open");
+            if (t.records[0].flags & cdb_match.has_crc != 0) @panic("fuzz: cdb record sets the reserved CRC flag");
+            const Range = ?zav.compile.ir.Range;
+            var reversed = false;
+            for ([_]Range{ rule.container_size, rule.size_in_container, rule.size_real, rule.file_pos }) |r| {
+                if (r) |x| if (x.lo > x.hi) {
+                    reversed = true;
+                };
+            }
+            const too_far = if (rule.file_pos) |x| x.lo > std.math.maxInt(u32) else false;
+            const at = struct {
+                fn f(r: Range, hi: bool) u64 {
+                    const x = r orelse return 0;
+                    return if (hi) x.hi else x.lo;
+                }
+            }.f;
+            for ([_]bool{ false, true }) |hi| {
+                const m: cdb_match.Member = .{
+                    .container_type = if (rule.container) |c| @fromBackingInt(@intCast(c)) else .zip,
+                    .container_size = at(rule.container_size, hi),
+                    .name = "x",
+                    .size_in_container = at(rule.size_in_container, hi),
+                    .size_real = at(rule.size_real, hi),
+                    .encrypted = rule.encrypted orelse false,
+                    .position = @intCast(@min(at(rule.file_pos, hi), std.math.maxInt(u32))),
+                };
+                const got = t.check(m, null) catch @panic("fuzz: cdb record without a regex is undecided");
+                if ((got != null) != (!reversed and !too_far)) @panic("fuzz: cdb record and its rule's ranges disagree");
+            }
+        }
     } else |_| {
         if (column > line.len) @panic("fuzz: cdb column out of range");
     }

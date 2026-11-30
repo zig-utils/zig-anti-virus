@@ -178,11 +178,23 @@ jobs:
           corpus="$RUNNER_TEMP/corpus"
           tools/diff/build_corpus.sh "$corpus/zig"
           python3 tools/diff/gen_pe.py "$corpus/pe-edge"
+          python3 tools/diff/gen_elf.py "$corpus/elf-edge"
           dirs="$corpus"
           if [ "$RUNNER_OS" = Linux ]; then dirs="$dirs /usr/bin /usr/lib/x86_64-linux-gnu"; fi
           if [ "$RUNNER_OS" = macOS ]; then dirs="$dirs /opt/homebrew/bin /opt/homebrew/lib"; fi
           # clamscan --debug costs about 50 ms a file: bounded so the job stays short.
           python3 tools/diff/formats.py --limit 2500 --work "$RUNNER_TEMP/fwork" $dirs
+      - name: Fixed-offset signatures on the same executables
+        timeout-minutes: 60
+        run: |
+          # The corpus the step above built, and the same system directories and limit.
+          dirs="$RUNNER_TEMP/corpus"
+          if [ "$RUNNER_OS" = Linux ]; then dirs="$dirs /usr/bin /usr/lib/x86_64-linux-gnu"; fi
+          if [ "$RUNNER_OS" = macOS ]; then dirs="$dirs /opt/homebrew/bin /opt/homebrew/lib"; fi
+          # zav-diff writes (and fsyncs) a database per signature: on a tmpfs where there is one.
+          tmp="$RUNNER_TEMP/otmp"
+          if [ -d /dev/shm ]; then tmp=/dev/shm/zav-offsets; fi
+          python3 tools/diff/offsets.py --limit 2500 --work "$RUNNER_TEMP/owork" --tmp "$tmp" $dirs
       - name: Text and HTML normalisers
         run: |
           py=$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')
