@@ -248,6 +248,9 @@ pub fn build(b: *std.Build) void {
     run_diff.addFileArg(b.path("tests/differential/known.txt"));
     run_diff.addArg("--tmp");
     _ = run_diff.addOutputDirectoryArg("zav-diff-tmp");
+    // fixture(NAME) sample terms read the committed format fixtures.
+    run_diff.addArg("--fixtures");
+    run_diff.addDirectoryArg(b.path("src/fmt/fixtures"));
     run_diff.addDirectoryArg(b.path("tests/differential/cases"));
     // Case files are read from a directory, which the cache does not hash: always run.
     run_diff.has_side_effects = true;
@@ -368,6 +371,24 @@ pub fn build(b: *std.Build) void {
     const io_check_step = b.step("io-check", "Verify the small-file I/O corpus (pass mode, directory and count after --)");
     io_check_step.dependOn(&b.addInstallArtifact(io_check, .{}).step);
     io_check_step.dependOn(&run_io_check.step);
+
+    // P5.20: process memory and wall time on the adversarial corpus with default limits, N
+    // workers sharing one big-window budget (docs/experiments/P5-adversarial-memory.md).
+    const adversarial_mem = b.addExecutable(.{
+        .name = "adversarial-mem",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/adversarial_mem.zig"),
+            .target = target,
+            .optimize = if (optimize == .debug) .safe else optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zav", .module = zav }},
+        }),
+    });
+    const run_adversarial_mem = b.addRunArtifact(adversarial_mem);
+    run_adversarial_mem.addPassthruArgs();
+    const adversarial_mem_step = b.step("adversarial-mem", "Process memory on the adversarial corpus (pass --threads N, --engine walk|layer|all after --)");
+    adversarial_mem_step.dependOn(&b.addInstallArtifact(adversarial_mem, .{}).step);
+    adversarial_mem_step.dependOn(&run_adversarial_mem.step);
 
     // Kernel benchmarks (zig-bench is a lazy dependency, fetched only by this step).
     const bench_step = b.step("bench", "Run kernel benchmarks and write a JSON result file");
