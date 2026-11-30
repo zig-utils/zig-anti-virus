@@ -161,6 +161,10 @@ pub fn walk(w: *Walker, cursor: *archive.Cursor) Error!void {
         };
         if (has_data and size > 0) {
             cursor.container_type = if (std.mem.eql(u8, h.field(257, 5), "ustar")) .posix_tar else .old_tar;
+            // libclamav counts and checks the same entries, under the header's 100-byte name
+            // field alone: no ustar prefix, GNU long name or pax path (black-box, cdb.case).
+            cursor.position +|= 1;
+            cursor.checkCdb(name, archive.cstr(h.field(0, 100)), size);
             if (!try cursor.member(name, size, .member)) return;
             cursor.skip(padded - size) catch return;
         } else {

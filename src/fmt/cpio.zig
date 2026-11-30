@@ -74,12 +74,16 @@ pub fn walk(w: *Walker, cursor: *archive.Cursor) container.Error!void {
         cursor.skip(pad(variant, header_len + name_size)) catch |e| return end(w, e, false);
         if (std.mem.eql(u8, name, "TRAILER!!!")) return;
         const is_regular = (mode & 0o170000) == 0o100000;
+        cursor.container_type = switch (variant) {
+            .newc => if (std.mem.eql(u8, &magic, "070702")) .cpio_crc else .cpio_newc,
+            .odc => .cpio_odc,
+            .bin_le, .bin_be => .cpio_old,
+        };
+        // libclamav counts every entry and checks all but directories against `.cdb`
+        // signatures, symbolic links included (black-box, cdb.case).
+        cursor.position +|= 1;
+        if ((mode & 0o170000) != 0o040000) cursor.checkCdb(name, name, file_size);
         if (is_regular and file_size > 0) {
-            cursor.container_type = switch (variant) {
-                .newc => if (std.mem.eql(u8, &magic, "070702")) .cpio_crc else .cpio_newc,
-                .odc => .cpio_odc,
-                .bin_le, .bin_be => .cpio_old,
-            };
             if (!try cursor.member(name, file_size, .member)) return;
         } else {
             cursor.skip(file_size) catch |e| return end(w, e, false);

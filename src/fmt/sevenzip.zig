@@ -463,10 +463,39 @@ const Archive = struct {
             @memcpy(a.names[a.names_len..][0..len], e[0..len]);
             a.names_len += len;
         }
-        for (a.names[start..a.names_len]) |*ch| if (ch.* == '\\') {
+        // Kept as stored until the `.cdb` checks are done (`slashNames`).
+        return a.names[start..a.names_len];
+    }
+
+    /// Member paths use '/': 7-Zip stores '\\'.
+    fn slashNames(a: *Archive) void {
+        for (a.names[0..a.names_len]) |*ch| if (ch.* == '\\') {
             ch.* = '/';
         };
-        return a.names[start..a.names_len];
+    }
+
+    /// Check every file with data against `.cdb` signatures, encrypted folders included, before
+    /// anything is decoded. libclamav 1.5.4 (black-box, cdb.case) names a file as stored, counts
+    /// every file from 0 (directories and empty files take a position but are not checked),
+    /// gives no size in the container, and reports AES-encrypted files as not encrypted.
+    fn checkCdb(a: *Archive, hook: *const container.CdbHook) void {
+        const w = a.w;
+        var sub: usize = 0;
+        for (a.files[0..a.nfiles], 0..) |f, i| {
+            if (!f.has_stream) continue;
+            defer sub += 1;
+            w.path.push(f.name);
+            defer w.path.pop();
+            hook.check(w, .{
+                .container_type = .@"7z",
+                .container_size = a.src.len().?,
+                .name = f.name,
+                .size_in_container = 0,
+                .size_real = if (sub < a.nsub) a.sub_sizes[sub] else 0,
+                .encrypted = false,
+                .position = @intCast(@min(i, std.math.maxInt(u32))),
+            });
+        }
     }
 
     fn skipDigests(c: *Cursor, n: u64) HeaderError!void {
@@ -500,6 +529,8 @@ const Archive = struct {
             a.nsub = a.nfolders;
             for (a.folders[0..a.nfolders]) |*f| f.nsub = 1;
         }
+        if (w.options.cdb) |hook| a.checkCdb(hook);
+        a.slashNames();
         var sub: usize = 0;
         var file: usize = 0;
         for (0..a.nfolders) |fi| {

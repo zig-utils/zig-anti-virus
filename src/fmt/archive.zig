@@ -16,7 +16,7 @@ pub const Cursor = struct {
     reader: ?*Io.Reader = null,
     off: u64 = 0,
     /// For `.cdb` checks: the archive's type (set by the format walker as it learns it), its
-    /// size when known, and the 1-based position of the last member handed out.
+    /// size when known, and the 1-based position of the last entry counted.
     container_type: ClType = .any,
     container_size: ?u64 = null,
     position: u32 = 0,
@@ -51,25 +51,29 @@ pub const Cursor = struct {
         return src.len().? -| c.off;
     }
 
+    /// Check the entry at `position` against `.cdb` signatures under `name`, the name libclamav
+    /// gives it; its path in the walk is `path_name`. The format walker counts entries and
+    /// decides which are checked: libclamav's choices differ by format.
+    pub fn checkCdb(c: *Cursor, path_name: []const u8, name: []const u8, size: u64) void {
+        const hook = c.w.options.cdb orelse return;
+        // tar and cpio store members as they are: one size, no encryption, no CRC kept.
+        c.w.path.push(path_name);
+        defer c.w.path.pop();
+        hook.check(c.w, .{
+            .container_type = c.container_type,
+            .container_size = if (c.positional) |src| src.len().? else c.container_size,
+            .name = name,
+            .size_in_container = size,
+            .size_real = size,
+            .encrypted = false,
+            .position = c.position,
+        });
+    }
+
     /// Scan the next `size` bytes as a member named `name` and step past them. A member that runs
     /// past the end of a positional archive is scanned as far as it goes and reported malformed;
     /// false then tells the caller nothing follows.
     pub fn member(c: *Cursor, name: []const u8, size: u64, kind: container.Kind) container.Error!bool {
-        c.position +|= 1;
-        if (c.w.options.cdb) |hook| {
-            // tar and cpio store members as they are: one size, no encryption, no CRC kept.
-            c.w.path.push(name);
-            defer c.w.path.pop();
-            hook.check(c.w, .{
-                .container_type = c.container_type,
-                .container_size = if (c.positional) |src| src.len().? else c.container_size,
-                .name = name,
-                .size_in_container = size,
-                .size_real = size,
-                .encrypted = false,
-                .position = c.position,
-            });
-        }
         if (c.positional) |src| {
             const avail = @min(size, src.len().? -| c.off);
             if (avail < size) c.w.notice(.malformed, "member runs past the end of the archive");

@@ -288,12 +288,13 @@ fn scanListed(w: *Walker, src: Source, entries: []Entry, buf: []u8) Error!void {
         if (w.halt != null) return error.Halted;
         const name = name_buf[0..@min(e.name_len, max_name)];
         src.readAllAt(w.io, e.cd_off +| 46, name) catch continue;
-        if (!isDirectory(name, e.csize)) position +|= 1;
+        // libclamav counts directories too (black-box, cdb.case).
+        position +|= 1;
         if (e.skip) {
             if (e.data_off > total or e.data_off == 0) w.notice(.malformed, "zip: entry has no readable local header");
             continue;
         }
-        try member(w, src, name, e.data_off, e.csize, e.usize, e.method, e.flags, .{ .crc = e.crc, .position = position });
+        try member(w, src, name, e.data_off, e.csize, e.usize, e.method, e.flags, .{ .position = position });
     }
 }
 
@@ -362,8 +363,8 @@ fn walkLocal(w: *Walker, src: Source, listed: []const Entry, total: u64, base: u
             }
             const name = name_buf[0..@min(l.name_len, max_name)];
             src.readAllAt(w.io, off +| 30, name) catch return;
-            if (!isDirectory(name, l.csize)) unlisted += 1;
-            try member(w, src, name, l.data_off, @min(csize, total -| l.data_off), if (known) l.usize else 0, l.method, l.flags, .{ .crc = l.crc, .position = @intCast(@min(listed.len + unlisted, std.math.maxInt(u32))) });
+            unlisted += 1;
+            try member(w, src, name, l.data_off, @min(csize, total -| l.data_off), if (known) l.usize else 0, l.method, l.flags, .{ .position = @intCast(@min(listed.len + unlisted, std.math.maxInt(u32))) });
         }
         off = l.data_off +| csize;
         if (l.flags & 8 != 0) off +|= descriptorLen(w, src, off);
@@ -405,9 +406,8 @@ fn findSig(w: *Walker, src: Source, from: u64, total: u64) ?u64 {
 
 /// What a member contributes to `.cdb` checks beyond its sizes and flags.
 const Meta = struct {
-    crc: u32,
-    /// 1-based among the files (directories do not count), in central directory order;
-    /// local entries the directory does not list follow.
+    /// 1-based among the entries (directories count, as in libclamav), in central directory
+    /// order; local entries the directory does not list follow.
     position: u32,
 };
 
@@ -416,21 +416,22 @@ fn isDirectory(name: []const u8, csize: u64) bool {
 }
 
 fn member(w: *Walker, src: Source, name: []const u8, data_off: u64, csize: u64, usize_v: u64, method: u16, flags: u16, meta: Meta) Error!void {
-    if (isDirectory(name, csize)) return;
+    // Directories are checked against `.cdb` signatures too ("dir/", sizes 0), then skipped.
     if (w.options.cdb) |hook| {
         w.path.push(name);
         defer w.path.pop();
         hook.check(w, .{
-            .container_type = .zip,
+            // An OOXML document is a ZIP that libclamav types CL_TYPE_OOXML_*.
+            .container_type = hook.rootType(w) orelse .zip,
             .container_size = src.len().?,
             .name = name,
             .size_in_container = csize,
             .size_real = usize_v,
             .encrypted = flags & 1 != 0 or method == 99,
             .position = meta.position,
-            .crc = meta.crc,
         });
     }
+    if (isDirectory(name, csize)) return;
     if (flags & 1 != 0 or method == 99) {
         w.path.push(name);
         defer w.path.pop();
