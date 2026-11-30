@@ -92,7 +92,7 @@ def main():
         for line in r.stdout.decode("utf-8", "replace").splitlines():
             parts = line.split("\t")
             if len(parts) >= 4:
-                zav[parts[0]] = parts[1:]
+                zav[parts[0]] = parts[1:4]
 
     counts = {}
     shown = 0

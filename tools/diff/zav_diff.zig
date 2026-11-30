@@ -1,11 +1,11 @@
 //! zav-diff: the zav side of the differential suite against libclamav (and yara).
 //!
-//!   zav-diff check [--tmp DIR] [--known FILE] CASES...
+//!   zav-diff check [--tmp DIR] [--known FILE] [--fixtures DIR] CASES...
 //!       Compile every signature of every case, scan every sample, and compare the verdicts with
 //!       the expectations recorded from clamscan (`=>` in the case files). Differences listed in
 //!       the known file are reported but do not fail; a listed difference that no longer occurs
 //!       does fail, so the list stays exact. Exit 0 when everything agrees, 1 otherwise.
-//!   zav-diff materialize --out DIR CASES...
+//!   zav-diff materialize --out DIR [--fixtures DIR] CASES...
 //!       Write each case's databases and samples for clamscan: DIR/<case>/all.<ext> (every
 //!       signature the case expects ClamAV to load), DIR/<case>/sig<N>.<ext> (one per signature)
 //!       and DIR/<case>/s<N> (samples), plus DIR/<case>/manifest.
@@ -23,6 +23,7 @@
 //!   ndb! Diff.Bad:0:*:4             a signature ClamAV refuses to load
 //!   sample bin "A\x12C" => Diff.Name
 //!   sample 40*"A" x"00 ff" => OK
+//!   sample fixture(archive-stored.zip) => Diff.Cdb      a committed file from src/fmt/fixtures
 //!
 //! Scanning is the engine's layer scan (engine/layerscan.zig), libclamav's per-object semantics:
 //! hashes, file typing with the database's type magics (binary data with an HTML tag is HTML),
@@ -104,7 +105,7 @@ pub const Case = struct {
 pub const ParseError = error{ BadCase, OutOfMemory };
 
 /// Parse case files. Everything is allocated in `arena`.
-pub fn parseCases(arena: std.mem.Allocator, file: []const u8, text: []const u8, out: *std.ArrayList(Case), diag: *Diag) ParseError!void {
+pub fn parseCases(arena: std.mem.Allocator, file: []const u8, text: []const u8, out: *std.ArrayList(Case), diag: *Diag, fx: *const Fixtures) ParseError!void {
     var lines = std.mem.splitScalar(u8, text, '\n');
     var line_no: usize = 0;
     var current: ?*Case = null;
@@ -136,7 +137,7 @@ pub fn parseCases(arena: std.mem.Allocator, file: []const u8, text: []const u8, 
         }
         const c = current orelse return diag.fail(file, line_no, "a signature or sample before the first case");
         if (std.mem.eql(u8, word, "sample")) {
-            try c.samples.append(arena, try parseSample(arena, rest, file, line_no, diag));
+            try c.samples.append(arena, try parseSampleWith(arena, rest, file, line_no, diag, fx));
             continue;
         }
         if (std.mem.eql(u8, word, "yara") and std.mem.eql(u8, rest, "<<")) {
@@ -166,7 +167,33 @@ pub const Diag = struct {
     }
 };
 
+/// Where `fixture(NAME)` sample terms read from: the committed format fixtures
+/// (src/fmt/fixtures, relative to the working directory unless --fixtures says otherwise).
+pub const Fixtures = struct {
+    io: ?Io = null,
+    path: []const u8 = default_fixtures,
+
+    pub const default_fixtures = "src/fmt/fixtures";
+
+    /// NAME.bin when it exists (the archive-, exe- and docs/ fixtures), else NAME (mail/*.eml).
+    fn read(fx: *const Fixtures, arena: std.mem.Allocator, name: []const u8) ?[]const u8 {
+        const io = fx.io orelse return null;
+        if (name.len == 0 or name[0] == '/' or std.mem.indexOf(u8, name, "..") != null) return null;
+        var dir = Io.Dir.cwd().openDir(io, fx.path, .{}) catch return null;
+        defer dir.close(io);
+        const with_bin = std.fmt.allocPrint(arena, "{s}.bin", .{name}) catch return null;
+        for ([_][]const u8{ with_bin, name }) |sub| {
+            return dir.readFileAlloc(io, sub, arena, .limited(64 * 1024 * 1024)) catch continue;
+        }
+        return null;
+    }
+};
+
 fn parseSample(arena: std.mem.Allocator, text: []const u8, file: []const u8, line: usize, diag: *Diag) ParseError!Sample {
+    return parseSampleWith(arena, text, file, line, diag, &.{});
+}
+
+fn parseSampleWith(arena: std.mem.Allocator, text: []const u8, file: []const u8, line: usize, diag: *Diag, fx: *const Fixtures) ParseError!Sample {
     const arrow = std.mem.lastIndexOf(u8, text, "=>") orelse return diag.fail(file, line, "sample without => expectation");
     var bytes: std.ArrayList(u8) = .empty;
     var p = std.mem.trim(u8, text[0..arrow], " \t");
@@ -181,7 +208,19 @@ fn parseSample(arena: std.mem.Allocator, text: []const u8, file: []const u8, lin
             p = p[digits + 1 ..];
         }
         var term: std.ArrayList(u8) = .empty;
-        if (std.mem.startsWith(u8, p, "bin")) {
+        if (std.mem.startsWith(u8, p, "fixture(")) {
+            // fixture(NAME) or fixture(NAME, SKIP): a committed fixture file, without its
+            // first SKIP bytes (the exe- fixtures start with fixtures.exe_prefix).
+            const close = std.mem.indexOfScalar(u8, p, ')') orelse return diag.fail(file, line, "unterminated fixture(");
+            const inner = p[8..close];
+            const comma = std.mem.indexOfScalar(u8, inner, ',');
+            const name = std.mem.trim(u8, inner[0 .. comma orelse inner.len], " \t");
+            const skip = if (comma) |c| std.fmt.parseInt(usize, std.mem.trim(u8, inner[c + 1 ..], " \t"), 0) catch return diag.fail(file, line, "bad fixture skip") else 0;
+            const data = fx.read(arena, name) orelse return diag.fail(file, line, "fixture not found (see --fixtures)");
+            if (skip > data.len) return diag.fail(file, line, "fixture skip past its end");
+            try term.appendSlice(arena, data[skip..]);
+            p = p[close + 1 ..];
+        } else if (std.mem.startsWith(u8, p, "bin")) {
             try term.appendSlice(arena, bin_marker);
             p = p[3..];
         } else if (std.mem.startsWith(u8, p, "pad(")) {
@@ -404,8 +443,8 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn usage(app: App) !u8 {
     try app.err.writeAll(
-        \\usage: zav-diff check [--tmp DIR] [--known FILE] CASES...
-        \\       zav-diff materialize --out DIR CASES...
+        \\usage: zav-diff check [--tmp DIR] [--known FILE] [--fixtures DIR] CASES...
+        \\       zav-diff materialize --out DIR [--fixtures DIR] CASES...
         \\       zav-diff scan [--tmp DIR] [--per-sig] --sigs FILE... -- PATH...
         \\       zav-diff rejects FILE...
         \\       zav-diff members PATH...
@@ -414,7 +453,8 @@ fn usage(app: App) !u8 {
     return 2;
 }
 
-fn loadCases(app: App, paths: []const []const u8) !std.ArrayList(Case) {
+fn loadCases(app: App, paths: []const []const u8, fixtures_path: []const u8) !std.ArrayList(Case) {
+    const fx: Fixtures = .{ .io = app.io, .path = fixtures_path };
     var cases: std.ArrayList(Case) = .empty;
     // A directory stands for the .case files in it, in name order.
     var files: std.ArrayList([]const u8) = .empty;
@@ -435,7 +475,7 @@ fn loadCases(app: App, paths: []const []const u8) !std.ArrayList(Case) {
     for (files.items) |path| {
         const text = try Io.Dir.cwd().readFileAlloc(app.io, path, app.arena, .limited(64 * 1024 * 1024));
         var diag: Diag = .{};
-        parseCases(app.arena, path, text, &cases, &diag) catch |e| {
+        parseCases(app.arena, path, text, &cases, &diag, &fx) catch |e| {
             try app.err.print("zav-diff: {s}\n", .{diag.msg});
             return e;
         };
@@ -546,12 +586,16 @@ fn check(app: App, args: []const []const u8) !u8 {
     var refusals_known = false;
     var refused: usize = 0;
     var known_path: ?[]const u8 = null;
+    var fixtures_path: []const u8 = Fixtures.default_fixtures;
     var paths: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--tmp") and i + 1 < args.len) {
             i += 1;
             tmp_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--fixtures") and i + 1 < args.len) {
+            i += 1;
+            fixtures_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--known") and i + 1 < args.len) {
             i += 1;
             known_path = args[i];
@@ -561,7 +605,7 @@ fn check(app: App, args: []const []const u8) !u8 {
             refusals_known = true;
         } else try paths.append(app.arena, args[i]);
     }
-    const cases = try loadCases(app, paths.items);
+    const cases = try loadCases(app, paths.items, fixtures_path);
     const known = try loadKnown(app, known_path);
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(app.io, tmp_path);
@@ -692,16 +736,20 @@ fn joinResult(arena: std.mem.Allocator, names: []const []const u8) ![]const u8 {
 
 fn materialize(app: App, args: []const []const u8) !u8 {
     var out_path: ?[]const u8 = null;
+    var fixtures_path: []const u8 = Fixtures.default_fixtures;
     var paths: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
             i += 1;
             out_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--fixtures") and i + 1 < args.len) {
+            i += 1;
+            fixtures_path = args[i];
         } else try paths.append(app.arena, args[i]);
     }
     const root_path = out_path orelse return usage(app);
-    const cases = try loadCases(app, paths.items);
+    const cases = try loadCases(app, paths.items, fixtures_path);
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(app.io, root_path);
     var root = try cwd.openDir(app.io, root_path, .{});
@@ -1039,8 +1087,14 @@ fn membersCmd(app: App, paths: []const []const u8) !u8 {
 }
 
 /// What zav's format parsers say about executables, one line per file, tab-separated:
-/// `PATH FORMAT EP SECTIONS` where EP is the entry point file offset (`-` for none) and
-/// SECTIONS is `offset+size,...` (PE: the loader-aligned raw ranges). For tools/diff/formats.py.
+/// `PATH FORMAT EP SECTIONS MATCH_EP` where EP is the entry point file offset clamscan --debug
+/// prints for the file (libclamav's, not the loader's; `-` for none),
+/// SECTIONS is `offset+size,...` (PE: the loader-aligned raw ranges) and MATCH_EP is the entry
+/// point EP-relative signatures resolve against, `-` for none or `unresolved` when libclamav
+/// cannot read the headers and only absolute offsets resolve. A PE or ELF file whose headers
+/// do not parse at all is `-` with no sections and `unresolved` too, as the layer scan treats
+/// it; a Mach-O file that does not parse is `broken`. For tools/diff/formats.py and
+/// tools/diff/offsets.py.
 fn infoCmd(app: App, args: []const []const u8) !u8 {
     const scanner = try Scanner.init(app.gpa, app.io);
     defer scanner.deinit();
@@ -1052,23 +1106,35 @@ fn infoCmd(app: App, args: []const []const u8) !u8 {
         const src: zav.engine.source.Source = .{ .memory = data };
         const format = zav.fmt.detect.detect(data[0..@min(data.len, zav.fmt.detect.head_len)]);
         var ep: ?u64 = null;
+        var match_ep: ?u64 = null;
+        var unresolved = false;
         var secs: std.ArrayList(u8) = .empty;
         var ok = true;
         switch (format) {
             .pe => if (zav.fmt.pe.parse(app.io, src, scanner.pe_sections)) |info| {
-                ep = info.ep_offset;
+                // libclamav's entry point, which clamscan --debug prints too (not the loader's),
+                // and prints none for headers it cannot read.
+                match_ep = info.matchEntryPoint();
+                ep = if (info.matchBroken()) null else match_ep;
+                unresolved = info.matchBroken();
                 for (info.sections) |sec| try secs.print(app.arena, "{d}+{d},", .{ sec.raw_off, sec.raw_size });
             } else |_| {
-                ok = false;
+                unresolved = true;
             },
             .elf => if (zav.fmt.elf.parse(app.io, src, scanner.elf_segments, scanner.elf_sections)) |info| {
-                ep = info.ep_offset;
+                match_ep = info.matchEntryPoint();
+                // What clamscan --debug prints: libclamav's entry point (through any program
+                // header's memory range), none without program headers, with e_entry 0 or with
+                // a program header entry size it cannot read.
+                ep = if (info.segments.len == 0 or info.entry == 0 or info.anomalies.bad_ph_entry_size) null else match_ep;
+                unresolved = info.matchBroken();
                 for (info.sections) |sec| try secs.print(app.arena, "{d}+{d},", .{ sec.offset, sec.size });
             } else |_| {
-                ok = false;
+                unresolved = true;
             },
             .macho => if (zav.fmt.macho.parse(app.io, src, scanner.macho_segments, scanner.macho_sections)) |info| {
                 ep = info.matchEntryPoint();
+                match_ep = ep;
                 for (info.sections) |sec| try secs.print(app.arena, "{d}+{d},", .{ sec.offset, sec.size });
             } else |_| {
                 ok = false;
@@ -1076,12 +1142,17 @@ fn infoCmd(app: App, args: []const []const u8) !u8 {
             else => {},
         }
         if (!ok) {
-            try app.out.print("{s}\t{t}\tbroken\t\n", .{ path, format });
+            try app.out.print("{s}\t{t}\tbroken\t\t-\n", .{ path, format });
             continue;
         }
-        if (ep) |e| {
-            try app.out.print("{s}\t{t}\t{d}\t{s}\n", .{ path, format, e, secs.items });
-        } else try app.out.print("{s}\t{t}\t-\t{s}\n", .{ path, format, secs.items });
+        try app.out.print("{s}\t{t}\t", .{ path, format });
+        if (ep) |e| try app.out.print("{d}", .{e}) else try app.out.writeByte('-');
+        try app.out.print("\t{s}\t", .{secs.items});
+        if (unresolved) {
+            try app.out.writeAll("unresolved\n");
+        } else if (match_ep) |e| {
+            try app.out.print("{d}\n", .{e});
+        } else try app.out.writeAll("-\n");
     }
     return 0;
 }
@@ -1239,4 +1310,30 @@ test "sample terms" {
     try std.testing.expectEqualSlices(u8, bin_marker ++ "A\x12Czzz\x00\xff", s.bytes);
     try std.testing.expectEqual(@as(usize, 2), s.expect.len);
     try std.testing.expectEqualStrings("A", s.expect[0]);
+}
+
+test "fixture sample terms read committed files, NAME.bin first, with an optional skip" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "archive-x.zip.bin", .data = "PK\x03\x04zip" });
+    try tmp.dir.createDirPath(io, "mail");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mail/m.eml", .data = "From: a\r\n\r\nhi" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exe-y.exe.bin", .data = "prefix\nMZ" });
+    const fx: Fixtures = .{ .io = io, .path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path}) };
+    var diag: Diag = .{};
+    const s = try parseSampleWith(arena, "fixture(archive-x.zip) \"!\" => A", "t", 1, &diag, &fx);
+    try std.testing.expectEqualSlices(u8, "PK\x03\x04zip!", s.bytes);
+    const m = try parseSampleWith(arena, "fixture(mail/m.eml) => OK", "t", 2, &diag, &fx);
+    try std.testing.expectEqualSlices(u8, "From: a\r\n\r\nhi", m.bytes);
+    const e = try parseSampleWith(arena, "fixture(exe-y.exe, 7) => OK", "t", 3, &diag, &fx);
+    try std.testing.expectEqualSlices(u8, "MZ", e.bytes);
+    try std.testing.expectError(error.BadCase, parseSampleWith(arena, "fixture(missing) => OK", "t", 4, &diag, &fx));
+    try std.testing.expectError(error.BadCase, parseSampleWith(arena, "fixture(../x) => OK", "t", 5, &diag, &fx));
+    try std.testing.expectError(error.BadCase, parseSampleWith(arena, "fixture(exe-y.exe, 99) => OK", "t", 6, &diag, &fx));
+    // Without a fixtures directory (parseSample) the term is refused, not read from anywhere.
+    try std.testing.expectError(error.BadCase, parseSample(arena, "fixture(archive-x.zip) => OK", "t", 7, &diag));
 }

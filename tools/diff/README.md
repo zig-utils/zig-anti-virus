@@ -31,8 +31,15 @@ sample pe "AB" pad(0x600) => OK
 
 Sample terms: `"text"` with `\xHH \0 \n \r \t \\ \"`, `x"41 42"` hex, `N*TERM` repetition,
 `bin` (8 bytes with NULs, so libclamav types the file as binary data and scans only its raw
-bytes), `pad(N)` (zero bytes up to offset N) and `pe` or `pe(EP)` (a valid PE32 header with
-.text at file 0x200 / RVA 0x1000 and .data at 0x400 / 0x2000; pad to 0x600). `=> OK` or
+bytes), `pad(N)` (zero bytes up to offset N), `pe` or `pe(EP)` (a valid PE32 header with
+.text at file 0x200 / RVA 0x1000 and .data at 0x400 / 0x2000; pad to 0x600), and
+`fixture(NAME)` or `fixture(NAME, SKIP)`: a committed file from `src/fmt/fixtures`
+(`NAME.bin` when it exists, else `NAME`), without its first SKIP bytes. Real containers and
+executables come from there: `fixture(archive-stored.zip)`, `fixture(docs/lzma.7z)`,
+`fixture(mail/qp_obfuscated.eml)`, and `fixture(exe-pe32.exe, 31)`, which drops the 31-byte
+`exe_prefix` every `exe-` fixture starts with. `zav-diff check` and `materialize` read them
+relative to the working directory unless `--fixtures DIR` says otherwise (`clamav.py --fixtures`
+passes it on). `=> OK` or
 `=> NAME...` is the set of signatures that match, as `clamscan --allmatch` names them (without
 `.UNOFFICIAL`; YARA rules as `YARA.<rule>`).
 
@@ -61,12 +68,92 @@ Every difference was fixed in zav or listed in `known.txt`:
   refused where libclamav uses Boyer-Moore; `[x-y]` needs a single byte on one side.
 - Files of five bytes or fewer are not scanned.
 
+### Container metadata (.cdb)
+
+`cdb.case` runs .cdb signatures over the committed container fixtures. What libclamav 1.5.4
+does, beyond its documentation (all of it is what zav does now, except the ZIP64 entry in
+`known.txt`):
+
+- Res1 and Res2 take any text and are never compared: a ZIP member matches whatever CRC Res1
+  names. FilePos 0, a reversed range (`y-x`, which matches nothing) and MinFL above MaxFL load.
+  CL_TYPE_ANY stands for any container, like `*`.
+- The filename regex is POSIX extended: `\d`, `\w` and `\b` are the letters, `\1` the digit,
+  `(?` groups and lazy quantifiers do not load. It is searched anywhere in the name,
+  case-sensitively.
+- Without --allmatch, of two records matching one member the one loaded last is reported;
+  with it, both are.
+- Names, positions and sizes depend on the container:
+
+  | Container | Name | FilePos | FileSizeInContainer |
+  | --- | --- | --- | --- |
+  | ZIP, OOXML | full path; directories are checked | from 1, directories count | stored size |
+  | tar | the header's 100-byte name field only | from 1, entries with data | the size |
+  | cpio | the name; all but directories, symbolic links included | from 1, every entry | the size |
+  | CAB | stored name, backslashes kept | from 0 | 0 |
+  | 7z | stored name; AES-encrypted files too, as not encrypted | from 0, every file | 0 |
+  | ISO 9660 | each record's own name (no Rock Ridge), directories too | 0 | the size |
+  | mail | filename with all but letters, digits and `.` made `_`, else `attachment` or `mixedtextportion` | 0 | decoded size |
+
+- DMG partitions, CHM files, OLE2 streams, NSIS files and gzip, xz and bzip2 streams are not
+  checked. A tar inside gzip is checked as a tar, with the decompressed size as ContainerSize,
+  and a ZIP in a PE resource as a ZIP.
+- `clamscan --debug` prints a `CDBNAME:` line with the type, name, sizes, encryption flag and
+  position of each member it checks, which is the quickest way to see these.
+
+### Fixed offsets on real executables
+
+`offsets-real.case` runs EP, Sx, SEx, SL, absolute and EOF-n signatures over the committed PE
+and ELF fixtures and small ELF files with NOBITS sections; `offsets.py` runs the same kinds of
+signature over any PE and ELF files (below). What libclamav 1.5.4 does (all of it is what zav
+does now, except the first item, which is in `known.txt`):
+
+- SEx lets a match start from the section's first byte to one past its last. An empty section
+  (the ELF null section at index 0, a PE section without raw data) still has its first byte,
+  so SE0 on an ELF file matches at offset 0. For a plain .ndb body (no wildcard), on a PE file
+  of 256 KiB or more, SEx matches only at the section's first byte.
+- ELF sections are every section header, the null one at index 0 included, and NOBITS sections
+  keep their sh_offset and sh_size (which may run past the end of the file); SL is the last
+  header, whatever its type.
+- An ELF file without program headers, or with e_entry 0, has its entry point at offset 0.
+  Otherwise the entry point maps through the first program header of any type whose memory
+  range (p_vaddr up to p_vaddr + p_memsz) holds it, past p_filesz too: a PT_NOTE, a .bss tail,
+  the p_filesz 0 segments of an objcopy --only-keep-debug file.
+- A PE entry point RVA below SizeOfHeaders rounded up to a multiple of SectionAlignment is its
+  own file offset while it is inside the file, ahead of a section that starts below it;
+  otherwise the first section whose raw data holds it maps it. The optional header magic is not
+  checked. The section count, SL and the entry point's section come from every section header,
+  however many.
+- When libclamav cannot read an executable's headers, only absolute and `*` offsets resolve,
+  whatever the signature's target: not EP, Sx, SEx or SL, not even EOF-n, and EntryPoint and
+  NumberOfSections never hold, and PE section hashes (.mdb, .msb) and import hashes (.imp) do
+  not match. For a PE file: no PE header (a DOS executable), no sections, an entry point
+  nothing maps (at or past the end of the file, or past the header area and in no section's
+  raw data), a section table past the end of the file, or a section VirtualAddress or
+  VirtualSize with the top bit set. For an ELF file: headers that do not parse (EI_DATA 0 or
+  3), a section header entry size other than the class's even with no section headers
+  (llvm-objcopy --strip-sections leaves it 0), a program header entry size other than the
+  class's with program headers, program or section headers past the end of the file, or a
+  non-zero entry point in no program header's memory range. A section that only starts past
+  the end of the file is not enough.
+- A target-0 signature with an EP or section offset does not load.
+
 ## Whole databases and normalisers
 
 - `gate.py` (P4.21 gate): samples built from the target-0 bodies of the real databases
   (`realdb.py gate`), scanned with the whole databases by clamscan and by `zav-diff scan`, which
   uses the engine's layer scan (`src/engine/layerscan.zig`): file typing with the database's type
   magics, HTML through its normalised forms only, HandlerType re-scans. Every file must agree.
+- `formats.py` and `offsets.py`: executables. `formats.py` compares entry points and PE section
+  ranges with what `clamscan --debug` prints. `offsets.py` writes signatures for each PE and ELF
+  file at the offsets `zav-diff info` resolves (EP+n, EP-n, maxshift windows, Sx+n for every
+  section, SEx, SL+n, absolute, EOF-n, target-0 and wrong-target controls, a negative control
+  one byte on from each), scans with `clamscan --allmatch` and `zav-diff scan --per-sig`, and
+  fails on any signature only one side reports. UPX-packed files are skipped, since libclamav
+  unpacks them and scans the result too. A file whose headers zav cannot parse is compared
+  too, as `unresolved`. `offsets.py` fails when no PE or ELF file was compared (`--min`), when
+  `zav-diff info` fails or leaves a file out, and when a run passes `--timeout`. CI runs both
+  over `build_corpus.sh`, `gen_pe.py` and `gen_elf.py` output (layouts where libclamav's
+  offsets are easy to get wrong) and the runner's system binaries.
 - `norm.py`: zav's normalisers against the files `clamscan --leave-temps` keeps: the text form
   (target 7) and, for HTML, nocomment.html, notags.html and `javascript`. `gen_html.py` writes
   stress documents that reach every state of libclamav's HTML normaliser, chunk cuts included.

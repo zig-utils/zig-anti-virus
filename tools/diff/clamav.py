@@ -6,10 +6,12 @@ still gives the verdicts recorded in the case files (`=>` after each sample, `!`
 directive of a signature ClamAV refuses). zav's side of the same expectations is checked by
 `zig build diff` (zav-diff check), so together they say zav agrees with libclamav.
 
-  clamav.py [--clamscan PATH] [--certs DIR] [--zav-diff PATH] [--work DIR] [--record] CASES...
+  clamav.py [--clamscan PATH] [--certs DIR] [--zav-diff PATH] [--fixtures DIR] [--work DIR] [--record] CASES...
 
 --record rewrites the case files with what clamscan reported instead of failing: that is how
 expectations are written. Exit 0 when clamscan agrees with every expectation, 1 otherwise.
+Samples written `fixture(NAME)` are read by zav-diff from --fixtures (src/fmt/fixtures), so both
+sides scan the same committed bytes.
 """
 import argparse
 import os
@@ -118,13 +120,14 @@ def main():
     ap.add_argument("--clamscan", default=os.environ.get("CLAMSCAN", "clamscan"))
     ap.add_argument("--certs", default=os.environ.get("CLAMAV_CERTS"))
     ap.add_argument("--zav-diff", default="zig-out/bin/zav-diff")
+    ap.add_argument("--fixtures", default="src/fmt/fixtures", help="where fixture(NAME) samples are read")
     ap.add_argument("--work", default=".zav-diff-work")
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--raw", action="store_true", help="disable libclamav's format parsers")
     ap.add_argument("cases", nargs="+")
     args = ap.parse_args()
 
-    r = run([args.zav_diff, "materialize", "--out", args.work] + args.cases)
+    r = run([args.zav_diff, "materialize", "--out", args.work, "--fixtures", args.fixtures] + args.cases)
     if r.returncode != 0:
         sys.stderr.write(r.stderr.decode() + r.stdout.decode())
         return 2
