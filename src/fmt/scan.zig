@@ -727,12 +727,13 @@ test "container metadata (.cdb) signatures fire on zip members, filename regex i
     const arena = arena_state.allocator();
     var column: u32 = 0;
     const rules = [_]ir.CdbRule{
-        // The third member, stored: 68 bytes in and out, its CRC, not encrypted.
-        try cdb.parseLine(arena, "Zip.Eicar.Meta-1-0:CL_TYPE_ZIP:*:eicar\\.com$:68:68:0:3:6851cf3c:*", &column),
+        // The fourth entry (the directory counts), stored: 68 bytes in and out, not encrypted.
+        try cdb.parseLine(arena, "Zip.Eicar.Meta-1-0:CL_TYPE_ZIP:*:eicar\\.com$:68:68:0:4:6851cf3c:*", &column),
         try cdb.parseLine(arena, "Zip.Encrypted-2-0:CL_TYPE_ZIP:*:^secret:*:*:1:*:*:*", &column),
-        // tar and cpio: the third file, by type and position; the cpio CRC variant is its own type.
+        // tar: the third file (directories and links do not count); cpio: the fourth entry (they
+        // do). The cpio CRC variant is its own type.
         try cdb.parseLine(arena, "Tar.Eicar-3-0:CL_TYPE_POSIX_TAR:*:eicar\\.com$:68:68:0:3:*:*", &column),
-        try cdb.parseLine(arena, "Cpio.Bin-4-0:CL_TYPE_CPIO_NEWC:*:^b\\.bin$:3000:*:*:2:*:*", &column),
+        try cdb.parseLine(arena, "Cpio.Bin-4-0:CL_TYPE_CPIO_NEWC:*:^b\\.bin$:3000:*:*:4:*:*", &column),
         // Needs the container's size, which a stream does not carry: decided on positional scans.
         try cdb.parseLine(arena, "Cpio.Sized-5-0:CL_TYPE_CPIO_CRC:1-100000:*:68:*:*:*:*:*", &column),
     };
@@ -772,5 +773,42 @@ test "container metadata (.cdb) signatures fire on zip members, filename regex i
         try std.testing.expectEqual(c[1], hit);
         // The streamed pass cannot tell the cpio's size: that record is reported undecided.
         if (std.mem.eql(u8, c[0], "crc.cpio")) try std.testing.expect(rig.rec.hasLimit(.container_size_unknown));
+    }
+}
+
+test "container metadata (.cdb) checks follow libclamav: none in DMG or CHM, every record in ISO 9660" {
+    const gpa = std.testing.allocator;
+    const ir = @import("../compile/ir.zig");
+    const cdb = @import("../compile/cdb.zig");
+    const cdb_match = @import("../match/container.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var column: u32 = 0;
+    const rules = [_]ir.CdbRule{try cdb.parseLine(arena, "Any-1-0:*:*:*:*:*:*:*:*:*", &column)};
+    const table_bytes = try cdb_match.build(arena, &rules, &.{1}, &.{null});
+    const table_image = try arena.alignedAlloc(u8, .@"8", table_bytes.len);
+    @memcpy(table_image, table_bytes);
+    const hook: container.CdbHook = .{ .table = try cdb_match.CdbTable.init(table_image, null) };
+    // libclamav 1.5.4 checks no DMG partition and no CHM file (black-box, cdb.case); in ISO 9660
+    // it checks every record, the directories DOCS, MANUAL and TOOLS too.
+    const Case = struct { []const u8, usize };
+    for ([_]Case{ .{ "udif.dmg", 0 }, .{ "lzx.chm", 0 }, .{ "primary.iso", 6 }, .{ "stored.zip", 4 } }) |c| {
+        const a = for (fixtures.archives) |x| {
+            if (std.mem.eql(u8, x.name, c[0])) break x;
+        } else unreachable;
+        var rig: TestRig = undefined;
+        try rig.init(.{});
+        defer rig.deinit();
+        rig.walker.options.cdb = &hook;
+        try rig.walker.scan(.{ .memory = a.bytes }, a.name);
+        var hits: usize = 0;
+        for (rig.rec.notices.items) |n| {
+            if (n.what == .container_signature) hits += 1;
+        }
+        std.testing.expectEqual(c[1], hits) catch |err| {
+            std.debug.print("{s}\n", .{c[0]});
+            return err;
+        };
     }
 }

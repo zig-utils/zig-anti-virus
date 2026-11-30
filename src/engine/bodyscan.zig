@@ -92,7 +92,7 @@ pub const File = struct {
             .target = f.target,
             .size = f.info.size,
             .entry_point = f.info.entry_point,
-            .section_count = if (executable) f.info.sections.len else null,
+            .section_count = if (executable) f.info.section_count orelse f.info.sections.len else null,
             .container = f.container,
             .intermediates = f.intermediates,
         };

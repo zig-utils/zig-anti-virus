@@ -581,7 +581,15 @@ const PackageHeader = struct {
 // Synthetic CFB fixtures use one FAT and directory sector, followed by a regular stream.
 // mini_cutoff=0 keeps tiny malformed vectors on the same regular-chain path.
 fn nativeFixture(native: []const u8) ![]u8 {
+    return streamFixture("\x01Ole10Native", native);
+}
+
+/// A CFB file holding one stream, `name`, in the root storage (test support; the caller frees
+/// it with std.testing.allocator). The root carries the Package CLSID when the stream is
+/// \x01Ole10Native.
+pub fn streamFixture(name: []const u8, data: []const u8) ![]u8 {
     const gpa = std.testing.allocator;
+    const native = data;
     const sectors = (native.len + 511) / 512;
     const bytes = try gpa.alloc(u8, (3 + sectors) * 512);
     @memset(bytes, 0);
@@ -597,13 +605,13 @@ fn nativeFixture(native: []const u8) ![]u8 {
     std.mem.writeInt(u32, bytes[512..516], 0xfffffffd, .little);
     std.mem.writeInt(u32, bytes[516..520], end_of_chain, .little);
     for (0..sectors) |i| std.mem.writeInt(u32, bytes[520 + i * 4 ..][0..4], if (i + 1 == sectors) end_of_chain else @intCast(i + 3), .little);
-    const names = [_][]const u8{ "Root Entry", "\x01Ole10Native" };
-    for (names, 0..) |name, i| {
+    const names = [_][]const u8{ "Root Entry", name };
+    for (names, 0..) |entry_name, i| {
         const entry = bytes[1024 + i * 128 ..][0..128];
-        for (name, 0..) |b, j| std.mem.writeInt(u16, entry[j * 2 ..][0..2], b, .little);
-        std.mem.writeInt(u16, entry[64..66], @intCast((name.len + 1) * 2), .little);
+        for (entry_name, 0..) |b, j| std.mem.writeInt(u16, entry[j * 2 ..][0..2], b, .little);
+        std.mem.writeInt(u16, entry[64..66], @intCast((entry_name.len + 1) * 2), .little);
         entry[66] = if (i == 0) 5 else 2;
-        if (i == 0) @memcpy(entry[80..96], &package_clsid);
+        if (i == 0 and std.mem.eql(u8, name, "\x01Ole10Native")) @memcpy(entry[80..96], &package_clsid);
         std.mem.writeInt(u32, entry[68..72], no_stream, .little);
         std.mem.writeInt(u32, entry[72..76], no_stream, .little);
         std.mem.writeInt(u32, entry[76..80], if (i == 0) 1 else no_stream, .little);
@@ -614,7 +622,8 @@ fn nativeFixture(native: []const u8) ![]u8 {
     return bytes;
 }
 
-fn nativeEnvelope(data: []const u8) ![]u8 {
+/// [MS-OLEDS] NativeData: the size, then the bytes (test support; freed by the caller).
+pub fn nativeEnvelope(data: []const u8) ![]u8 {
     const out = try std.testing.allocator.alloc(u8, data.len + 4);
     std.mem.writeInt(u32, out[0..4], @intCast(data.len), .little);
     @memcpy(out[4..], data);
