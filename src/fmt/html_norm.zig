@@ -5,7 +5,7 @@
 //!
 //! Input is cut into chunks of at most 8191 bytes. A chunk whose next byte is not whitespace
 //! ends after its last whitespace byte instead (when it has one), and whitespace at the start
-//! of a chunk is dropped.
+//! of a chunk is dropped (from the two forms; a script's text keeps it).
 //!
 //! The nocomment form keeps markup, lower-cased, with whitespace collapsed (a run becomes one
 //! space, written only before the next character, and none after a tag), comments and other
@@ -28,6 +28,8 @@ pub const Pieces = struct {
     begin: *const fn (ctx: *anyopaque) error{Stop}!void,
     data: *const fn (ctx: *anyopaque, bytes: []const u8) error{Stop}!void,
     end: *const fn (ctx: *anyopaque) error{Stop}!void,
+    /// One of the chunks the input is read in ended inside the piece (scripts only).
+    boundary: ?*const fn (ctx: *anyopaque) error{Stop}!void = null,
 };
 
 pub const Outputs = struct {
@@ -126,6 +128,8 @@ pub const Normalizer = struct {
     chunk: [chunk_max + 1]u8 = undefined,
     chunk_len: usize = 0,
     chunk_skip: usize = 0,
+    /// A chunk was processed already: the next one starts at a chunk boundary.
+    chunk_started: bool = false,
 
     state: State = .text,
     /// Whitespace seen in text that the nocomment form writes before the next character.
@@ -192,13 +196,28 @@ pub const Normalizer = struct {
     /// How much of `</script` or `</style` has matched.
     raw_match: usize = 0,
     raw_held: [8]u8 = undefined,
+    /// The held bytes are a whole `</script` (or `</style`), waiting for the byte that decides
+    /// whether it is the end tag.
+    raw_full: bool = false,
+    /// How many of the held bytes the script piece has already (handed over at a chunk
+    /// boundary, before the boundary itself).
+    raw_given: usize = 0,
     /// The quote of the string script or style content is in, or 0.
     raw_quote: u8 = 0,
     raw_after_lt: bool = false,
     raw_decl: bool = false,
+    /// `<`, then `/` as the byte after it: the next byte cannot start an end tag either, and
+    /// unless it ends a tag name it opens one (`raw_tag_name`).
+    raw_slash: bool = false,
+    /// Inside the name of a `</...` that is not the end tag: no end tag is matched until the
+    /// name ends (whitespace other than CR, or `>`), so a `</x` run straight into `</script>`
+    /// carries the script on to the end of the input.
+    raw_tag_name: bool = false,
     /// The bytes of a script piece not yet handed over.
     piece: [4096]u8 = undefined,
     piece_gt: bool = false,
+    /// The whitespace after a script's end tag is being handed over with it.
+    piece_ws: bool = false,
     piece_len: usize = 0,
     /// A script or style end tag was just matched; a `>` right after belongs to it.
     after_raw: bool = false,
@@ -285,9 +304,36 @@ pub const Normalizer = struct {
     }
 
     fn process(n: *Normalizer, chunk: []const u8) Error!void {
+        // A script whose text runs on into this chunk is told where the last one ended: the
+        // JavaScript normaliser decides there what it was waiting on the next byte for.
+        // Bytes held as a possible end tag came before the boundary, so the script gets them
+        // first.
+        if (n.chunk_started and n.piece_open and n.piece_begun) if (n.scripts) |p| if (p.boundary) |boundary| {
+            if (n.state == .raw) {
+                for (n.raw_held[n.raw_given..n.raw_match]) |x| try n.pieceByte(x);
+                n.raw_given = n.raw_match;
+            }
+            if (n.piece_len > 0) {
+                try p.data(p.ctx, n.piece[0..n.piece_len]);
+                n.piece_len = 0;
+            }
+            try boundary(p.ctx);
+        };
+        n.chunk_started = true;
         var i: usize = @min(chunk.len, n.chunk_skip);
         n.chunk_skip = 0;
-        while (i < chunk.len and isSpace(chunk[i])) i += 1;
+        // Whitespace at the start of a chunk is dropped from both forms and changes no state
+        // (it does not even end a `</x` name, nor confirm an end tag), but a script still gets
+        // it, the whitespace after its end tag included: the JavaScript form keeps it.
+        while (i < chunk.len and isSpace(chunk[i])) : (i += 1) {
+            if (n.state == .raw) {
+                try n.pieceByte(chunk[i]);
+            } else if (n.piece_open and (n.piece_gt or n.piece_ws)) {
+                try n.pieceByte(chunk[i]);
+                n.piece_gt = false;
+                n.piece_ws = true;
+            }
+        }
         for (chunk[i..]) |c| try n.step(c);
     }
 
@@ -413,20 +459,29 @@ pub const Normalizer = struct {
             // Written even after a capture that ends in whitespace.
             try n.ntChar(' ');
         }
-        if (n.piece_gt) {
-            // After `</script>`, a whitespace byte still goes with the script.
+        if (n.piece_gt or n.piece_ws) {
+            // After `</script>`, the whitespace that follows still goes with the script.
             n.piece_gt = false;
-            if (n.piece_open) try n.endPiece(if (isSpace(c)) c else null);
+            if (n.piece_open and isSpace(c)) {
+                try n.pieceByte(c);
+                n.piece_ws = true;
+            } else {
+                n.piece_ws = false;
+                if (n.piece_open) try n.endPiece();
+            }
         }
         if (n.after_raw) {
             n.after_raw = false;
-            // A whitespace byte right after the end tag goes with the script, and so does a
-            // `>` (and a whitespace byte after that).
+            // The whitespace right after the end tag goes with the script, and so does a `>`
+            // (and the whitespace after that), but not a `>` after whitespace.
             if (n.piece_open) {
                 if (c == '>') {
                     try n.pieceByte(c);
                     n.piece_gt = true;
-                } else try n.endPiece(if (isSpace(c)) c else null);
+                } else if (isSpace(c)) {
+                    try n.pieceByte(c);
+                    n.piece_ws = true;
+                } else try n.endPiece();
             }
             // In the notags form the end tag is over when whitespace follows: the rest of the
             // tag is text there. Whitespace after an end tag with more in it is kept.
@@ -991,6 +1046,10 @@ pub const Normalizer = struct {
                 n.raw_quote = 0;
                 n.raw_after_lt = false;
                 n.raw_decl = false;
+                n.raw_slash = false;
+                n.raw_tag_name = false;
+                n.raw_full = false;
+                n.raw_given = 0;
                 n.piece_len = 0;
                 if (n.raw_script and n.scripts != null) {
                     n.piece_open = true;
@@ -1022,13 +1081,31 @@ pub const Normalizer = struct {
     }
 
     fn rawByte(n: *Normalizer, c: u8) Error!void {
-        // The byte after a `<` (whitespace skipped) cannot start an end tag.
-        if (n.raw_after_lt or n.raw_decl) return n.rawContent(c);
+        if (n.raw_full) {
+            // `</script` is the end tag only before whitespace or `>` (`</scriptx>` is not); a
+            // CR between them is skipped, so `</script\r>` keeps its `>`.
+            switch (c) {
+                '\r' => return,
+                ' ', '\t', '\n', 0x0b, 0x0c, '>' => {
+                    n.raw_full = false;
+                    try n.endRaw();
+                    return n.step(c);
+                },
+                else => {
+                    n.raw_full = false;
+                    try n.releaseHeld();
+                },
+            }
+        }
+        // The byte after a `<` (whitespace skipped) cannot start an end tag, nor can the byte
+        // after `</`, nor any byte of the name that follows.
+        if (n.raw_after_lt or n.raw_decl or n.raw_slash or n.raw_tag_name) return n.rawContent(c);
         n.raw_held[n.raw_match] = c;
         switch (n.rawEndsWith(n.raw_held[0 .. n.raw_match + 1])) {
             .full => {
                 n.raw_match += 1;
-                return n.endRaw();
+                n.raw_full = true;
+                return;
             },
             .prefix => {
                 n.raw_match += 1;
@@ -1037,17 +1114,32 @@ pub const Normalizer = struct {
             .no => {},
         }
         if (n.raw_match > 0) {
-            const held = n.raw_held;
-            const count = n.raw_match;
-            n.raw_match = 0;
-            for (held[0..count]) |x| try n.rawContent(x);
+            try n.releaseHeld();
             return n.rawByte(c);
         }
         try n.rawContent(c);
     }
 
+    /// Bytes held as a possible end tag that turned out to be content.
+    fn releaseHeld(n: *Normalizer) Error!void {
+        const held = n.raw_held;
+        const count = n.raw_match;
+        const given = n.raw_given;
+        n.raw_match = 0;
+        n.raw_given = 0;
+        for (held[0..count], 0..) |x, i| {
+            if (i >= given) try n.pieceByte(x);
+            try n.rawContentRest(x);
+        }
+    }
+
     fn rawContent(n: *Normalizer, c: u8) Error!void {
         try n.pieceByte(c);
+        return n.rawContentRest(c);
+    }
+
+    /// Script or style content for the two forms (the piece has the byte already).
+    fn rawContentRest(n: *Normalizer, c: u8) Error!void {
         if (n.raw_after_lt) {
             // The byte after a `<` (whitespace skipped) is written as it is, lower-cased.
             switch (c) {
@@ -1056,7 +1148,30 @@ pub const Normalizer = struct {
             }
             n.raw_after_lt = false;
             if (c == '!') n.raw_decl = true;
+            if (c == '/') n.raw_slash = true;
             return n.ncText(lower(c));
+        }
+        if (n.raw_slash) {
+            n.raw_slash = false;
+            switch (c) {
+                ' ', '\t', '\n', 0x0b, 0x0c, '>' => {},
+                else => n.raw_tag_name = true,
+            }
+        }
+        if (n.raw_tag_name) {
+            // The name is written as it came, lower-cased: no references, quotes as they are,
+            // `<` an ordinary byte, high bytes to the nocomment form only. CR is dropped
+            // without ending it. (A NUL in it is not reproduced.)
+            switch (c) {
+                ' ', '\t', '\n', 0x0b, 0x0c => {
+                    n.raw_tag_name = false;
+                    return;
+                },
+                '>' => n.raw_tag_name = false,
+                '\r', 0 => return,
+                else => {},
+            }
+            return n.ncText(if (c >= 0x80) c else lower(c));
         }
         // Inside `<!...>` a `<` is an ordinary byte.
         if (c == '<' and !n.raw_decl) n.raw_after_lt = true;
@@ -1074,7 +1189,8 @@ pub const Normalizer = struct {
 
     fn endRaw(n: *Normalizer) Error!void {
         const held = n.raw_held[0..n.raw_match];
-        for (held) |x| try n.pieceByte(x);
+        for (held[n.raw_given..]) |x| try n.pieceByte(x);
+        n.raw_given = 0;
         var end: [8]u8 = undefined;
         for (held, 0..) |x, i| end[i] = lower(x);
         try n.ncMarkup(end[0..held.len]);
@@ -1109,9 +1225,8 @@ pub const Normalizer = struct {
         }
     }
 
-    fn endPiece(n: *Normalizer, next: ?u8) Error!void {
+    fn endPiece(n: *Normalizer) Error!void {
         const p = n.scripts orelse return;
-        if (next) |c| try n.pieceByte(c);
         if (n.piece_len > 0) try p.data(p.ctx, n.piece[0..n.piece_len]);
         n.piece_len = 0;
         n.piece_open = false;
@@ -1426,19 +1541,16 @@ pub const Normalizer = struct {
                 try n.nc.putAll("data:");
             } else if (!n.data_uri) try n.valueFlushPrefix();
         }
-        if (n.after_raw or n.piece_gt) {
+        if (n.after_raw or n.piece_gt or n.piece_ws) {
             n.after_raw = false;
             n.piece_gt = false;
-            if (n.piece_open) try n.endPiece(null);
+            n.piece_ws = false;
+            if (n.piece_open) try n.endPiece();
         }
         if (n.state == .raw) {
-            if (n.raw_match > 0) {
-                const held = n.raw_held;
-                const count = n.raw_match;
-                n.raw_match = 0;
-                for (held[0..count]) |x| try n.rawContent(x);
-            }
-            if (n.piece_open) try n.endPiece(null);
+            n.raw_full = false;
+            if (n.raw_match > 0) try n.releaseHeld();
+            if (n.piece_open) try n.endPiece();
         }
     }
 };
@@ -1525,6 +1637,16 @@ test "observed forms of small documents" {
         .{ "<html><a href=\"a b>c\">z</a>", "<html><a href=\"a b>c\">z</a>", " a  c\">z " },
         .{ "<html><a href=\"ab \">z</a>", "<html><a href=\"ab \">z</a>", " ab  z " },
         .{ "<html><a href=\"B\t&#0;BB\" x=1>z</a>", "<html><a href=\"b\t\x00bb\" x=1>z</a>", " B z " },
+        // In a script, `</x` run straight into the end tag carries the script to the end of the
+        // input; whitespace ends the name in time. Its bytes are written as they came.
+        .{ "<html><body><script>a</xb</script>x y</body></html>", "<html><body><script>a</xb</script>xy</body></html>", " " },
+        .{ "<html><body><script>a</x b</script>x y</body></html>", "<html><body><script>a</xb</script>x y</body></html>", " x y " },
+        .{ "<html><body><script>a</x&amp;b c</script>x y</body></html>", "<html><body><script>a</x&amp;bc</script>x y</body></html>", " x y " },
+        .{ "<html><body><script>a</x'b c</script>x y</body></html>", "<html><body><script>a</x'bc</script>x y</body></html>", " x y " },
+        .{ "<html><body><script>a</x<!b c</script>x y</body></html>", "<html><body><script>a</x<!bc</script>x y</body></html>", " x y " },
+        // `</script` ends the content only before whitespace or `>`; a CR between is skipped.
+        .{ "<html><body><script>a=1</scriptx>b c</script>x y</body></html>", "<html><body><script>a=1</scriptx>bc</script>x y</body></html>", " x y " },
+        .{ "<html><body><script>a=1</script\r>b c</script>x y</body></html>", "<html><body><script>a=1</script>b c</script>x y</body></html>", " b c x y " },
     };
     for (cases) |c| for ([_]usize{ 1, 7, 4096 }) |step| {
         const got = try normalize(c[0], step);

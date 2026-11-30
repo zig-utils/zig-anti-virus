@@ -78,14 +78,7 @@ pub const Normalizer = struct {
     sbuf: [max_string]u8 = undefined,
     slen: usize = 0,
     regex_escape: bool = false,
-    /// A backslash ended a number (it then leaves a space whatever follows).
-    bs_after_number: bool = false,
     soft_space: bool = false,
-    /// White space (or a backslash) came after the last word or number: a backslash then
-    /// leaves a space whatever follows.
-    ws_after_word: bool = false,
-    prev_wordy: bool = false,
-    prev_number: bool = false,
     /// The byte before this one in an HTML string: a quote right after a backslash never ends
     /// the string, not even after an escaped backslash (`'\\'` goes on).
     raw_prev: u8 = 0,
@@ -131,6 +124,8 @@ pub const Normalizer = struct {
     name_used: usize = 0,
     next_number: u32 = 0,
     name_dot: bool = false,
+    /// The word being declared or looked up is a backslash's empty name.
+    empty_name: bool = false,
     decl: Decl = .none,
     /// Nesting of `{` (never below zero) and of `[`. Parentheses do not matter to declarations.
     curly: i32 = 0,
@@ -161,7 +156,8 @@ pub const Normalizer = struct {
     /// declares. `function` and the `(` after its name each make the next name a declaration,
     /// until a `{` or `;`; once a parameter is declared, a `,` outside the body's braces makes
     /// the next name one too, and that one survives a `{` (`function(r,{a` declares r and a).
-    /// A `)` changes nothing (`function()n` declares n).
+    /// A `)` before the name changes nothing (`function()n` declares n, `function)(a` makes a
+    /// a parameter); after the name it ends the header (`function a)(b` declares no b).
     const Function = struct {
         saved_decl: Decl,
         saved_var_level: i32,
@@ -211,13 +207,18 @@ pub const Normalizer = struct {
         try n.flushDeferred();
     }
 
-    /// The end of an HTML script: an open string ends where the input does, without the space
-    /// that ends a word, and every parenthesis still open is closed.
+    /// The end of an HTML script: an open string ends where the input does, a word or number
+    /// the input ends in is dropped (`a=b` gives `a=`, an end tag cut off as `</script` gives
+    /// `</`, while `a "b c` keeps c), and every parenthesis still open is closed.
     fn finishHtml(n: *Normalizer) Error!void {
         switch (n.lex) {
             .string => {
                 n.lex = .start;
                 try n.endString();
+            },
+            .word, .number => {
+                n.lex = .start;
+                n.word_len = 0;
             },
             else => try n.byte(' '),
         }
@@ -271,7 +272,6 @@ pub const Normalizer = struct {
                 try n.endNumber();
                 if (n.html_output and c == '\\') {
                     n.word_len = 0;
-                    n.bs_after_number = true;
                     n.lex = .backslash;
                     return;
                 }
@@ -320,10 +320,10 @@ pub const Normalizer = struct {
     }
 
     /// The byte after a backslash in HTML script text. `\u` stays in the word as `\`; any other
-    /// backslash ends the word and leaves a space before a word or number (`a\b` is `a b`,
-    /// `(\b` is `( b`, `a\(b` is `a(b`), plus a space whatever follows when it comes after a
-    /// number, after white space following a word, or before another backslash. Right after a
-    /// `.` it leaves nothing (`a.\nb` is `a.nb`). The words on either side are separate names.
+    /// backslash ends the word, and one that does not follow a word is an empty name, spaced
+    /// as a word: that gives `a\b` as `a b`, `(\b` as `( b`, `a\(b` as `a(b`, `1\)` as `1 )`,
+    /// `a \)` as `a )` and `(\\(` as `( (`. Right after a `.` it leaves nothing (`a.\nb` is
+    /// `a.nb`). The words on either side are separate names.
     fn backslashByte(n: *Normalizer, c: u8) Error!void {
         if (c == 'u') {
             if (n.word_len < max_word) {
@@ -333,28 +333,64 @@ pub const Normalizer = struct {
             n.lex = .word;
             return;
         }
-        const after_word = n.word_len > 0;
-        const after_dot = !after_word and n.prev == .dot;
-        const hard = n.bs_after_number or (!after_word and (n.prev_number or n.ws_after_word));
-        n.bs_after_number = false;
-        n.lex = .start;
-        if (after_word) try n.token(.word, n.word[0..n.word_len]);
-        n.word_len = 0;
-        if (after_dot) {
-            try n.token(.sep, "-");
-        } else {
-            if (hard) try n.token(.sep, " ");
-            try n.token(.sep, if (c == '\\') " " else "");
-        }
-        // The backslash itself counts as a word for the next one.
-        n.prev = .other;
-        n.prev_wordy = true;
-        n.prev_number = false;
+        try n.backslashEnds(c == '\\');
         if (c == '\\') {
             n.lex = .backslash;
             return;
         }
         try n.startToken(c);
+    }
+
+    /// A backslash not followed by `u`, before another backslash or not.
+    fn backslashEnds(n: *Normalizer, before_backslash: bool) Error!void {
+        const after_word = n.word_len > 0;
+        const after_dot = !after_word and n.prev == .dot;
+        n.lex = .start;
+        if (after_word) try n.token(.word, n.word[0..n.word_len]);
+        n.word_len = 0;
+        if (after_dot) {
+            try n.token(.sep, "-");
+        } else if (after_word) {
+            try n.token(.sep, if (before_backslash) " " else "");
+        } else {
+            // A backslash that does not follow a word is a name with no spelling: it is written
+            // as nothing, spaced as a word, unless it is declared (`var \;x=\` is `var n000;
+            // x=n000`), and then every use of it in its scope is that name.
+            n.empty_name = true;
+            defer n.empty_name = false;
+            try n.token(.word, "");
+        }
+        n.prev = .other;
+    }
+
+    /// The end of one of the chunks the HTML layer reads its input in (8191 bytes at most).
+    /// libclamav's lexer settles there what it was waiting on the next byte for: a backslash is
+    /// not `\u`, a `/` starts no comment, a `*` in a comment ends none, and in a string an
+    /// escape is cut off as by the closing quote while the byte before is forgotten (a quote
+    /// first in the next chunk ends the string even after a backslash).
+    pub fn chunkBoundary(n: *Normalizer) Error!void {
+        if (!n.html_output) return;
+        switch (n.lex) {
+            .backslash => try n.backslashEnds(false),
+            .slash => {
+                n.lex = .start;
+                try n.token(.punct, "/");
+            },
+            .block_star => n.lex = .block_comment,
+            .string => {
+                switch (n.esc) {
+                    1, 'x' => n.sput('\\'),
+                    'u' => {
+                        n.sput('\\');
+                        for (n.esc_buf[0..n.esc_digits]) |b| n.sput(b);
+                    },
+                    else => {},
+                }
+                n.esc = 0;
+                n.raw_prev = 0;
+            },
+            else => {},
+        }
     }
 
     /// The HTML lexer recognizes an exponent only after a decimal point.
@@ -440,10 +476,7 @@ pub const Normalizer = struct {
         if (n.html_output) {
             // Control bytes, space, `#`, `@`, the backtick, DEL and every byte from 0x80 only
             // separate tokens. A backslash is handled by backslashByte.
-            if (c <= ' ' or c == '#' or c == '@' or c == '`' or c >= 0x7f) {
-                if (n.prev_wordy) n.ws_after_word = true;
-                return;
-            }
+            if (c <= ' ' or c == '#' or c == '@' or c == '`' or c >= 0x7f) return;
             if (c == '\\') {
                 n.lex = .backslash;
                 n.word_len = 0;
@@ -647,11 +680,6 @@ pub const Normalizer = struct {
     // String.fromCharCode), declarations and renaming, then output.
 
     fn token(n: *Normalizer, kind: TokKind, t: []const u8) Error!void {
-        if (kind != .sep) {
-            n.prev_wordy = kind == .word or kind == .number;
-            n.prev_number = kind == .number;
-            n.ws_after_word = false;
-        }
         // What the next `/` means (a regular expression only follows an operator).
         n.prev = switch (kind) {
             .word => if (isKeyword(t) and !isValueKeyword(t)) .other else .operand,
@@ -927,7 +955,7 @@ pub const Normalizer = struct {
             .word => {
                 if (isKeyword(t)) {
                     n.declKeyword(t);
-                } else if (!after_dot and t.len != 0) {
+                } else if (!after_dot and (t.len != 0 or n.empty_name)) {
                     return if (n.declaring()) n.declare(t) else n.entryFor(t);
                 }
             },
@@ -991,6 +1019,9 @@ pub const Normalizer = struct {
                 h.stage = .params;
                 h.expect = .open;
             },
+            ')' => if (f) |h| if (h.stage == .name and h.expect == .none and h.body_curly == null) {
+                h.stage = .done;
+            },
             '[' => n.square += 1,
             ']' => n.square = @max(0, n.square - 1),
             '{' => {
@@ -1004,8 +1035,10 @@ pub const Normalizer = struct {
             },
             '}' => {
                 // A `}` ends a function that has no body yet: its scope closes and an
-                // enclosing function's name may still follow (`function [function }a`).
-                const end_function = if (f) |h| (h.body_curly orelse n.curly) == n.curly else false;
+                // enclosing function's name may still follow (`function [function }a`). That
+                // brace closes the function, not a `{`: `{function}var;x` declares x.
+                if (f) |h| if (h.body_curly == null) return n.finishFunction();
+                const end_function = if (f) |h| h.body_curly.? == n.curly else false;
                 n.curly = @max(0, n.curly - 1);
                 if (end_function) n.finishFunction();
             },
@@ -1430,6 +1463,15 @@ test "the HTML form matches libclamav's javascript file" {
         .{ "function(a)b,c;function(r,{s,t;function({u;function()v,w;", "<script>function(n000)b,n001;function(n002,{n003,t;function({u;function()n004,n005;</script>))</script>" },
         .{ "function x10 unescape('a') b;function [function }c;function d;}d", "<script>function n000\"a\"n001;function[function}n002;function n003;}d</script>" },
         .{ "var byte,let,undefined,yield;", "<script>var byte,n000,n001,n002;</script>" },
+        // A `)` after a function's name ends its header; before the name it does not.
+        .{ "function a)(b;function[c)(", "<script>function n000)(b;function[n001)(</script>)</script>" },
+        .{ "function)(a", "<script>function)(n000</script>)</script>" },
+        // The `}` that ends a function without a body closes no `{`.
+        .{ "{function}var;x", "<script>{function}var;n000</script>" },
+        .{ "{var a,function}b,c", "<script>{var n000,function}b,c</script>" },
+        // A backslash that does not follow a word is a name with no spelling.
+        .{ "x=\\;var \\;y=\\;", "<script>x=n000;var n000;y=n000;</script>" },
+        .{ "function/\\x;function f(\\){return \\}", "<script>function/n000 x;function n001(n002){return n002}</script>" },
     };
     for (cases) |c| {
         var cap: Capture = .{};
@@ -1447,6 +1489,35 @@ test "the HTML form matches libclamav's javascript file" {
             std.debug.print("script: {s}\n", .{c[0]});
             return e;
         };
+    }
+}
+
+test "the HTML form at a chunk boundary of the HTML layer" {
+    // What the HTML layer's chunk boundary does to the lexer, from pages whose chunk ends
+    // between the two halves (the expected text is libclamav's javascript file).
+    const cases = [_][3][]const u8{
+        .{ "x=a\\", "u0041b;", "<script>x=a u0041b;</script>" },
+        .{ "x=a/", "*c*/b;", "<script>x=a/*c*/b;</script>" },
+        .{ "x=a/*c*", "/b;", "<script>x=a</script>" },
+        .{ "s=\"a\\x4", "1b\";", "<script>s=\"a\\1b\";</script>" },
+        .{ "s=\"a\\u00", "41b\";", "<script>s=\"a\\0041b\";</script>" },
+        .{ "s=\"a\\", "\"\"b\";", "<script>s=\"a\\\"\"b\";</script>" },
+        .{ "s='a\\", "\"b';", "<script>s=\"a\\\"b\";</script>" },
+    };
+    for (cases) |c| {
+        var cap: Capture = .{};
+        const n = try std.testing.allocator.create(Normalizer);
+        defer std.testing.allocator.destroy(n);
+        n.* = .initHtml(.{ .ctx = &cap, .write = Capture.write });
+        try n.feed(c[0]);
+        try n.chunkBoundary();
+        try n.feed(c[1]);
+        try n.feed("</script>");
+        try n.finish();
+        const out = cap.buf[0..cap.len];
+        var file: [256]u8 = undefined;
+        const tail = if (std.mem.endsWith(u8, out, "</script>")) "" else "</script>";
+        try std.testing.expectEqualStrings(c[2], try std.fmt.bufPrint(&file, "<script>{s}{s}", .{ out, tail }));
     }
 }
 

@@ -160,12 +160,23 @@ PDF header; one OLE2 file that clamscan leaves as MSOLE2.
   24,448 pairs of a high byte and a second byte). In attribute values the bytes wait across
   tags and text for the next value byte.
 - `script` and `style` content: all whitespace removed, `'` written as `"`, references decoded
-  except inside `<!...>`, until `</script` (or `</style`, or `</script` for style); the byte after
+  except inside `<!...>`, until `</script` (or `</style`, or `</script` for style) followed by
+  TAB, LF, VT, FF, space or `>` (a CR in between is skipped; `</scriptx>`, `</script1>`,
+  `</script/>` and `</script:>` are content); the byte after
   a `<` (whitespace skipped) is written as it is and cannot start the end tag, except inside
-  `<!...>`, where a `<` is an ordinary byte. Each script is handed to the JavaScript normaliser
-  with its end tag: runs of letters, digits, `_` and `$` are handed over whole, then `</script`,
-  and a `>` right after it with one whitespace byte after that, or a whitespace byte right after
-  it. A script whose open tag ends on the last byte of the input hands over nothing.
+  `<!...>`, where a `<` is an ordinary byte. When that byte is `/`, the next one cannot start
+  it either, and unless it is TAB, LF, VT, FF, space or `>` it begins a name in which no end
+  tag is matched until one of those bytes (CR does not end it): `a</1</script>`, `a</x/b`,
+  `"x</y"` and `a< /b` run the script on to the end of the input, while `a</ b`, `a</x b` and
+  `a</x>b` end it as usual. In the name, bytes are written as they came, lower-cased: no
+  references are decoded (`&amp;`), quotes stay as they are, `<` is ordinary (so `<!` opens
+  nothing), CR is dropped, and high bytes go to nocomment only. A NUL in the name is not
+  reproduced. The same holds in `style` content (`<style>a</xb</style>x y</style>` runs on to
+  the second `</style>`). Each script is handed to the JavaScript normaliser with its end tag:
+  runs of letters, digits, `_` and `$` are handed over whole, then `</script`, and the
+  whitespace run after it, or a `>` right after it and the whitespace run after that (a `>`
+  after whitespace is not handed over). A script whose open tag ends on the last byte of the
+  input hands over nothing.
 - Data URIs (RFC 2397): a value starting with lower-case `data:` is written as `data` and the
   rest swallowed, unless the tag ends right after `data:`. Quoted, the URI ends at the closing
   quote or at a `&`, whose reference is then written and the rest of the value dropped.
@@ -259,6 +270,33 @@ the page) matches 447 of 461 probe pages and 656 of 663 corpus pages byte for by
 script the HTML layer cuts differently, and pages with more than one script, are left to the
 HTML side.
 
+End to end (28 November 2026), the page through the clean-room HTML layer into js_norm against
+ClamAV 1.5.4's `javascript` file (`js_goldens.py compare`): 493 of 494 probe pages (the one left
+is the packer call below) and 669 of 669 pages from the B1 corpus's Node.js archive (752 of B1's
+767 scripts; the 15 from the Go archives were not fetched for this run). The rules this added
+are under "Script text across chunks" and in the sections below.
+
+### Script text across chunks
+
+- The HTML layer's chunks (see "HTML normalisation") reach the JavaScript normaliser too.
+  Whitespace that starts a chunk is dropped from nocomment and notags, but a script keeps it:
+  a space at byte 8191 of a page with no other whitespace stays in a string (`"ab cd"`) and
+  between words (`var ab cd`), and a run of spaces there stays a run.
+- At a chunk's end the lexer settles what it was waiting on the next byte for (pages built so
+  the first chunk ends between the two halves):
+  - a backslash is not `\u`: `x=a\|u0041b` is `x=a u0041b`;
+  - a `/` starts no comment (`x=a/|*c*/b` is `x=a/*c*/b`), and a `*` in a comment ends none
+    (`x=a/*c*|/b;` swallows the rest);
+  - in a string, an escape is cut off as by a closing quote (`\x4|1` gives `\1`, `\u00|41` gives
+    `\0041`, `\|n` gives `\n`), and the byte before is forgotten, so a quote first in the next
+    chunk ends the string even after a backslash (`"a\|""b"` is `"a\"` then `"b"`).
+  - Splits of a word, a number or a `//` comment's end change nothing.
+- Bytes the HTML layer holds as a possible end tag at a chunk's end reach the script before
+  the chunk's end does: `s="a\<|/>b"` keeps the `\<` escape (`"a</>b"`).
+- Whitespace that starts a chunk also stays in the whitespace run after a script's end tag
+  (`a="x</script>|  y` keeps both spaces in the string), but it confirms no end tag: after
+  `a="x</script|  y` the next byte seen is `y`, so the script runs on.
+
 ### The `javascript` file
 
 - It holds `<script>`, the normalised script, and `</script>` unless the normalised text already
@@ -294,6 +332,10 @@ HTML side.
 - Right after a `.` it leaves nothing, and the following word is no longer a property:
   `a.\nb` is `a.nb`, and `var d;x=.\d` renames d.
 - `\u` stays in the word as a backslash, the `u` dropped: `x=aAb` is `x=a\0041b`.
+- A backslash that does not follow a word is a name with no spelling. It is written as nothing
+  but spaced as a word, which gives the spaces above, and it can be declared: `var \;x=\;` is
+  `var n000;x=n000;`, `function/\x` is `function/n000 x`, and in `x=\;var \;y=\;` every one is
+  n000. After a word it only ends the word (`var a\;` declares a).
 
 ### Strings
 
@@ -346,7 +388,9 @@ HTML side.
   declares a and d, and inside a function body only the first name of a list is declared
   (`function f(){var a,b}` leaves b). A `;` at that nesting ends the list.
 - Function headers: `function` and the `(` after the name each make the next name a
-  declaration until a `{` or `;`; `)` changes nothing (`function()n` declares n). Once a
+  declaration until a `{` or `;`; `)` before the name changes nothing (`function()n` declares
+  n, `function)(a` makes a a parameter), and after it ends the header (`function a)(b` and
+  `function[a)(` declare no parameter). Once a
   parameter is declared, a `,` outside the body's braces and the header's `[` makes the next
   name one too, and that one survives a `{` (`function(r,{s,t` declares r and s, not t;
   `function({u` declares nothing). After `=` nothing is declared until the next `,`
@@ -355,6 +399,9 @@ HTML side.
   `var unescape('%41'),b` numbers unescape (n000) and b (n001), and in
   `function f unescape('a') b` the `(` opens the parameters, so b is one.
 - Braces never nest below zero (`}{var o,b` does not declare b), nor do brackets.
+- The `}` that ends a function with no body yet closes no `{`: `{function}var;x` declares x
+  (the `;` is still inside the first `{`), `{function}}var;x` does not, and in
+  `{var a,function}b,c` the `,` is nested, so c is not declared.
 
 ### Not reproduced
 
