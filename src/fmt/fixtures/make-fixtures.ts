@@ -603,6 +603,14 @@ let deepGz: Uint8Array = evil
 for (let d = 0; d < 40; d++) deepGz = zlib.gzipSync(deepGz)
 archive('deep-40.gz', deepGz, [], false)
 
+// Stacked zstd levels (P5.20): stored.zip in a zstd frame with an 8 MiB window and no content
+// size, as `zstd --long=23` writes from a pipe, and that frame in a stored zip in another. Each
+// level holds a 16.4 MiB zstd work buffer while the zip below it is materialised in scratch.
+const zstdLong = (data: Uint8Array) => run('zstd', ['-19', '--long=23', '-c', '-q'], data)
+const zipInZst = zstdLong(zipBasic(0))
+archive('zip-in-zst.zst', zipInZst, [], false)
+archive('zip-in-zst-twice.zst', zstdLong(zipBytes([{ name: 'in.zip.zst', data: zipInZst, method: 0 }])), [], false)
+
 // OLE2 compound files ([MS-CFB], version 3, 512-byte sectors) with a VBA project whose dir
 // stream and module source are MS-OVBA compressed ([MS-OVBA] 2.4.1).
 function ovbaCompress(data: Uint8Array): Uint8Array {

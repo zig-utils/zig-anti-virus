@@ -47,6 +47,8 @@ pub const pdf_crypt = @import("pdf_crypt.zig");
 pub const fixtures = @import("fixtures/fixtures.zig");
 /// Document fixtures: PDF, RTF and 7z (fixtures/documents.ts).
 pub const docs = @import("fixtures/docs.zig");
+/// The adversarial corpus (P5.17), for tools/adversarial_mem.zig.
+pub const adversarial = @import("adversarial.zig");
 
 test {
     _ = types;
@@ -91,5 +93,5 @@ test {
     _ = bcj;
     _ = pdf_filter;
     _ = pdf_crypt;
-    _ = @import("adversarial.zig");
+    _ = adversarial;
 }

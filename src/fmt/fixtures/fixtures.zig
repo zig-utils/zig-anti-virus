@@ -203,6 +203,8 @@ pub const archives = [_]Archive{
     .{ .name = "nested-bomb.zip", .bytes = @embedFile("archive-nested-bomb.zip.bin"), .malformed = false, .members = &.{} },
     .{ .name = "deep-40.zip", .bytes = @embedFile("archive-deep-40.zip.bin"), .malformed = false, .members = &.{} },
     .{ .name = "deep-40.gz", .bytes = @embedFile("archive-deep-40.gz.bin"), .malformed = false, .members = &.{} },
+    .{ .name = "zip-in-zst.zst", .bytes = @embedFile("archive-zip-in-zst.zst.bin"), .malformed = false, .members = &.{} },
+    .{ .name = "zip-in-zst-twice.zst", .bytes = @embedFile("archive-zip-in-zst-twice.zst.bin"), .malformed = false, .members = &.{} },
     .{ .name = "macro.doc", .bytes = @embedFile("archive-macro.doc.bin"), .malformed = false, .members = &.{
         .{ .path = "WordDocument", .len = 6068, .crc = 0x65fc3e19 },
         .{ .path = "?SummaryInformation", .len = 300, .crc = 0xef629b7a },
