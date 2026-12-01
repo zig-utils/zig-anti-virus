@@ -124,6 +124,8 @@ pub const Classification = struct {
     type: types.ClType,
     /// A fixed magic decided the base type (stage 1).
     by_magic: bool,
+    /// The type before stage 3's body magics re-typed the object, when they did.
+    retyped_from: ?types.ClType = null,
     /// Body magics found in the first 1024 bytes, in file order (at most `max_triggers`).
     triggers: [max_triggers]Trigger = undefined,
     trigger_count: u8 = 0,
@@ -362,6 +364,18 @@ fn bodyMatches(f: Ftm, entry_index: u32, data: []const u8, size: u64, budget: *v
     }
 }
 
+/// Whether a body magic of type `t` matches anywhere in `data`.
+pub fn hasBodyMagic(f: Ftm, data: []const u8, t: types.ClType, budget: *vm.Budget) bool {
+    for (f.entries, 0..) |e, i| {
+        if (e.kind != .body or e.prog == no_prog or entryType(e) != t) continue;
+        var buf: [1]Match = undefined;
+        var n: usize = 0;
+        bodyMatches(f, @intCast(i), data, data.len, budget, &buf, &n);
+        if (n > 0) return true;
+    }
+    return false;
+}
+
 fn isWholeFileType(t: types.ClType) bool {
     return switch (t) {
         .iso9660, .udf, .dmg => true,
@@ -421,7 +435,10 @@ pub fn classify(f: Ftm, data: []const u8, options: Options, budget: *vm.Budget) 
             c.addTrigger(.{ .type = m.type, .offset = m.start });
             comb.add(m);
         }
-        if (comb.result()) |t| c.type = t;
+        if (comb.result()) |t| {
+            if (t != c.type) c.retyped_from = c.type;
+            c.type = t;
+        }
     }
     if (!whole or ignored) return c;
     const head_udf_done = stage3_all;

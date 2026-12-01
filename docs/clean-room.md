@@ -216,17 +216,22 @@ whitespace runs inside strings.
 From `--allmatch` verdicts of signatures for every target type over files of each type:
 
 - Text (ASCII and both UTF-16 forms): raw with target 0; the text form with targets 7 and 0.
-- HTML: never raw (target-0 signatures on the original case or spacing never match); the
+- HTML typed from the first 1024 bytes: never raw (target-0 signatures on the original case or
+  spacing never match; a re-type by a magic past the head keeps a raw pass in libclamav, which
+  zav does not model yet, P6.25, #112); the
   nocomment and notags forms with targets 3 and 0 (an `href` in its original case matches
   target 3, so notags is matched); the `javascript` file with targets 3 and 0, and again as a
   text child with targets 7 and 0.
 - PE with 1, OLE2 with 2, mail with 4, GIF/PNG/JPEG/TIFF/BMP with 5, ELF with 6, Mach-O with 9,
   PDF with 10, SWF with 11, Java with 12; ZIP, RTF, PostScript with 0 only.
+- IGNORED (for example MP3, typed by an `ID3` tag): not scanned at all, whole-file hashes
+  included, as a file or as a container member.
+- A GIF with an HTML magic anywhere in it: raw as a GIF with targets 5 and 0, then as HTML.
 - HandlerType: a matching signature does not alert; the file is scanned again as that type
   (re-scanned as HTML: normalised forms matched, raw not), and in a scan as that type the
   signature alerts (a HandlerType equal to the file's own type alerts at once).
 
-### Parity after the rewrite (macOS arm64, ClamAV 1.5.4, November 2026)
+### Parity after the rewrite (macOS arm64, ClamAV 1.5.4, November and December 2026)
 
 | Area | Corpus | Byte-identical or same verdict |
 | --- | --- | --- |
@@ -241,7 +246,9 @@ From `--allmatch` verdicts of signatures for every target type over files of eac
 | Data URI files | 236 stress documents and 37 data URI probes with data URIs | 273 |
 | Data URI files | 858 random data URIs (four seeds) | 848 |
 | File typing | 5,554 document and self-extractor magic combinations | 5,554 |
-| P4.21 gate (`realdb.py gate`, whole main and daily) | 35,309 samples | 35,309 |
+| P4.21 gate (`realdb.py gate`, whole main and daily 28187) | 35,309 samples | 35,309 |
+| P4.21 gate, bodies at offsets 0 to 7 placed (December, main 63 and daily 28197) | 36,554 samples | 36,554 |
+| Raw scan by type (the 193 fixed offset-0 magics of daily.ftm and one offset-0 HTML magic) | 194 probes | 193 (a truncated XZ stream: clamscan errors) |
 
 The 30 `javascript` differences are the JavaScript normaliser's (a trailing identifier at the
 end of the input, whitespace inside strings); the HTML side hands it the same pieces.

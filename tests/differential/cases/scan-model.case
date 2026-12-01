@@ -1,0 +1,29 @@
+# What libclamav scans by file type, beyond the targets (docs/clean-room.md, "Scan model").
+# Found by the P4.21 gate once it built samples for signatures at offsets 0 to 7: their file
+# magics type the samples.
+
+# An IGNORED type (an ID3 tag types MP3 as IGNORED) is not scanned at all, not even its
+# whole-file hash. The same bytes behind another tag are.
+case scan-ignored
+ftm 0:0:494433:MP3:CL_TYPE_ANY:CL_TYPE_IGNORED
+ndb Diff.Scan.Ignored.Raw:0:*:5a415650524f4245
+hdb 25bffa7f55a2c771b8c8159abd4bac61:43:Diff.Scan.Ignored.Hash
+hdb 9c1a863bc3b81931766f8bbd68ad32bd:43:Diff.Scan.Ignored.Control
+sample "ID3" 16*"\0" "ZAVPROBE" 16*"\0" => OK
+sample "ID4" 16*"\0" "ZAVPROBE" 16*"\0" => Diff.Scan.Ignored.Control Diff.Scan.Ignored.Raw
+
+# A GIF with an HTML magic is matched raw as a GIF (graphics and target 0), then scanned as
+# HTML (target 3 on its normalised forms), wherever the magic is: in the head, across byte
+# 1024 or far past it. Without the HTML magic it is only a GIF.
+case scan-gif-html
+ftm 0:0:474946:GIF:CL_TYPE_ANY:CL_TYPE_GIF
+ftm 1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML
+ndb Diff.Scan.Gif.Raw:0:*:5a415650524f4245
+ndb Diff.Scan.Gif.Graphics:5:*:5a415650524f4245
+ndb Diff.Scan.Gif.Html:3:*:7a617670726f6265
+ndb Diff.Scan.Gif.Text:7:*:7a617670726f6265
+sample "GIF89a<html><body>ZAVPROBE hello</body></html>" 16*"\0" => Diff.Scan.Gif.Graphics Diff.Scan.Gif.Html Diff.Scan.Gif.Raw
+sample "GIF89a" 16*"\0" "ZAVPROBE" 16*"\0" => Diff.Scan.Gif.Graphics Diff.Scan.Gif.Raw
+sample "GIF89a" 1014*"\0" "<html><body>ZAVPROBE hello</body></html>" => Diff.Scan.Gif.Graphics Diff.Scan.Gif.Html Diff.Scan.Gif.Raw
+sample "GIF89a" 5000*"\0" "<html><body>ZAVPROBE hello</body></html>" 16*"\0" => Diff.Scan.Gif.Graphics Diff.Scan.Gif.Html Diff.Scan.Gif.Raw
+sample "GIF89a" 16*"\0" "ZAVPROBE" 3000*"A" "<html><body>hi</body></html>" => Diff.Scan.Gif.Graphics Diff.Scan.Gif.Html Diff.Scan.Gif.Raw

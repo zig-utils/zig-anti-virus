@@ -2,13 +2,16 @@
 //! object are matched with which target types, derived black-box from clamscan 1.5.4's
 //! verdicts on generated files and signatures (docs/clean-room.md, "Scan model").
 //!
-//! - Files of five bytes or fewer are not scanned. Whole-file hashes come first.
+//! - Files of five bytes or fewer are not scanned, and neither is an object typed IGNORED (no
+//!   hashes either). Whole-file hashes come first.
 //! - An object is typed with the database's type magics (fmt/ftm.zig), or zav's own format
-//!   detection when the database has none.
+//!   detection when the database has none. A GIF with an HTML magic anywhere in it is matched
+//!   raw as a GIF (targets 5 and 0), then scanned as HTML.
 //! - Text (ASCII, UTF-16) is matched raw with target 0 and normalised (fmt/text_norm.zig) with
-//!   target 7. HTML is never matched raw: its nocomment and notags forms and its JavaScript
-//!   file are matched with target 3, and the JavaScript file, as a text child, also raw and
-//!   normalised. PE, ELF and Mach-O files are matched raw with targets 1, 6 and 9 and their
+//!   target 7. HTML typed from its head is never matched raw (a re-type by a magic past the
+//!   head keeps a raw pass in libclamav, not modelled yet: P6.25, #112): its nocomment and notags
+//!   forms and its JavaScript file are matched with target 3, and the JavaScript file, as a
+//!   text child, also raw and normalised. PE, ELF and Mach-O files are matched raw with targets 1, 6 and 9 and their
 //!   entry point and sections; mail with 4, OLE2 with 2, graphics with 5, PDF with 10, Flash
 //!   with 11, Java with 12; anything else with target 0. Target-specific signatures and target 0
 //!   apply together.
@@ -91,9 +94,22 @@ pub const Engine = struct {
 
     /// The type clamscan gives `data`, with this database's type magics.
     pub fn fileType(e: *const Engine, data: []const u8) ?types.ClType {
+        const c = e.classify(data) orelse return null;
+        return c.type;
+    }
+
+    /// Whether one of this database's HTML magics occurs anywhere in `data`.
+    pub fn htmlIn(e: *const Engine, data: []const u8) bool {
+        const f = e.types orelse return false;
+        var budget: vm.Budget = .{};
+        return ftm.hasBodyMagic(f, data, .html, &budget);
+    }
+
+    /// `data`'s classification with this database's type magics, or null without them.
+    pub fn classify(e: *const Engine, data: []const u8) ?ftm.Classification {
         const f = e.types orelse return null;
         var budget: vm.Budget = .{};
-        return ftm.classify(f, data, .{}, &budget).type;
+        return ftm.classify(f, data, .{}, &budget);
     }
 
     /// Report PUA signatures (clamscan --detect-pua, clamd DetectPUA); off by default. The
@@ -212,6 +228,15 @@ pub const Scanner = struct {
 
     fn scanObject(s: *Scanner, e: *Engine, data: []const u8, layer: Layer) anyerror!Result {
         if (data.len < limits.min_scan_size) return .clean;
+        const c = e.classify(data);
+        var t = if (c) |k| k.type else fallbackType(data);
+        // A GIF whose head holds an HTML magic stays a GIF here; scanAs adds the HTML scan.
+        if (c) |k| if (t == .html and k.retyped_from == .gif) {
+            t = .gif;
+        };
+        // An IGNORED object is not scanned at all, not even its whole-file hashes, as a file or
+        // as a container member.
+        if (t == .ignored) return .clean;
         if (hashscan.FileHashes.init(&e.hashes, data.len)) |fh_init| {
             var fh = fh_init;
             fh.update(data);
@@ -221,7 +246,6 @@ pub const Scanner = struct {
                 else => {},
             }
         }
-        const t = e.fileType(data) orelse fallbackType(data);
         return s.scanAs(e, data, t, layer, true);
     }
 
@@ -231,6 +255,12 @@ pub const Scanner = struct {
         const r = try s.matchAs(e, data, t, layer, &handler);
         if (r != .clean) return r;
         if (handler) |h| if (rescan) return s.scanAs(e, data, h, layer, false);
+        // A GIF with an HTML magic anywhere in it is scanned as HTML too, after its raw match,
+        // also when a HandlerType re-scan makes it a GIF.
+        if (t == .gif and e.htmlIn(data)) {
+            const h = try s.scanAs(e, data, .html, layer, rescan);
+            if (h != .clean) return h;
+        }
         return try s.children(e, data, t, layer);
     }
 
