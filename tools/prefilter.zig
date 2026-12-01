@@ -14,12 +14,25 @@
 //!       build leaves limited is rescanned without the verify-count and per-file step caps
 //!   zig build prefilter -Doptimize=ReleaseFast -- prefix <db> <dir>...
 //!       E3: candidates per MB with 3-byte prefixes (ClamAV's Aho-Corasick depth) against atoms
+//!   zig build prefilter -Doptimize=ReleaseFast -- ac <db> <dir>... [--partition N] [--rounds N]
+//!       [--keys window|anchor] [--shallow-depth N] [--shallow-kib N]
+//!       E2: zig-regex's Aho-Corasick as stage one over one partition's keys (default target 1)
+//!   zig build prefilter -Doptimize=ReleaseFast -- teddy <db> <dir>... [--partition N] [--rounds N]
+//!       E2: zig-regex's Teddy over the stride-one grams, against the stride-one gate
+//!   zig build prefilter -Doptimize=ReleaseFast -- dac <db> <dir>... [--partition N] [--rounds N]
+//!       [--keys window|anchor] [--depth N]
+//!       E2: a double-array Aho-Corasick prototype, its trie cut at depth N (default 4, 0: none)
+//!   zig build prefilter -Doptimize=ReleaseFast -- fdr <db> <dir>... [--partition N] [--rounds N]
+//!       [--domain N]
+//!       E2: an FDR-style shift-or prototype over the window keys, 8 to 16 domain bits
 const std = @import("std");
+const builtin = @import("builtin");
 const zav = @import("zav");
 const prog = zav.match.prog;
 const pf = zav.match.prefilter;
 const bodyscan = zav.engine.bodyscan;
 const vm = zav.match.verify_vm;
+const ir = zav.compile.ir;
 
 /// `--partition N`: type every file as target N (E2 measures the PE partition over all of B1).
 var force_partition: ?u8 = null;
@@ -41,6 +54,11 @@ var rounds: usize = 3;
 /// stopped any search that had to read a file larger than 1 MiB.
 var regex_steps: ?u64 = null;
 var rounds_set = false;
+/// `ac|dac --keys anchor`: key each program by its whole anchor literal (ClamAV-like) instead
+/// of the atom window stage one holds (`--keys window`, the default).
+var ac_anchor_keys = false;
+/// `ac --shallow-depth N --shallow-kib N`: the sparse layout's complete rows.
+var ac_options: zav.regex.literals.aho_corasick.Options = .{};
 
 const Corpus = struct {
     paths: std.ArrayList([]const u8) = .empty,
@@ -97,6 +115,33 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--partition")) {
             i += 1;
             force_partition = try std.fmt.parseInt(u8, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--keys")) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "anchor")) {
+                ac_anchor_keys = true;
+            } else if (std.mem.eql(u8, args[i], "window")) {
+                ac_anchor_keys = false;
+            } else {
+                std.debug.print("--keys takes window or anchor, not '{s}'\n", .{args[i]});
+                return error.BadKeys;
+            }
+        } else if (std.mem.eql(u8, args[i], "--depth")) {
+            i += 1;
+            da_depth = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--domain")) {
+            i += 1;
+            const bits = try std.fmt.parseInt(u5, args[i], 10);
+            if (bits < 8 or bits > 16) {
+                std.debug.print("--domain takes 8 to 16 bits, not {d}\n", .{bits});
+                return error.BadDomain;
+            }
+            fdr_domain = bits;
+        } else if (std.mem.eql(u8, args[i], "--shallow-depth")) {
+            i += 1;
+            ac_options.shallow_depth = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--shallow-kib")) {
+            i += 1;
+            ac_options.shallow_max_bytes = 1024 * try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--limit")) {
             i += 1;
             limit = try std.fmt.parseInt(usize, args[i], 10);
@@ -119,6 +164,13 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "diff")) return diff(gpa, io, index, corpus);
     if (std.mem.eql(u8, cmd, "resolve")) return resolve(gpa, io, index, corpus);
     if (std.mem.eql(u8, cmd, "prefix")) return prefix(gpa, io, index, corpus);
+    if (std.mem.eql(u8, cmd, "ac") or std.mem.eql(u8, cmd, "teddy") or std.mem.eql(u8, cmd, "dac") or std.mem.eql(u8, cmd, "fdr")) {
+        if (!rounds_set) rounds = 5;
+        if (std.mem.eql(u8, cmd, "teddy")) return teddyStage(gpa, io, index, corpus);
+        if (std.mem.eql(u8, cmd, "dac")) return doubleArray(gpa, io, index, corpus);
+        if (std.mem.eql(u8, cmd, "fdr")) return fdrStage(gpa, io, index, corpus);
+        return ahoCorasick(gpa, io, index, corpus);
+    }
     if (std.mem.eql(u8, cmd, "top")) return top(gpa, io, index, corpus);
     if (std.mem.eql(u8, cmd, "grams")) return grams(gpa, io, index, corpus);
     if (std.mem.eql(u8, cmd, "kernel")) return kernelDiff(gpa, io, index, corpus);
@@ -281,7 +333,7 @@ fn compileVariant(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 }
 
 fn usage() void {
-    std.debug.print("usage: prefilter census|scan|stages|diff|prefix <db> [dir...] [--reference] [--limit N]\n", .{});
+    std.debug.print("usage: prefilter census|scan|stages|diff|prefix|ac|teddy|dac|fdr <db> [dir...] [--reference] [--limit N]\n", .{});
     std.debug.print("       prefilter deferral-diff <db> <no-defer-db> <dir>...\n", .{});
 }
 
@@ -908,6 +960,737 @@ fn prefix(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, corpus:
     }
     const mb = @as(f64, @floatFromInt(corpus.bytes)) / 1e6;
     std.debug.print("{d} programs with a 3-byte literal prefix; {d:.1} prefix candidates per MB\n", .{ counted, @as(f64, @floatFromInt(hits)) / mb });
+}
+
+/// One partition's stage-one keys for the E2 bake-off commands (`ac`, `teddy`, `dac`, `fdr`).
+const KeySet = struct {
+    part: *const pf.Partition,
+    /// Distinct keys in byte order; each `id` is its index.
+    patterns: []zav.regex.literals.Pattern,
+};
+
+const KeyKind = enum { window, anchor, stride_one };
+
+/// The keys of one partition (`--partition`, default the PE partition) for the E2 commands,
+/// from the shared atom table's entries of its target and type 0 that have a filter in it,
+/// as stage one and stage two see them. `.window`: a stride-s atom's s + q - 1 byte window of
+/// its anchor literal (every ASCII case variant when the anchor folds case, up to 256), a
+/// stride-one atom's grams as the table keys them (expansions and case variants included),
+/// deduplicated. `.stride_one`: only the stride-one grams. `.anchor`: the same programs keyed
+/// by their whole anchor literal (ClamAV-like); case-folding anchors are left out, as an
+/// automaton folds case for all patterns or none. Whether an anchor folds case is its op's
+/// `op_nocase` flag, as prefilter_build.zig decides for windows: an expansion entry never
+/// carries `entry_nocase`, even when its op folds case.
+fn partitionKeys(gpa: std.mem.Allocator, arena: std.mem.Allocator, index: *const bodyscan.BodyIndex, kind: KeyKind) !KeySet {
+    const lits = zav.regex.literals;
+    const part = index.partitionFor(force_partition orelse 1) orelse return error.NoPartition;
+    const progs = index.programs.?;
+    var keys: std.ArrayList([]const u8) = .empty;
+    var seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, progs.count());
+    defer seen.deinit(gpa);
+    var atoms: [7]u32 = @splat(0);
+    var excluded: usize = 0;
+    // An entry's key gram sits in the slot whose chain holds it.
+    for (part.slots) |sl| {
+        if (sl.first == pf.empty_slot) continue;
+        var ei = sl.first;
+        var last = false;
+        while (!last) : (ei += 1) {
+            const e = part.entries[ei];
+            last = e.flags & pf.entry_last != 0;
+            const tg = e.flags >> pf.entry_target_shift;
+            if (!(tg == 0 or tg == part.partition)) continue;
+            for (part.filters[0..part.filter_count]) |f| {
+                if (f.stride == e.stride and f.q == e.q) break;
+            } else continue;
+            const first = !seen.isSet(e.prog);
+            seen.set(e.prog);
+            const k: usize = switch (e.q) {
+                4 => switch (e.stride) {
+                    8 => 0,
+                    4 => 1,
+                    3 => 2,
+                    2 => 3,
+                    else => 4,
+                },
+                3 => 5,
+                else => 6,
+            };
+            if (first) atoms[k] += 1;
+            const p = progs.get(e.prog);
+            const op = p.pattern.ops[p.header.anchor_op];
+            const nocase = op.flags & ir.op_nocase != 0;
+            const lit = p.pattern.bytes(op);
+            if (kind == .anchor) {
+                if (!first) continue;
+                if (nocase) excluded += 1 else try keys.append(arena, lit);
+                continue;
+            }
+            if (e.stride == 1) {
+                // One table entry per gram: the window itself, an expansion or a case variant.
+                const g = try arena.alloc(u8, e.q);
+                for (g, 0..) |*b, j| b.* = @truncate(sl.key >> @intCast(8 * j));
+                try keys.append(arena, g);
+                continue;
+            }
+            if (!first or kind == .stride_one) continue;
+            const len = @as(usize, e.stride) + e.q - 1;
+            if (e.back < p.header.anchor_delta or e.back - p.header.anchor_delta + len > lit.len) {
+                excluded += 1;
+                continue;
+            }
+            const w = lit[e.back - p.header.anchor_delta ..][0..len];
+            var letters: [16]u8 = undefined;
+            var n: usize = 0;
+            if (nocase) for (w, 0..) |b, j| if (std.ascii.isAlphabetic(b)) {
+                letters[n] = @intCast(j);
+                n += 1;
+            };
+            if (n > 8) {
+                excluded += 1;
+                continue;
+            }
+            for (0..@as(usize, 1) << @intCast(n)) |v| {
+                const out = try arena.dupe(u8, w);
+                for (letters[0..n], 0..) |at, bit| out[at] = if ((v >> @intCast(bit)) & 1 != 0) std.ascii.toUpper(out[at]) else std.ascii.toLower(out[at]);
+                try keys.append(arena, out);
+            }
+        }
+    }
+    const listed = keys.items.len;
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    const patterns = try arena.alloc(lits.Pattern, keys.items.len);
+    var distinct: usize = 0;
+    var key_bytes: usize = 0;
+    var max_len: usize = 0;
+    var by_len: [10]u64 = @splat(0);
+    for (keys.items, 0..) |key, i| {
+        if (i > 0 and std.mem.eql(u8, key, keys.items[i - 1])) continue;
+        patterns[distinct] = .{ .bytes = key, .id = @intCast(distinct) };
+        distinct += 1;
+        key_bytes += key.len;
+        max_len = @max(max_len, key.len);
+        by_len[@min(key.len, 9)] += 1;
+    }
+    std.debug.print("partition {d}, {s} keys: programs by kind s8 {d}, s4 {d}, s3 {d}, s2 {d}, s1 {d}, q3 {d}, q2 {d}; {d} keys listed, {d} distinct ({d} bytes, longest {d}), {d} programs left out\n", .{
+        part.partition, @tagName(kind), atoms[0], atoms[1], atoms[2], atoms[3], atoms[4], atoms[5], atoms[6], listed, distinct, key_bytes, max_len, excluded,
+    });
+    std.debug.print("distinct keys by length 1 to 8, 9 or more: {any}\n", .{by_len[1..]});
+    return .{ .part = part, .patterns = patterns[0..distinct] };
+}
+
+/// Every corpus file read into memory, so timed loops never touch the file system.
+fn readCorpus(gpa: std.mem.Allocator, io: std.Io, corpus: Corpus) ![][]u8 {
+    var datas: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (datas.items) |d| gpa.free(d);
+        datas.deinit(gpa);
+    }
+    for (corpus.paths.items) |p| try datas.append(gpa, try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(1 << 31)));
+    return datas.toOwnedSlice(gpa);
+}
+
+fn freeCorpus(gpa: std.mem.Allocator, datas: [][]u8) void {
+    for (datas) |d| gpa.free(d);
+    gpa.free(datas);
+}
+
+fn mbPerS(mb: f64, ns: u64) f64 {
+    return mb / (@as(f64, @floatFromInt(ns)) / 1e9);
+}
+
+fn perMb(n: u64, mb: f64) f64 {
+    return @as(f64, @floatFromInt(n)) / mb;
+}
+
+/// E2: zig-regex's Aho-Corasick as stage one of one partition, every file scanned with it,
+/// over `partitionKeys` (`--keys window|anchor`). Every occurrence of every key is counted,
+/// overlapping ones included, as `scanAll` reports them.
+fn ahoCorasick(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, corpus: Corpus) !void {
+    const lits = zav.regex.literals;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const ks = try partitionKeys(gpa, arena_state.allocator(), &index, if (ac_anchor_keys) .anchor else .window);
+
+    const rss_before = peakRss();
+    const t = now(io);
+    var owned = try lits.AhoCorasick.build(gpa, ks.patterns, ac_options);
+    defer owned.deinit(gpa);
+    const build_ns = nsSince(io, t);
+    const ac = &owned.view;
+    const rows = if (ac.dense) 0 else ac.trans.len / ac.num_classes;
+    std.debug.print("built in {d:.2} s: layout {s}, {d} states, {d} classes, {d} edges, {d} complete rows (shallow depth {d}, {d} KiB), {d:.1} MiB; peak RSS {d:.0} MiB before the build, {d:.0} MiB after\n", .{
+        @as(f64, @floatFromInt(build_ns)) / 1e9,            if (ac.dense) "dense" else "sparse",           ac.info.len,                                  ac.num_classes, ac.edge_class.len, rows, ac_options.shallow_depth, ac_options.shallow_max_bytes / 1024,
+        @as(f64, @floatFromInt(owned.bytes.len)) / 1048576, @as(f64, @floatFromInt(rss_before)) / 1048576, @as(f64, @floatFromInt(peakRss())) / 1048576,
+    });
+    arena_state.deinit();
+    arena_state = .init(gpa);
+
+    const datas = try readCorpus(gpa, io, corpus);
+    defer freeCorpus(gpa, datas);
+    const Count = struct {
+        n: u64 = 0,
+        fn hit(c: *@This(), _: lits.Match) bool {
+            c.n += 1;
+            return true;
+        }
+    };
+    // Matches by key length, in an untimed pass.
+    const ByLen = struct {
+        n: [10]u64 = @splat(0),
+        fn hit(c: *@This(), m: lits.Match) bool {
+            c.n[@min(m.end - m.start, 9)] += 1;
+            return true;
+        }
+    };
+    var best: u64 = std.math.maxInt(u64);
+    var matches: u64 = 0;
+    for (0..rounds) |_| {
+        var c: Count = .{};
+        const ts = now(io);
+        for (datas) |d| _ = ac.scanAll(d, &c, Count.hit);
+        best = @min(best, nsSince(io, ts));
+        matches = c.n;
+    }
+    const mb = @as(f64, @floatFromInt(corpus.bytes)) / 1e6;
+    std.debug.print("{d} files, {d:.1} MB, best of {d}: {d:.1} MB/s per core, {d:.1} matches per MB; peak RSS {d:.0} MiB\n", .{
+        datas.len, mb, rounds, mbPerS(mb, best), perMb(matches, mb), @as(f64, @floatFromInt(peakRss())) / 1048576,
+    });
+    var by: ByLen = .{};
+    for (datas) |d| _ = ac.scanAll(d, &by, ByLen.hit);
+    std.debug.print("matches per MB by key length 1 to 8, 9 or more:", .{});
+    for (by.n[1..]) |n| std.debug.print(" {d:.1}", .{perMb(n, mb)});
+    std.debug.print("\n", .{});
+}
+
+/// Stage one over every file with one partition, through the active kernel.
+fn stage1Corpus(part: *const pf.Partition, datas: []const []u8, ring: *[pf.ring_len]pf.Candidate) u64 {
+    var cands: u64 = 0;
+    for (datas) |d| {
+        var pos: usize = 0;
+        while (pos < d.len) {
+            const n, const next = pf.stage1(part, d, pos, ring);
+            cands += n;
+            pos = next;
+        }
+    }
+    return cands;
+}
+
+/// E2: Teddy (zig-regex's nibble buckets, at most 64 literals each) in place of the stride-one
+/// gate. No partition is small enough for one Teddy over all its keys (each has tens of
+/// thousands of stride-three atoms), so this measures the part Teddy can take: the stride-one
+/// grams, grouped by length (a group's fingerprint is its shortest key, up to 3 bytes) and
+/// split into searchers of at most 64. Each round times, interleaved: stage one as built
+/// (sampled filters and the gated stride-one filters), stage one with the sampled filters
+/// alone (the stride-one filters and the gate dropped from a copy of the partition), and
+/// every Teddy over every file. Sampled alone plus the Teddys is the composite design.
+fn teddyStage(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, corpus: Corpus) !void {
+    const lits = zav.regex.literals;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const ks = try partitionKeys(gpa, arena_state.allocator(), &index, .stride_one);
+    const pats = ks.patterns;
+    std.mem.sort(lits.Pattern, pats, {}, struct {
+        fn lt(_: void, a: lits.Pattern, b: lits.Pattern) bool {
+            if (a.bytes.len != b.bytes.len) return a.bytes.len < b.bytes.len;
+            return std.mem.lessThan(u8, a.bytes, b.bytes);
+        }
+    }.lt);
+    const Group = struct { len: usize, owned: lits.Teddy.Owned };
+    var groups: std.ArrayList(Group) = .empty;
+    defer {
+        for (groups.items) |*g| g.owned.deinit(gpa);
+        groups.deinit(gpa);
+    }
+    var i: usize = 0;
+    while (i < pats.len) {
+        var j = i;
+        while (j < pats.len and pats[j].bytes.len == pats[i].bytes.len) j += 1;
+        // Even splits of one length's keys, so no searcher is left nearly empty.
+        const parts = (j - i + lits.teddy.max_patterns - 1) / lits.teddy.max_patterns;
+        for (0..parts) |k| {
+            const lo = i + k * (j - i) / parts;
+            const hi = i + (k + 1) * (j - i) / parts;
+            try groups.append(gpa, .{ .len = pats[i].bytes.len, .owned = try lits.Teddy.build(gpa, pats[lo..hi], .{}) });
+        }
+        i = j;
+    }
+    var sampled = ks.part.*;
+    sampled.filter_count = 0;
+    sampled.gate = &.{};
+    for (ks.part.filters[0..ks.part.filter_count]) |f| if (f.stride != 1) {
+        sampled.filters[sampled.filter_count] = f;
+        sampled.filter_count += 1;
+    };
+    std.debug.print("{d} Teddy searchers:", .{groups.items.len});
+    for (groups.items) |g| std.debug.print(" {d}x{d}B (fp {d})", .{ g.owned.view.patternCount(), g.len, g.owned.view.fp_len });
+    std.debug.print("\nsampled-only stage one keeps {d} of {d} filters\n", .{ sampled.filter_count, ks.part.filter_count });
+
+    const datas = try readCorpus(gpa, io, corpus);
+    defer freeCorpus(gpa, datas);
+    var ring: [pf.ring_len]pf.Candidate = undefined;
+    const Count = struct {
+        n: u64 = 0,
+        fn hit(c: *@This(), _: lits.Match) bool {
+            c.n += 1;
+            return true;
+        }
+    };
+    const max_len = 9;
+    var best_full: u64 = std.math.maxInt(u64);
+    var best_sampled: u64 = std.math.maxInt(u64);
+    var best_teddy: u64 = std.math.maxInt(u64);
+    var best_composite: u64 = std.math.maxInt(u64);
+    var best_by_len: [max_len]u64 = @splat(std.math.maxInt(u64));
+    var matches_by_len: [max_len]u64 = @splat(0);
+    var cands_full: u64 = 0;
+    var cands_sampled: u64 = 0;
+    for (0..rounds) |_| {
+        var t = now(io);
+        cands_full = stage1Corpus(ks.part, datas, &ring);
+        best_full = @min(best_full, nsSince(io, t));
+        t = now(io);
+        cands_sampled = stage1Corpus(&sampled, datas, &ring);
+        const sampled_ns = nsSince(io, t);
+        best_sampled = @min(best_sampled, sampled_ns);
+        var round_by_len: [max_len]u64 = @splat(0);
+        matches_by_len = @splat(0);
+        for (groups.items) |g| {
+            var c: Count = .{};
+            t = now(io);
+            for (datas) |d| _ = g.owned.view.scan(d, &c, Count.hit);
+            round_by_len[g.len] += nsSince(io, t);
+            matches_by_len[g.len] += c.n;
+        }
+        var teddy_ns: u64 = 0;
+        for (round_by_len, &best_by_len) |r, *b| {
+            teddy_ns += r;
+            if (r > 0) b.* = @min(b.*, r);
+        }
+        best_teddy = @min(best_teddy, teddy_ns);
+        best_composite = @min(best_composite, sampled_ns + teddy_ns);
+    }
+    const mb = @as(f64, @floatFromInt(corpus.bytes)) / 1e6;
+    const ns_per_b = struct {
+        fn f(ns: u64, bytes: u64) f64 {
+            return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(bytes));
+        }
+    }.f;
+    std.debug.print("{d} files, {d:.1} MB, best of {d}; active kernel {s}\n", .{ datas.len, mb, rounds, pf.activeKernel().name });
+    std.debug.print("stage 1 as built:          {d:.1} MB/s per core ({d:.3} ns/B), {d:.1} candidates per MB\n", .{ mbPerS(mb, best_full), ns_per_b(best_full, corpus.bytes), perMb(cands_full, mb) });
+    std.debug.print("stage 1 sampled only:      {d:.1} MB/s per core ({d:.3} ns/B), {d:.1} candidates per MB\n", .{ mbPerS(mb, best_sampled), ns_per_b(best_sampled, corpus.bytes), perMb(cands_sampled, mb) });
+    for (best_by_len, matches_by_len, 0..) |b, m, len| if (b != std.math.maxInt(u64)) {
+        std.debug.print("Teddy, {d}-byte keys:       {d:.1} MB/s per core ({d:.3} ns/B), {d:.1} matches per MB\n", .{ len, mbPerS(mb, b), ns_per_b(b, corpus.bytes), perMb(m, mb) });
+    };
+    std.debug.print("Teddy, all stride-one:     {d:.1} MB/s per core ({d:.3} ns/B)\n", .{ mbPerS(mb, best_teddy), ns_per_b(best_teddy, corpus.bytes) });
+    std.debug.print("sampled + Teddy (one round): {d:.1} MB/s per core ({d:.3} ns/B)\n", .{ mbPerS(mb, best_composite), ns_per_b(best_composite, corpus.bytes) });
+}
+
+/// `dac --depth N`: keys cut to their first N bytes (0: whole keys).
+var da_depth: usize = 4;
+
+/// E2: a double-array Aho-Corasick prototype (the variant issue P4.16 names) over
+/// `partitionKeys` (`--keys window|anchor`), its trie cut at `--depth N` as ClamAV cuts its
+/// own (keys shorter than N stay whole). A state is one 16-byte cell holding its base, its
+/// parent check, its failure link and how many cut keys end at it or along its failure chain;
+/// a transition is one cell read (`base + byte`, then `check`). Stage one counts cut-key
+/// occurrences; the confirm pass also compares each whole key behind a cut key with the input,
+/// which on window keys must give exactly the matches `ac` reports.
+fn doubleArray(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, corpus: Corpus) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ks = try partitionKeys(gpa, arena, &index, if (ac_anchor_keys) .anchor else .window);
+    const pats = ks.patterns;
+    const none = std.math.maxInt(u32);
+    const cut = struct {
+        fn f(k: []const u8) []const u8 {
+            return if (da_depth == 0) k else k[0..@min(k.len, da_depth)];
+        }
+    }.f;
+
+    const rss_before = peakRss();
+    const t_build = now(io);
+    // The trie of cut keys. Keys are sorted and cutting keeps the order, so a key's path
+    // either follows each node's newest child or adds a new one.
+    var label: std.ArrayList(u8) = .empty;
+    var first_child: std.ArrayList(u32) = .empty;
+    var next_sibling: std.ArrayList(u32) = .empty;
+    var last_child: std.ArrayList(u32) = .empty;
+    var term_lo: std.ArrayList(u32) = .empty;
+    var term_hi: std.ArrayList(u32) = .empty;
+    var term_len: std.ArrayList(u16) = .empty;
+    const addNode = struct {
+        fn f(a: std.mem.Allocator, l: *std.ArrayList(u8), fc: *std.ArrayList(u32), ns: *std.ArrayList(u32), lc: *std.ArrayList(u32), lo: *std.ArrayList(u32), hi: *std.ArrayList(u32), tl: *std.ArrayList(u16), c: u8) !u32 {
+            try l.append(a, c);
+            try fc.append(a, none);
+            try ns.append(a, none);
+            try lc.append(a, none);
+            try lo.append(a, none);
+            try hi.append(a, none);
+            try tl.append(a, 0);
+            return @intCast(l.items.len - 1);
+        }
+    }.f;
+    _ = try addNode(arena, &label, &first_child, &next_sibling, &last_child, &term_lo, &term_hi, &term_len, 0);
+    var cut_keys: usize = 0;
+    var i: usize = 0;
+    while (i < pats.len) {
+        const key = cut(pats[i].bytes);
+        var j = i + 1;
+        while (j < pats.len and std.mem.eql(u8, cut(pats[j].bytes), key)) j += 1;
+        var node: u32 = 0;
+        for (key) |c| {
+            const lc = last_child.items[node];
+            if (lc != none and label.items[lc] == c) {
+                node = lc;
+                continue;
+            }
+            const child = try addNode(arena, &label, &first_child, &next_sibling, &last_child, &term_lo, &term_hi, &term_len, c);
+            if (lc == none) first_child.items[node] = child else next_sibling.items[lc] = child;
+            last_child.items[node] = child;
+            node = child;
+        }
+        term_lo.items[node] = @intCast(i);
+        term_hi.items[node] = @intCast(j);
+        term_len.items[node] = @intCast(key.len);
+        cut_keys += 1;
+        i = j;
+    }
+    const nodes = label.items.len;
+
+    // Placement, breadth first: each node's children go where every `base + label` is free.
+    const Cell = extern struct { base: u32 = 0, check: u32 = none, fail: u32 = 0, out: u32 = 0 };
+    var cells: std.ArrayList(Cell) = .empty;
+    defer cells.deinit(gpa);
+    var used: std.ArrayList(bool) = .empty;
+    defer used.deinit(gpa);
+    const da_of = try arena.alloc(u32, nodes);
+    var queue = try arena.alloc(u32, nodes);
+    var q_len: usize = 1;
+    queue[0] = 0;
+    da_of[0] = 0;
+    try cells.appendNTimes(gpa, .{}, 257);
+    try used.appendNTimes(gpa, false, 257);
+    used.items[0] = true;
+    var next_free: usize = 1;
+    var high: usize = 1;
+    var labels: [256]u8 = undefined;
+    var qi: usize = 0;
+    while (qi < q_len) : (qi += 1) {
+        const node = queue[qi];
+        const s = da_of[node];
+        var nl: usize = 0;
+        var ch = first_child.items[node];
+        while (ch != none) : (ch = next_sibling.items[ch]) {
+            labels[nl] = label.items[ch];
+            nl += 1;
+        }
+        if (nl == 0) continue;
+        var p = @max(next_free, labels[0]);
+        var tries: usize = 0;
+        const base: usize = search: while (true) : (p += 1) {
+            // A crowded region costs a long search for nodes with many children: after
+            // 1,024 failed bases, start where nothing has been placed yet.
+            tries += 1;
+            if (tries == 1024) p = @max(p, high + labels[0]);
+            if (p >= used.items.len) break :search p - labels[0];
+            if (used.items[p]) continue;
+            const b = p - labels[0];
+            for (labels[1..nl]) |c| {
+                if (b + c < used.items.len and used.items[b + c]) continue :search;
+            }
+            break :search b;
+        };
+        if (base + 257 > cells.items.len) {
+            const grow = base + 257 - cells.items.len;
+            try cells.appendNTimes(gpa, .{}, grow);
+            try used.appendNTimes(gpa, false, grow);
+        }
+        cells.items[s].base = @intCast(base);
+        ch = first_child.items[node];
+        while (ch != none) : (ch = next_sibling.items[ch]) {
+            const at = base + label.items[ch];
+            used.items[at] = true;
+            cells.items[at].check = s;
+            da_of[ch] = @intCast(at);
+            queue[q_len] = ch;
+            q_len += 1;
+            high = @max(high, at + 1);
+        }
+        while (next_free < used.items.len and used.items[next_free]) next_free += 1;
+    }
+
+    // Failure links and outputs, breadth first, so a state's failure target is done first.
+    const lo_of = try arena.alloc(u32, cells.items.len);
+    const hi_of = try arena.alloc(u32, cells.items.len);
+    const len_of = try arena.alloc(u16, cells.items.len);
+    const dict = try arena.alloc(u32, cells.items.len);
+    @memset(dict, none);
+    for (queue[0..q_len]) |node| {
+        const s = da_of[node];
+        lo_of[s] = term_lo.items[node];
+        hi_of[s] = term_hi.items[node];
+        len_of[s] = term_len.items[node];
+    }
+    const cs = cells.items;
+    for (queue[1..q_len]) |node| {
+        const t = da_of[node];
+        const parent = cs[t].check;
+        const c = t - cs[parent].base;
+        var fail: u32 = 0;
+        if (parent != 0) {
+            var f = cs[parent].fail;
+            while (true) {
+                const x = cs[f].base + c;
+                if (cs[x].check == f) {
+                    fail = x;
+                    break;
+                }
+                if (f == 0) break;
+                f = cs[f].fail;
+            }
+        }
+        cs[t].fail = fail;
+        const term = lo_of[t] != none;
+        cs[t].out = @intFromBool(term) + cs[fail].out;
+        dict[t] = if (term) t else dict[fail];
+    }
+    const build_ns = nsSince(io, t_build);
+    var placed: usize = 0;
+    for (used.items) |u| placed += @intFromBool(u);
+    std.debug.print("depth {d}: {d} cut keys, {d} states in {d} cells ({d:.1}% used), {d:.1} MiB of cells; built in {d:.2} s; peak RSS {d:.0} MiB before the build, {d:.0} MiB after\n", .{
+        da_depth, cut_keys, nodes, cs.len, 100 * @as(f64, @floatFromInt(placed)) / @as(f64, @floatFromInt(cs.len)), @as(f64, @floatFromInt(cs.len * @sizeOf(Cell))) / 1048576, @as(f64, @floatFromInt(build_ns)) / 1e9, @as(f64, @floatFromInt(rss_before)) / 1048576, @as(f64, @floatFromInt(peakRss())) / 1048576,
+    });
+
+    const datas = try readCorpus(gpa, io, corpus);
+    defer freeCorpus(gpa, datas);
+    var best1: u64 = std.math.maxInt(u64);
+    var best12: u64 = std.math.maxInt(u64);
+    var cands: u64 = 0;
+    var verified: u64 = 0;
+    for (0..rounds) |_| {
+        var t = now(io);
+        var n: u64 = 0;
+        for (datas) |d| {
+            var s: u32 = 0;
+            for (d) |c| {
+                while (true) {
+                    const x = cs[s].base + c;
+                    if (cs[x].check == s) {
+                        s = x;
+                        break;
+                    }
+                    if (s == 0) break;
+                    s = cs[s].fail;
+                }
+                n += cs[s].out;
+            }
+        }
+        best1 = @min(best1, nsSince(io, t));
+        cands = n;
+        t = now(io);
+        var v: u64 = 0;
+        for (datas) |d| {
+            var s: u32 = 0;
+            for (d, 0..) |c, at| {
+                while (true) {
+                    const x = cs[s].base + c;
+                    if (cs[x].check == s) {
+                        s = x;
+                        break;
+                    }
+                    if (s == 0) break;
+                    s = cs[s].fail;
+                }
+                var k = dict[s];
+                while (k != none) : (k = dict[cs[k].fail]) {
+                    const start = at + 1 - len_of[k];
+                    for (pats[lo_of[k]..hi_of[k]]) |key| {
+                        if (key.bytes.len <= d.len - start and std.mem.eql(u8, d[start..][0..key.bytes.len], key.bytes)) v += 1;
+                    }
+                }
+            }
+        }
+        best12 = @min(best12, nsSince(io, t));
+        verified = v;
+    }
+    const mb = @as(f64, @floatFromInt(corpus.bytes)) / 1e6;
+    std.debug.print("{d} files, {d:.1} MB, best of {d}\n", .{ datas.len, mb, rounds });
+    std.debug.print("stage 1 (cut keys):        {d:.1} MB/s per core, {d:.1} candidates per MB\n", .{ mbPerS(mb, best1), perMb(cands, mb) });
+    std.debug.print("stage 1 + confirm:         {d:.1} MB/s per core, {d:.1} whole-key matches per MB\n", .{ mbPerS(mb, best12), perMb(verified, mb) });
+}
+
+/// `fdr --domain N`: bits of the reach table index (a hash of two bytes; 16 is exact).
+var fdr_domain: u5 = 13;
+
+/// E2: an FDR-style shift-or prototype (Hyperscan's FDR, simplified) over the window keys.
+/// Keys go to 8 buckets, each of one key length (a length gets buckets in proportion to its
+/// keys, at least one). A 64-bit state holds 8 lanes of 8 bucket bits; each position shifts
+/// it up a lane and ORs in the reach-table word for the hash of its two bytes, in which a
+/// zero bit says some key of that bucket has those two bytes that many positions before its
+/// end. A zero bit in the top lane is a candidate: that bucket may have a key ending here,
+/// confirmed by looking the input's last `len` bytes up in the bucket's hash set.
+fn fdrStage(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, corpus: Corpus) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (ac_anchor_keys) return error.FdrTakesWindowKeys;
+    const ks = try partitionKeys(gpa, arena, &index, .window);
+    const pats = ks.patterns;
+    // Buckets take runs of one length.
+    std.mem.sort(zav.regex.literals.Pattern, pats, {}, struct {
+        fn lt(_: void, a: zav.regex.literals.Pattern, b: zav.regex.literals.Pattern) bool {
+            if (a.bytes.len != b.bytes.len) return a.bytes.len < b.bytes.len;
+            return std.mem.lessThan(u8, a.bytes, b.bytes);
+        }
+    }.lt);
+    const buckets = 8;
+    var count_by_len: [10]usize = @splat(0);
+    for (pats) |p| {
+        if (p.bytes.len < 2 or p.bytes.len > 8) return error.FdrKeyLength;
+        count_by_len[p.bytes.len] += 1;
+    }
+    var share: [10]usize = @splat(0);
+    var assigned: usize = 0;
+    for (count_by_len, &share) |c, *s| if (c > 0) {
+        s.* = 1;
+        assigned += 1;
+    };
+    if (assigned > buckets) return error.FdrTooManyLengths;
+    while (assigned < buckets) : (assigned += 1) {
+        var pick: usize = 0;
+        var most: f64 = 0;
+        for (count_by_len, share, 0..) |c, s, len| if (s > 0) {
+            const per = @as(f64, @floatFromInt(c)) / @as(f64, @floatFromInt(s));
+            if (per > most) {
+                most = per;
+                pick = len;
+            }
+        };
+        share[pick] += 1;
+    }
+    const domain_size = @as(usize, 1) << fdr_domain;
+    const reach = try arena.alloc(u64, domain_size);
+    @memset(reach, std.math.maxInt(u64));
+    var bucket_len: [buckets]usize = undefined;
+    var sets: [buckets]std.AutoHashMapUnmanaged(u64, void) = @splat(.empty);
+    defer for (&sets) |*s| s.deinit(gpa);
+    const pack = struct {
+        fn f(b: []const u8) u64 {
+            var v: u64 = 0;
+            for (b, 0..) |x, k| v |= @as(u64, x) << @intCast(8 * k);
+            return v;
+        }
+    }.f;
+    const hashPair = struct {
+        inline fn f(pair: u32) usize {
+            if (fdr_domain == 16) return pair;
+            return (pair *% 0x9e37_79b1) >> @intCast(32 - @as(u32, fdr_domain));
+        }
+    }.f;
+    const t_build = now(io);
+    var b: usize = 0;
+    var start: usize = 0;
+    var care: [buckets]u64 = @splat(0);
+    for (share, 0..) |s, len| if (s > 0) {
+        const n = count_by_len[len];
+        for (0..s) |k| {
+            const lo = start + k * n / s;
+            const hi = start + (k + 1) * n / s;
+            bucket_len[b] = len;
+            const nwin = @min(len - 1, 8);
+            for (0..nwin) |j| care[b] |= @as(u64, 1) << @intCast(8 * (7 - j) + b);
+            for (pats[lo..hi]) |p| {
+                for (0..nwin) |j| {
+                    const end = len - 1 - j;
+                    const pair = @as(u32, p.bytes[end - 1]) | @as(u32, p.bytes[end]) << 8;
+                    reach[hashPair(pair)] &= ~(@as(u64, 1) << @intCast(8 * (7 - j) + b));
+                }
+                try sets[b].put(gpa, pack(p.bytes), {});
+            }
+            b += 1;
+        }
+        start += n;
+    };
+    // A lane before a bucket's first window never rules it out.
+    var dont_care: u64 = 0;
+    for (care, 0..) |c, k| {
+        for (0..8) |lane| {
+            const bit = @as(u64, 1) << @intCast(8 * lane + k);
+            if (c & bit == 0) dont_care |= bit;
+        }
+    }
+    var cleared: [buckets]u64 = @splat(0);
+    for (reach) |*r| {
+        r.* &= ~dont_care;
+        for (0..buckets) |k| {
+            for (0..8) |lane| cleared[k] += @intFromBool(r.* >> @intCast(8 * lane + k) & 1 == 0 and care[k] >> @intCast(8 * lane + k) & 1 != 0);
+        }
+    }
+    const build_ns = nsSince(io, t_build);
+    std.debug.print("domain {d} bits ({d} KiB reach table), built in {d:.2} s; buckets:", .{ fdr_domain, domain_size * 8 / 1024, @as(f64, @floatFromInt(build_ns)) / 1e9 });
+    for (0..buckets) |k| {
+        const lanes = @popCount(care[k]);
+        std.debug.print(" [{d}B, {d} keys, {d:.1}% of reach bits clear]", .{ bucket_len[k], sets[k].count(), 100 * @as(f64, @floatFromInt(cleared[k])) / @as(f64, @floatFromInt(domain_size * lanes)) });
+    }
+    std.debug.print("\n", .{});
+
+    const datas = try readCorpus(gpa, io, corpus);
+    defer freeCorpus(gpa, datas);
+    var best1: u64 = std.math.maxInt(u64);
+    var best12: u64 = std.math.maxInt(u64);
+    var cands: u64 = 0;
+    var verified: u64 = 0;
+    for (0..rounds) |_| {
+        var t = now(io);
+        var n: u64 = 0;
+        for (datas) |d| {
+            if (d.len < 2) continue;
+            // Zero lanes before the input: a key may start at its first byte.
+            var st: u64 = 0;
+            for (1..d.len) |k| {
+                st = (st << 8) | reach[hashPair(@as(u32, d[k - 1]) | @as(u32, d[k]) << 8)];
+                n += @popCount(~@as(u8, @truncate(st >> 56)));
+            }
+        }
+        best1 = @min(best1, nsSince(io, t));
+        cands = n;
+        t = now(io);
+        var v: u64 = 0;
+        for (datas) |d| {
+            if (d.len < 2) continue;
+            var st: u64 = 0;
+            for (1..d.len) |k| {
+                st = (st << 8) | reach[hashPair(@as(u32, d[k - 1]) | @as(u32, d[k]) << 8)];
+                var hit = ~@as(u8, @truncate(st >> 56));
+                while (hit != 0) : (hit &= hit - 1) {
+                    const bk = @ctz(hit);
+                    const len = bucket_len[bk];
+                    if (k + 1 < len) continue;
+                    v += @intFromBool(sets[bk].contains(pack(d[k + 1 - len .. k + 1])));
+                }
+            }
+        }
+        best12 = @min(best12, nsSince(io, t));
+        verified = v;
+    }
+    const mb = @as(f64, @floatFromInt(corpus.bytes)) / 1e6;
+    std.debug.print("{d} files, {d:.1} MB, best of {d}\n", .{ datas.len, mb, rounds });
+    std.debug.print("stage 1 (shift-or):        {d:.1} MB/s per core, {d:.1} bucket candidates per MB\n", .{ mbPerS(mb, best1), perMb(cands, mb) });
+    std.debug.print("stage 1 + confirm:         {d:.1} MB/s per core, {d:.1} whole-key matches per MB\n", .{ mbPerS(mb, best12), perMb(verified, mb) });
+}
+
+/// The process's peak resident set in bytes (macOS reports bytes, Linux KiB).
+fn peakRss() u64 {
+    const r = std.posix.getrusage(std.posix.rusage.SELF);
+    const v: u64 = @intCast(r.maxrss);
+    return if (builtin.os.tag.isDarwin()) v else v * 1024;
 }
 
 /// The programs whose atoms reach the verifier most often, and the programs most often run

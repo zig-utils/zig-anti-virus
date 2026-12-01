@@ -122,12 +122,13 @@ The stride-one gate passes 0.73%, 0.92% and 0.40% of positions respectively. Cur
 filters hold 365,514 stride-3 atoms, 1,005 stride-one 4-byte atoms, 2,372 3-byte atoms and
 32 2-byte atoms. PREFILTER occupies 26,536,768 bytes, including a 22,084,736-byte shared
 atom table; its longest chain is 40. The bounded expansion and sparse-gram work in #107,
-and the text-aware model in #108, remain outstanding.
+and the text-aware model in #108 (since done), remain outstanding.
 
 The real-atom stage-one-plus-two pass line remains **unmet in this measurement**.
 Synthetic stage-one rows above 1 GB/s do not establish that pass line, or the 3x clamd
 comparison. The runtime-variant implementation and reference checks satisfy #109's
-kernel coverage; real-database x86_64 and clamd measurements remain work for #33.
+kernel coverage. The real-database x86_64 and clamd measurements for #33 are under "Hosted
+measurements" below.
 
 To reproduce, use `zig build prefilter -Doptimize=ReleaseFast -- stages <db> <corpus>
 --partition 1 --rounds 5` and `prefilter kernel <db> <B1> <B2> <S1>`. `stages` now reports
@@ -192,8 +193,11 @@ The x86_64 guest reported four logical CPUs with two threads per core. The
 Arm guest reported four logical CPUs with one thread per core. The artifacts
 contain measurements for every runnable kernel. Candidate, probe and verify
 counts agreed across architectures and kernels. The Linux runs missed the
-1 GB/s pass line in both corpora. A controlled SMT comparison, cache-miss
-counts and the full alternative bake-off remain open.
+1 GB/s pass line in both corpora. The alternative designs are measured under
+"Against the other designs". A controlled SMT comparison and cache-miss counts
+need an x86_64 host where SMT can be switched off and the hardware counters
+read. Neither the hosted runners nor the Apple machines here allow both, so
+these moved to P6.15 (zig-utils/zig-anti-virus#73).
 
 The [raw clamd comparison](https://github.com/zig-utils/zig-anti-virus/actions/runs/44456035934)
 used ClamAV 1.5.4 and the same CVD checksums as the first native run. This
@@ -210,6 +214,46 @@ of five prefilter rounds and three raw clamd rounds from that run.
 
 Each stage-one-plus-two rate exceeded three times its raw clamd baseline.
 Each stayed below 1 GB/s per core. P6.15 covers end-to-end throughput.
+
+### Self-hosted x86_64
+
+The same workflow ran on the self-hosted CI runner, a shared cloud vCPU (Intel
+Xeon Skylake, IBRS on, no TSX) pinned to one CPU, at commit 06a8b77. The counts
+per MB equal the bake-off's below, so the database matches. This part is older
+and slower than the hosted runners' EPYC and Xeon 6975P-C, so its rows are not
+comparable with theirs.
+
+| Corpus (PE partition) | Stage 1, x86-64 v3 / v2 / baseline (MB/s) | Stages 1+2, v3 / v2 / baseline (MB/s) | Candidates/MB | Probes/MB | Verifies/MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B1 | 251.5 / 220.9 / 182.3 | 214.3 / 180.4 / 139.7 | 4,184 | 10,521 | 550 |
+| B2 | 256.4 / 216.6 / 168.0 | 185.9 / 158.1 / 135.4 | 9,160 | 25,623 | 466 |
+
+The whole scan ran at 156.1 MB/s on B1, 120.7 on B2 and 39.8 on S1. That run
+still used the tools' former 2^20 per-search regex budget (6 B1 files and 1 B2
+file hit it; the tools use production budgets since). The clamd half of the
+workflow failed to install on this run, so there is no clamd figure for this
+part. The 11 B1 detections are the encrypted OLE2 documents that clamscan
+reports only with `--detect-pua`. Since then, zav reports them only with
+`--detect-pua` too.
+
+Against the M2 Pro's stage one on B1 below (1,089 MB/s), this part is 4.3x
+slower. Approximately, that is two factors (2.6 x 1.67 = 4.3):
+- **Core, about 2.6x:** the hosted EPYC 9V74 ran stage one on B1 at 653 MB/s,
+  against 251.5 here. That run used the v3+SHA kernel, an older database (3%
+  more candidates per MB) and a commit before table version 2, so this is not
+  the core alone.
+- **The rest, about 1.67x:** EPYC against M2 Pro. It mixes ISA, kernel shape
+  and core.
+
+The kernel variant is already taken: v3 is 1.38x over baseline on this part and
+is the one dispatched.
+
+Stage two costs more per probe here. On B1 it adds 1/214.3 - 1/251.5 = 0.69 ns
+per byte over 10,521 probes per MB, about 66 ns a probe, against about 15 ns on
+the M2 Pro for the same probes. That is consistent with each probe missing to a
+shared L3 or DRAM, but no miss counters were read (P6.15,
+zig-utils/zig-anti-virus#73). If it holds, fewer probes per candidate matter
+more than cheaper probe code.
 
 ## Where stages one and two spend their time (2026-11-22)
 
@@ -267,36 +311,128 @@ test per sampled position.
 **Where this leaves the pass line** (M3 Pro, stages one and two, PE partition): B1's PE files
 run at 1.05 to 1.11 GB/s per core with table version 2. Full B1 and B2 forced through the PE
 partition ran at 0.86 to 0.88 GB/s with version 1 (load about 6); later full runs of both
-versions under heavier load were not repeatable. Either way that measurement stays below the line. No x86_64 figure is new: GitHub Actions is
-disabled for the repository while CI moves runners, and the hosted x86_64 numbers above
-predate these changes.
+versions under heavier load were not repeatable. Either way that measurement stays below the line. The hosted x86_64 numbers above
+predate these changes; the self-hosted x86_64 run above (06a8b77) includes them.
 
-## Against the other designs
+## Against the other designs (2026-12-01)
 
-The alternatives were measured in zig-regex (docs/BENCHMARKS.md, binary literal sets of 100k
-and 400k, same machine class), whose `literals` module this prefilter reuses:
+`tools/prefilter.zig` builds each alternative from the PE partition's own keys
+and times it next to `stages`.
 
-- **Dense Aho-Corasick** is not built past 256 MiB: 100k binary literals already exceed it, and
-  the searched set here is 392k programs.
-- **Sparse Aho-Corasick** builds (232 MiB, 3.4 s, 634 MiB peak) and scans 400k binary literals
-  at 40 MB/s: the failure walks on binary input are the cost DESIGN.md predicted.
-- **Teddy** holds at most 64 literals: no partition is that small (the smallest stride-one
-  filter, partition 0's, has 154 atoms).
-- **FDR** (shift-or over buckets) was not built: with the split-block filter's candidate rate
-  already at 0.2% of positions on B1, the remaining cost is in reading short atoms at every
-  position, which FDR also does.
+**Setup:**
+- **Machine:** Apple M2 Pro, shared with other work (load average 4 to 130),
+  ReleaseFast, one thread. The earlier sections name an M3 Pro; figures taken
+  from them below say so.
+- **Database:** main 63 and daily 28197.
+- **Runs:** `--partition 1`, best of five passes. Each corpus ran twice with
+  every variant interleaved, and the table gives the better run.
 
-## Initial decision
+**The keys** (`--keys window`) are the PE partition's stage-two programs:
+- 365,465 stride-3 atoms, 1,008 stride-one 4-byte, 2,345 3-byte and 30 2-byte.
+- Each is keyed by the window its filter holds: a stride-3 atom by its 6-byte
+  window, a stride-one atom by its table gram. Case variants and masked-byte
+  expansions are included.
+- That gives 319,064 distinct keys: 21 of 2 bytes, 183 of 3, 380 of 4 and
+  318,480 of 6.
 
-Split-block Bloom filters by tier, with tier-D deferral and the stride-one gate, are the stage
-one. The pass line is **missed on this machine**: stage one on the PE partition runs at 0.76 to
-0.88 GB/s per core and stage one plus two at 0.69 to 0.70 GB/s on B1, against 1 GB/s; the
-sampled filters alone run at 2.26 GB/s. The difference is the stride-one tier (11k atoms in the
-PE partition, mostly `.ndb` signatures with no literal of 7 bytes), which costs one gate load per
-byte. Follow-ups: zig-utils/zig-anti-virus#107 (4-byte atoms for tier D, which removes most of
-the 3-gram filter), zig-utils/zig-anti-virus#109 (CPU-variant builds of the kernel, x86-64-v3
-and aarch64, dispatched at runtime) and zig-utils/zig-anti-virus#108 (a text-aware model for
-mail and HTML). The hosted measurements above record the raw clamd baseline.
+The FDR, double-array and zig-regex matchers find the same whole-key matches,
+1,499.5 per MB on B1 and 2,817.6 on B2. That checks the matchers against each
+other, not the key set, which all of them share. The key set is checked against
+stage two in two ways:
+- **Stride one:** the 2- and 3-byte matches equal stage two's q2 and q3
+  candidates. The 4-byte matches equal its s1 candidates to within 0.1 per MB,
+  the s1 filter's false positives.
+- **Six-byte windows:** these are checked by reading the code against
+  `prefilter_build.zig`'s `windowOf`, not by a measured count.
 
-No losing variant is kept: the zig-regex structures stay in zig-regex, where their benchmarks
-live.
+`--keys anchor` keys each program by its whole anchor literal instead, as ClamAV
+does. That gives 338,134 distinct keys, up to 8,000 bytes long. 555 programs
+are left out because their anchor folds case.
+
+| Design | B1 MB/s | B2 MB/s | Size, build |
+| --- | ---: | ---: | --- |
+| Split-block, stage 1 | 1,089.4 | 1,043.2 | |
+| Split-block, stages 1+2 | 926.5 | 709.6 | |
+| FDR shift-or, 16-bit reach table, with confirm | 196.9 | 195.0 | 512 KiB, 0.02 s |
+| FDR shift-or, 13-bit reach table, with confirm | 17.5 | 16.3 | 64 KiB |
+| Double-array Aho-Corasick, whole keys | 130.4 | 123.9 | 21.5 MiB, 0.1 s |
+| Double-array Aho-Corasick, depth 4, with confirm | 125.1 | 118.8 | 21.5 MiB, 0.1 s |
+| Double-array Aho-Corasick, anchor keys, depth 4, with confirm | 50.1 | 63.3 | 19.8 MiB |
+| zig-regex sparse Aho-Corasick | 75.4 | 75.6 | 47.7 MiB, 0.2 s |
+| zig-regex sparse Aho-Corasick, complete rows to depth 3 | 39.1 | 31.7 | 343.5 MiB |
+| zig-regex sparse Aho-Corasick, anchor keys | 66.0 | 65.1 | 356.4 MiB, 4 s |
+| Split-block sampled filters with Teddy for stride one (stage one only) | 242.0 | 232.5 | |
+
+Split-block stages one and two beat the best alternative (FDR) by 4.7x on B1 and
+3.6x on B2.
+
+- **FDR** shifts at up to 1.24 GB/s, and its confirm step is what loses. The
+  six-byte keys fill five buckets of about 63,700 each. With a 16-bit reach table
+  they pass 217,000 bucket candidates per MB on B1, against stage one's 4,184.
+  With a 13-bit table they pass 3.5 bucket candidates per byte.
+- **Aho-Corasick** takes a state transition on every byte.
+  - The double-array prototype runs at 119 to 130 MB/s. Its cells are 16
+    bytes, 1.2 to 2.4 per state after placement.
+  - zig-regex's sparse layout runs at 65 to 76 MB/s. Complete rows to depth 2
+    or 3 (103 to 344 MiB) cut that to between a third and a half. The table's
+    size suggests cache misses, but no counters were collected.
+  - Anchor keys are worse still: 9.96 million states. Cut at depth 4, they pass
+    176,000 candidates per MB on B1.
+- **Teddy** takes at most 64 literals. Every partition has 35,000 or more
+  stride-3 atoms, so Teddy can only stand in for the stride-one gate.
+  - Over the 584 stride-one grams it needs ten searchers and costs 3.6 to 4.0 ns
+    a byte. That is about eight to nine times the gate's share of stage one
+    (0.40 to 0.54 ns a byte, stage one as built minus the sampled filters alone).
+  - Over the 21 two-byte keys alone it costs 0.13 to 0.15 ns a byte. That is
+    above the 0.05 to 0.08 estimated under "Where stages one and two spend their
+    time", and about the 0.11 to 0.15 a stride-2 gate would save there (both M3
+    Pro figures). The stride-2 gate stays unbuilt.
+
+zig-regex's own benchmarks on 100k and 400k random binary literals agree (its
+docs/BENCHMARKS.md). Dense Aho-Corasick is not built past 256 MiB. Sparse
+Aho-Corasick scans 400k literals at 40 MB/s.
+
+To reproduce, run `zig build prefilter -Doptimize=ReleaseFast -- ac|dac|fdr|teddy
+<db> <corpus> --partition 1 --rounds 5`. The options are `--keys window|anchor`
+(ac, dac), `--shallow-depth N --shallow-kib N` (ac), `--depth N` (dac) and
+`--domain N` (fdr).
+
+## Decision
+
+**Stage one:** split-block Bloom filters by tier, with tier-D deferral and the
+stride-one gate.
+
+**Measured alternatives:** FDR, double-array and sparse Aho-Corasick, and Teddy
+in place of the gate. Each loses on this atom set, by 3.6x or more.
+
+**Prototypes:** they live only in `tools/prefilter.zig`, so these numbers can be
+rerun. None is in the scan engine.
+
+**Pass line: 3x clamd met, 1 GB/s missed.**
+- **3x clamd:** both raw clamd comparisons (hosted Xeon 6975P-C and
+  Neoverse-N2) clear it by a wide margin. clamd was not measured on the other
+  machines.
+- **1 GB/s:** no full-corpus measurement reaches 1 GB/s per core for the PE
+  partition through stage two:
+
+| Machine | B1 MB/s | B2 MB/s |
+| --- | ---: | ---: |
+| Hosted EPYC 9V74 | 555 | 454 |
+| Hosted Xeon 6975P-C | 553 | 457 |
+| Hosted Neoverse-N2 | 360 to 381 | 302 to 318 |
+| Skylake vCPU | 214 | 186 |
+| M2 Pro | 927 | 710 |
+
+The only figures over the line are B1's PE files alone on the M3 Pro (1.05 to
+1.11 GB/s, "Where stages one and two spend their time").
+
+**The cost:** the stride-one tier costs nearly half of stage one. On x86_64 the
+stage-two probes cost too.
+
+**Remaining follow-ups:**
+- zig-utils/zig-anti-virus#107: 4-byte atoms for tier D, which removes most of
+  the 3-gram filter.
+- P6.15 (zig-utils/zig-anti-virus#73): end-to-end throughput, with the SMT and
+  cache-miss counts.
+
+The runtime kernel variants (#109) and the text-aware model (#108) are done.
