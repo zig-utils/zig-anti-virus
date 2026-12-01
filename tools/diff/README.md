@@ -142,7 +142,9 @@ does now, except the first item, which is in `known.txt`):
 - `gate.py` (P4.21 gate): samples built from the target-0 bodies of the real databases
   (`realdb.py gate`), scanned with the whole databases by clamscan and by `zav-diff scan`, which
   uses the engine's layer scan (`src/engine/layerscan.zig`): file typing with the database's type
-  magics, HTML through its normalised forms only, HandlerType re-scans. Every file must agree.
+  magics, IGNORED types not scanned, HTML through its normalised forms only, HandlerType
+  re-scans. A body at an absolute offset under 8 starts its sample (the file magics, which type
+  it); other targets' signatures are counted and left out. Every file must agree.
 - `formats.py` and `offsets.py`: executables. `formats.py` compares entry points and PE section
   ranges with what `clamscan --debug` prints. `offsets.py` writes signatures for each PE and ELF
   file at the offsets `zav-diff info` resolves (EP+n, EP-n, maxshift windows, Sx+n for every

@@ -60,9 +60,13 @@ def main():
             sigs.append(os.path.join(d, n))
     r = subprocess.run([args.zav_diff, "scan", "--tmp", args.tmp, "--sigs"] + sigs + ["--", args.samples], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     zav = {}
+    errors = set()
     for line in r.stdout.decode("utf-8", "replace").splitlines():
         m = FOUND.match(line)
-        if m:
+        if line.endswith(" ERROR"):
+            # zav-diff prints the error, then OK for the empty data it fell back to.
+            errors.add(os.path.basename(line.rsplit(": ", 1)[0]))
+        elif m:
             zav[os.path.basename(m.group(1))] = m.group(2)
         elif line.endswith(": OK"):
             zav.setdefault(os.path.basename(line[:-4]), None)
@@ -74,7 +78,12 @@ def main():
     files = sorted(os.listdir(args.samples))
     for f in files:
         c, z = clam.get(f, set()), zav.get(f)
-        if not c and z is None:
+        if f in errors:
+            counts["zav error"] += 1
+            if shown < args.show:
+                shown += 1
+                print("ZAV ERROR %s: clamscan %s" % (f, sorted(c) or "OK"))
+        elif not c and z is None:
             counts["both clean"] += 1
         elif z is not None and z in c:
             counts["same detection"] += 1

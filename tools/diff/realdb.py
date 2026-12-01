@@ -424,7 +424,7 @@ BIN = b"\xde\xad\xbe\xef\x00\x00\x00\x00"
 
 def gen_gate(args):
     os.makedirs(args.out, exist_ok=True)
-    made = skipped = 0
+    made = skipped = other = 0
     rng = random.Random(1)
     lines = list(db_lines(args.db, ("ndb", "ndu", "ldb", "ldu")))
     if args.limit and len(lines) > args.limit:
@@ -433,11 +433,13 @@ def gen_gate(args):
         if name.endswith(("ndb", "ndu")):
             f = line.split(":")
             if len(f) < 4 or f[1] != "0":
+                other += 1
                 continue
             subs = [(f[2], f[3])]
         else:
             f = ldb_fields(line)
             if len(f) < 4 or ",Target:0" not in "," + f[1] and not f[1].startswith("Target:0"):
+                other += 1
                 continue
             subs = []
             for sub in f[3:]:
@@ -448,7 +450,13 @@ def gen_gate(args):
                 if ":" in body:
                     off, body = body.rsplit(":", 1)
                 subs.append((off, body))
-        data = bytearray(BIN)
+        # Absolute bodies first, by offset, then the others in their order: a body listed after
+        # one at a larger offset, or after a `*` one, still gets its place.
+        subs = sorted(subs, key=lambda s: (0, int(s[0])) if s[0].isdigit() else (1, 0))
+        # The prefix keeps a sample binary, but a body at an absolute offset under its length
+        # (mostly file magics at 0) starts the sample instead.
+        low = any(off.isdigit() and int(off) < len(BIN) for off, _ in subs)
+        data = bytearray() if low else bytearray(BIN)
         trailer = bytearray(BIN)
         ok = True
         for off, body in subs:
@@ -479,7 +487,7 @@ def gen_gate(args):
         made += 1
         with open(os.path.join(args.out, "g%06d" % made), "wb") as fh:
             fh.write(bytes(data) + bytes(trailer))
-    print("realdb.py: %d gate samples, %d signatures skipped (offsets or bodies the generator does not build)" % (made, skipped))
+    print("realdb.py: %d gate samples, %d target-0 signatures skipped (offsets or bodies the generator does not build), %d signatures of other targets not in the gate" % (made, skipped, other))
 
 
 def main():
