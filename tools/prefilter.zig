@@ -10,7 +10,8 @@
 //!   zig build prefilter -Doptimize=ReleaseFast -- diff <db> <dir>... [--limit N]
 //!       prefiltered against reference verdicts, file by file
 //!   zig build prefilter -Doptimize=ReleaseFast -- deferral-diff <db> <no-defer-db> <dir>...
-//!       compare first raw-body verdicts under both compiled prefilters, including limits
+//!       compare first raw-body verdicts under both compiled prefilters; a file the non-deferred
+//!       build leaves limited is rescanned without the verify-count and per-file step caps
 //!   zig build prefilter -Doptimize=ReleaseFast -- prefix <db> <dir>...
 //!       E3: candidates per MB with 3-byte prefixes (ClamAV's Aho-Corasick depth) against atoms
 const std = @import("std");
@@ -364,8 +365,12 @@ fn scanOne(index: *const bodyscan.BodyIndex, w: *Worker, data: []const u8, mode:
 }
 
 fn scanBody(index: *const bodyscan.BodyIndex, w: *Worker, data: []const u8, file: bodyscan.File, mode: bodyscan.Mode, stats: ?*pf.Stats) !bodyscan.Verdict {
+    return scanBodyBudget(index, w, data, file, mode, stats, .{});
+}
+
+fn scanBodyBudget(index: *const bodyscan.BodyIndex, w: *Worker, data: []const u8, file: bodyscan.File, mode: bodyscan.Mode, stats: ?*pf.Stats, start: vm.Budget) !bodyscan.Verdict {
     w.state.reset();
-    var budget: vm.Budget = .{};
+    var budget = start;
     var tracker = zav.engine.limits.Tracker.init(.{});
     return bodyscan.scanBufferScratch(index, data, file, &budget, &tracker, &w.state, mode, stats, w.scan);
 }
@@ -785,16 +790,36 @@ fn deferralDiff(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, da
     defer enabled.deinit(gpa);
     const disabled = try Worker.init(gpa, &baseline);
     defer disabled.deinit(gpa);
+    // A file the non-deferred build leaves inconclusive under the production budgets (it runs
+    // out of verify calls, since it verifies every short subsig the file holds) is scanned again
+    // with no verify-count or per-file step cap, so it still gets a verdict. The deferred build
+    // is rescanned only when it was limited too.
+    const unbounded: vm.Budget = .{ .per_file = std.math.maxInt(u64), .verify_floor = std.math.maxInt(u64), .verify_per_kib = 0 };
     var clean: usize = 0;
     var detected: usize = 0;
     var different: usize = 0;
     var limited: usize = 0;
+    var resolved: usize = 0;
     for (corpus.paths.items) |path| {
         const data = try cwd.readFileAlloc(io, path, gpa, .limited(1 << 31));
         defer gpa.free(data);
         const file = classifier.classify(data).file;
-        const a = try scanBody(index, enabled, data, file, .auto, null);
-        const b = try scanBody(&baseline, disabled, data, file, .auto, null);
+        var a = try scanBody(index, enabled, data, file, .auto, null);
+        var b = try scanBody(&baseline, disabled, data, file, .auto, null);
+        // Deferral must never lose a verdict the non-deferred build reaches under the same
+        // budgets, so the deferred build being limited alone is a difference, not a rescan.
+        if (a == .limited and b != .limited) {
+            different += 1;
+            std.debug.print("MISMATCH {s}: deferred {any}, non-deferred {any}\n", .{ std.fs.path.basename(path), a, b });
+            continue;
+        }
+        if (b == .limited) {
+            // Only a limited side is rescanned; a conclusive verdict stands as it is.
+            std.debug.print("RESCAN {s}: deferred {any}, non-deferred {any}\n", .{ std.fs.path.basename(path), a, b });
+            if (a == .limited) a = try scanBodyBudget(index, enabled, data, file, .auto, null, unbounded);
+            b = try scanBodyBudget(&baseline, disabled, data, file, .auto, null, unbounded);
+            if (a != .limited and b != .limited) resolved += 1;
+        }
         if (a == .limited or b == .limited) {
             limited += 1;
             std.debug.print("INCONCLUSIVE {s}: deferred {any}, non-deferred {any}\n", .{ std.fs.path.basename(path), a, b });
@@ -807,8 +832,8 @@ fn deferralDiff(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, da
             std.debug.print("MISMATCH {s}: deferred {any}, non-deferred {any}\n", .{ std.fs.path.basename(path), a, b });
         }
     }
-    std.debug.print("{d} files: {d} clean, {d} same first detection, {d} mismatched, {d} inconclusive\n", .{
-        corpus.paths.items.len, clean, detected, different, limited,
+    std.debug.print("{d} files: {d} clean, {d} same first detection, {d} mismatched, {d} inconclusive ({d} rescanned without the verify-count and per-file step caps to reach a verdict)\n", .{
+        corpus.paths.items.len, clean, detected, different, limited, resolved,
     });
     if (different != 0 or limited != 0) return error.DeferralComparisonFailed;
 }
@@ -1058,6 +1083,7 @@ fn planted(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, limit:
     var detected_prefilter_only_limited: usize = 0;
     var mismatches: usize = 0;
     var other_first: usize = 0;
+    var clean_both: usize = 0;
     const n = @min(limit, table.records.len);
     const step = @max(1, table.records.len / n);
     var rec_i: usize = planted_record orelse 0;
@@ -1096,7 +1122,13 @@ fn planted(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, limit:
         // where the prefiltered one does not: such a file decides nothing.
         if (b == .limited) {
             inconclusive += 1;
-            if (a == .infected) detected_prefilter_only_limited += 1;
+            if (a == .infected) {
+                detected_prefilter_only_limited += 1;
+            } else {
+                // Neither path decides this file: name it, so `--record N` can rerun it against
+                // a `--no-defer` build.
+                std.debug.print("UNDECIDED record {d}: prefiltered {any}, reference {any}\n", .{ rec_i, a, b });
+            }
             continue;
         }
         // Both detecting, but another signature first: a planted file can satisfy several
@@ -1114,9 +1146,9 @@ fn planted(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, limit:
             mismatches += 1;
             continue;
         }
-        if (a == .infected) detected_both += 1;
+        if (a == .infected) detected_both += 1 else clean_both += 1;
     }
-    std.debug.print("{d} logical signatures planted ({d} with deferred subsigs): {d} mismatches, {d} detected by both ({d} reporting another signature of the file first), {d} where the reference ran out of logical state ({d} of them detected by the prefiltered path)\n", .{ tested, deferred_rules, mismatches, detected_both + other_first, other_first, inconclusive, detected_prefilter_only_limited });
+    std.debug.print("{d} logical signatures planted ({d} with deferred subsigs): {d} mismatches, {d} detected by both ({d} reporting another signature of the file first), {d} where the reference ran out of logical state ({d} of them detected by the prefiltered path), {d} clean in both\n", .{ tested, deferred_rules, mismatches, detected_both + other_first, other_first, inconclusive, detected_prefilter_only_limited, clean_both });
     if (mismatches > 0) return error.Mismatch;
 }
 

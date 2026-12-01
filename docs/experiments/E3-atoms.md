@@ -64,6 +64,26 @@ of logical state (it touches every short subsig the file contains) while the pre
 detected the planted signature, and no file where the two disagree. There is no malware corpus
 yet (M1, P5.17); this stands in for the differential on it.
 
+Rerun 2026-12-01 with main 63 and daily 28197 (the database of the deferral-diff rerun
+below): 1,989 signatures planted (1,961 with deferred subsigs), 0 mismatches, 1,343 detected by both, 572 where the reference ran out of
+logical state. The prefiltered path detected 567 of those 572. The other 5, which the tool now
+prints as `UNDECIDED`, are PUA signatures from `daily.ldu` in the VB family. Its subsig 0
+(`MSVBVM??.DLL`, case-insensitive) is shared by 108,432 signatures across `main.ldb`,
+`daily.ldb` and `daily.ldu`, every subsig 1 starts with the same `VB5!` header, and subsig 2
+is a unique 16-byte value:
+- Without `--detect-pua` the deferred build reports them clean, because PUA signatures report
+  only with that flag (9e73f73).
+- With `--detect-pua` (`planted --record N --detect-pua`) the deferred build detects all 5.
+- The `--no-defer` build cannot decide any of them: its prefiltered path runs out of logical
+  state too, as the shared subsigs touch thousands of signatures of the family. Deferral is
+  what makes these files decidable.
+
+The same run with `--detect-pua` (the tool now also prints the clean-in-both count): 0
+mismatches, 1,399 detected by both, 572 where the reference ran out of logical state, all 572
+detected by the prefiltered path, and 18 clean in both. Without the flag 74 were clean in both,
+so 56 of those were PUA signatures. The first run put its 14 clean-in-both files down to PCRE
+or byte-compare subsigs the tool does not synthesise; the 18 here were not checked one by one.
+
 ### Compare production prefilters with deferral on and off
 
 `deferral-diff` compares the two compiled prefilters over the same raw object
@@ -71,7 +91,11 @@ bytes. It uses the engine's native executable classification and layout for both
 scans. Before scanning, it checks that the databases contain equivalent
 signatures and that only the first database contains deferred programs. It
 compares the first reported signature ID against the identical signature tables.
-An empty corpus, a different verdict or any scan limit causes a nonzero exit.
+A file the non-deferred build leaves limited under the production budgets is scanned again
+without the verify-count cap or the per-file step cap; the deferred build is rescanned only if
+it was limited too. The deferred build being limited where the non-deferred one is not counts
+as a difference. An empty corpus, a different verdict or a file still limited after the rescan
+causes a nonzero exit.
 This check covers body signatures. It excludes whole-file hashes, container
 extraction and derived streams so those paths cannot mask a body verdict.
 
@@ -87,7 +111,23 @@ and keep the corpus and per-sample output there.
 With main 63 and daily 28187, the two builds had 1,628,441 equivalent verify
 programs. On all 11,162 B1, B2 and S1 files, 11,101 were clean in both scans
 and 61 were inconclusive because a scan reported a limit. No conclusive verdicts
-differed. The command exited nonzero. The M1 acceptance check is still open.
+differed. That run predates the production regex budgets in the tools (3a097fd)
+and the rescan.
+
+Rerun 2026-12-01 with main 63 and daily 28197 (1,628,112 equivalent verify programs,
+1,179,239 deferred), ReleaseFast on an Apple M2 Pro:
+- All 11,162 B1, B2 and S1 files are clean in both builds. No verdict differs and the
+  command exits 0.
+- 29 files needed the rescan. In each, the deferred build was clean under production
+  budgets and the non-deferred build ran out of verify calls (`verify_count`), because
+  it verifies every short subsig the file holds. Rescanned without the cap, both builds
+  are clean.
+- The benign corpora hold no detection (PUA signatures report only with `--detect-pua`),
+  so detections are compared by the planted check above.
+
+The run on M1 moves to E9 (P6.21,
+[#79](https://github.com/zig-utils/zig-anti-virus/issues/79)), which needs M1 in
+isolation anyway.
 
 ## Tier D
 
