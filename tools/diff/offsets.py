@@ -24,6 +24,11 @@ a plain .ndb body (its Boyer-Moore matcher) once a PE file is 256 KiB or larger,
 difference (tests/differential/cases/offsets-real.case) that would otherwise show on most
 real PE files.
 
+clamscan's own size limits (100 MB a file and 400 MB scanned by default) would leave a large
+library unscanned and reported OK, so both are raised to 1 GiB, and a file of 1 GiB or more
+(which `zav-diff` does not read either) is skipped and counted before anything reads it. A
+`zav-diff scan` that prints ERROR fails the file.
+
 UPX-packed files are skipped: libclamav unpacks them and scans the unpacked file too, with
 offsets of its own. Mach-O is left to formats.py (libclamav resolves its entry point only from a
 thread state). Exit 0 when every file agrees, 1 otherwise: also when fewer than --min PE and
@@ -39,6 +44,9 @@ import os
 import re
 import subprocess
 import sys
+
+# clamscan's --max-filesize and --max-scansize for every run, and the largest file compared.
+LIMIT_MB = 1024
 
 FOUND = re.compile(r"^(.*): (.+) FOUND$")
 MAGIC = (b"MZ", b"\x7fELF")
@@ -205,13 +213,16 @@ def main():
 
     os.makedirs(args.work, exist_ok=True)
     work = os.path.abspath(args.work)
-    clam = [args.clamscan, "--no-summary", "--allmatch", "--bytecode=no", "--detect-pua=yes"]
+    clam = [args.clamscan, "--no-summary", "--allmatch", "--bytecode=no", "--detect-pua=yes",
+            "--max-filesize=%dM" % LIMIT_MB, "--max-scansize=%dM" % LIMIT_MB]
     if args.certs:
         clam.append("--cvdcertsdir=" + args.certs)
 
     paths = list(files_under(args.paths))
     if args.limit:
         paths = paths[:args.limit]
+    large = [p for p in paths if os.path.getsize(p) >= LIMIT_MB << 20]
+    paths = [p for p in paths if os.path.getsize(p) < LIMIT_MB << 20]
     info = {}
     for i in range(0, len(paths), 200):
         batch = paths[i:i + 200]
@@ -267,6 +278,10 @@ def main():
         want = names(r.stdout)
         if z.returncode not in (0, 1):
             raise RuntimeError("zav-diff scan failed (%d) on %s: %s" % (z.returncode, path, z.stderr.decode("utf-8", "replace")))
+        if b" ERROR" in z.stdout:
+            failures += 1
+            print("ERROR %s: zav-diff: %s" % (path, z.stdout.decode("utf-8", "replace").strip()))
+            continue
         have = names(z.stdout)
         compared += 1
         c["sigs"] += len(sigs)
@@ -286,6 +301,8 @@ def main():
                 fmt, c["files"], c["unresolved"], c["agree"], c["differ"], c["upx"], c["broken"], c["sigs"], c["hits"]))
         else:
             print("offsets.py: %s: %d files skipped" % (fmt, c["files"]))
+    if large:
+        print("offsets.py: %d files of %d MiB or more skipped, the first %s" % (len(large), LIMIT_MB, large[0]))
     if compared < args.min:
         print("offsets.py: %d PE and ELF files compared, fewer than --min %d" % (compared, args.min))
         return 1

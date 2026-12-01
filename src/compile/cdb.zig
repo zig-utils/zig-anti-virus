@@ -6,8 +6,8 @@
 //! `*` means any value (and CL_TYPE_ANY any container); sizes and the position take an exact
 //! value or `x-y`; IsEncrypted is 1, 0 or `*`. A filename regex other than `*` is a POSIX
 //! extended regex, as libclamav compiles it (`posixPattern`), searched anywhere in the member
-//! name; it becomes a zig-regex byte-mode program, and one zig-regex cannot parse is rejected
-//! as `regex_syntax`.
+//! name, case-insensitive after one leading `(?i)`; it becomes a zig-regex byte-mode program,
+//! and one zig-regex cannot parse is rejected as `regex_syntax`.
 //!
 //! What libclamav 1.5.4 loads, black-box (tests/differential/cases/cdb.case), is wider than the
 //! documentation: a range written `y-x` loads and matches nothing, FilePos 0 loads (mail parts,
@@ -432,10 +432,22 @@ pub fn parseLine(arena: std.mem.Allocator, line: []const u8, column: *u32) LineE
     if (fields[3].len == 0) return error.BadCdbField;
     if (!std.mem.eql(u8, fields[3], "*")) {
         rule.filename_regex = fields[3];
-        rule.filename_program = try compileRegex(arena, try posixPattern(arena, fields[3]), .{});
+        rule.filename_program = try filenameProgram(arena, fields[3]);
     }
     column.* = 0;
     return rule;
+}
+
+/// A filename regex as libclamav 1.5.4 loads it (black-box, cdb.case `cdb-regex-nocase`): one
+/// leading `(?i)` makes the whole regex case-insensitive, bracket ranges included. Any other
+/// `(?` is refused, a second `(?i)` and one after the start included, and so is `(?i)` with
+/// nothing after it. Case folds ASCII only, as libclamav does in the C locale; libclamav folds
+/// bytes 0x80 and above by the process locale, which the differential harnesses pin to C.
+fn filenameProgram(arena: std.mem.Allocator, field: []const u8) (RegexError || error{OutOfMemory})![]const u8 {
+    const nocase = std.mem.startsWith(u8, field, "(?i)");
+    const rest = if (nocase) field["(?i)".len..] else field;
+    if (rest.len == 0) return error.RegexSyntax;
+    return compileRegex(arena, try posixPattern(arena, rest), .{ .case_insensitive = nocase });
 }
 
 const testing = std.testing;
@@ -598,4 +610,40 @@ test "filename regexes are POSIX extended: escaped letters and digits are litera
     defer scratch.deinit(testing.allocator);
     try testing.expect(try program.isMatch(&scratch, "dir/"));
     try testing.expect(!try program.isMatch(&scratch, "a1.txt"));
+}
+
+test "one leading (?i) makes a filename regex case-insensitive, and no other (? loads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // As clamscan 1.5.4 matched them against the member names of archive-stored.zip.
+    const M = struct { []const u8, []const u8, bool };
+    for ([_]M{
+        .{ "(?i)EICAR\\.COM$", "eicar.com", true },   .{ "(?i)eicar\\.com$", "EICAR.COM", true },
+        .{ "EICAR\\.COM$", "eicar.com", false },      .{ "(?i)[D-F]ICAR\\.COM$", "eicar.com", true },
+        .{ "(?i)[E]ICAR\\.COM$", "eicar.com", true }, .{ "(?i)^DIR/$", "dir/", true },
+    }) |t| {
+        var column: u32 = 0;
+        const line = try std.fmt.allocPrint(arena, "X:CL_TYPE_ZIP:*:{s}:*:*:*:*:*:*", .{t[0]});
+        const rule = try parseLine(arena, line, &column);
+        const program = try regex.Program.load(rule.filename_program.?);
+        var scratch = try regex.Scratch.init(testing.allocator, &program);
+        defer scratch.deinit(testing.allocator);
+        testing.expectEqual(t[2], try program.isMatch(&scratch, t[1])) catch |err| {
+            std.debug.print("{s} on {s}\n", .{ t[0], t[1] });
+            return err;
+        };
+    }
+    // Refused by libclamav 1.5.4: "Can't compile regular expression".
+    for ([_][]const u8{
+        "EICAR(?i)\\.COM$", "((?i)EICAR)\\.com$", "(?I)EICAR\\.COM$",  "(?i)(?i)EICAR\\.COM$", "(?i)",
+        "(?s)eicar\\.com$", "(?-i)eicar\\.com$",  " (?i)eicar\\.com$", "(?i)*",
+    }) |bad| {
+        var column: u32 = 0;
+        const line = try std.fmt.allocPrint(arena, "X:CL_TYPE_ZIP:*:{s}:*:*:*:*:*:*", .{bad});
+        if (parseLine(arena, line, &column)) |_| {
+            std.debug.print("{s} was accepted\n", .{bad});
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.RegexSyntax, err);
+    }
 }

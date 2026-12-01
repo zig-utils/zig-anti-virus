@@ -353,3 +353,24 @@ cdb Diff.Cdb.Fl.Max50:CL_TYPE_ZIP:*:eicar\.com$:*:*:*:*:*:*:1:50
 cdb Diff.Cdb.Fl.Wide:CL_TYPE_ZIP:*:eicar\.com$:*:*:*:*:*:*:1:9999
 cdb Diff.Cdb.Fl.Crossed:CL_TYPE_ZIP:*:eicar\.com$:*:*:*:*:*:*:200:100
 sample fixture(archive-stored.zip) => Diff.Cdb.Fl.Min1 Diff.Cdb.Fl.Wide
+
+# A filename regex is case-insensitive after one leading `(?i)`, bracket ranges included, as
+# main.cdb's and daily.cdb's `(?i)` lines need. Any other `(?` does not load: one after the
+# start, a second one, another letter or a group, and `(?i)` with nothing after it.
+case cdb-regex-nocase
+cdb Diff.Cdb.Nocase.Lead:CL_TYPE_ZIP:*:(?i)EICAR\.COM$:*:*:*:*:*:*
+cdb Diff.Cdb.Nocase.Lower:CL_TYPE_ZIP:*:(?i)eicar\.com$:*:*:*:*:*:*
+cdb Diff.Cdb.Nocase.None:CL_TYPE_ZIP:*:EICAR\.COM$:*:*:*:*:*:*
+cdb Diff.Cdb.Nocase.Range:CL_TYPE_ZIP:*:(?i)[D-F]ICAR\.COM$:*:*:*:*:*:*
+cdb Diff.Cdb.Nocase.Anchored:CL_TYPE_ZIP:*:(?i)^DIR/$:*:*:*:*:*:*
+cdb Diff.Cdb.Nocase.Word:CL_TYPE_ZIP:*:(?i)\<EICAR\>:*:*:*:*:*:*
+cdb! Diff.Cdb.Nocase.Mid:CL_TYPE_ZIP:*:EICAR(?i)\.COM$:*:*:*:*:*:*
+cdb! Diff.Cdb.Nocase.Group:CL_TYPE_ZIP:*:((?i)EICAR)\.com$:*:*:*:*:*:*
+cdb! Diff.Cdb.Nocase.Twice:CL_TYPE_ZIP:*:(?i)(?i)EICAR\.COM$:*:*:*:*:*:*
+cdb! Diff.Cdb.Nocase.Upper:CL_TYPE_ZIP:*:(?I)EICAR\.COM$:*:*:*:*:*:*
+cdb! Diff.Cdb.Nocase.Dotall:CL_TYPE_ZIP:*:(?s)eicar\.com$:*:*:*:*:*:*
+cdb! Diff.Cdb.Nocase.Off:CL_TYPE_ZIP:*:(?-i)eicar\.com$:*:*:*:*:*:*
+cdb! Diff.Cdb.Nocase.Only:CL_TYPE_ZIP:*:(?i):*:*:*:*:*:*
+cdb! Diff.Cdb.Nocase.Star:CL_TYPE_ZIP:*:(?i)*:*:*:*:*:*:*
+sample fixture(archive-stored.zip) => Diff.Cdb.Nocase.Anchored Diff.Cdb.Nocase.Lead Diff.Cdb.Nocase.Lower Diff.Cdb.Nocase.Range Diff.Cdb.Nocase.Word
+sample fixture(archive-deflate.zip) => Diff.Cdb.Nocase.Anchored Diff.Cdb.Nocase.Lead Diff.Cdb.Nocase.Lower Diff.Cdb.Nocase.Range Diff.Cdb.Nocase.Word
