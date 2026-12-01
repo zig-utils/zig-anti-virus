@@ -70,3 +70,18 @@ agree with libclamav on all 9,867 generated samples (4,140 of them matches).
   exactly is refused with a reason rather than approximated.
 - Every PCRE subsig zav compiles now agrees with PCRE2 on every generated subject; what is left are
   the 64 refusals (backtracking constructs, item 1) and yara's `{,n}` (item 4, zig-utils/zig-regex#51).
+
+## Rerun for the P4 gate (2026-12-01)
+
+ClamAV main 63 and daily 28197, zig-regex 0.5.0, PCRE2 10.47 on an Apple M2 Pro, `zig build e13`
+over `realdb.py corpus` without the YARA rule set:
+- **Compile:** 1,222 patterns, all compile in both. zig-regex 0.5.0's bounded-backtracking
+  programs run the backreferences, lookaround and atomic groups of item 1, so nothing is refused.
+- **Subjects:** 25,256. 14,825 agree with no match and 10,430 with the same span. None has the
+  same start with another end, none disagrees, and 1 is limited.
+- **libclamav:** the isolated differential (`realdb.py pcre` with `clamav.py` and
+  `zav-diff check`, the one byte-compare case included) agrees on 11,080 of 11,084 checks. The
+  other 4 are the PCRE2 match-limit cases in `tests/differential/known-realdb.txt`.
+
+zig-utils/zig-regex#51 (`{,n}`) is closed. The YARA half was not rerun here; the `realdb` job runs
+it with the public rule set on every push.

@@ -265,11 +265,12 @@ miss -> read first 4 KiB -> file-type trie
 **Stage 1:**
 - For each sampled position: load a u32, multiply-hash it, choose a block, and test 8 bits in one SIMD compare.
 - Append the position to the ring without a branch.
-- Positions are independent, so many misses stay in flight. An Aho-Corasick walk is a chain of dependent loads: zig-regex's sparse automaton over 400k binary literals scans at 40 MB/s, and the dense one is not built past 100k [M].
+- Positions are independent, so many misses stay in flight. An Aho-Corasick walk is a chain of dependent loads: zig-regex's sparse automaton over 400k binary literals scans at 40 MB/s, and the dense one is not built past 100k [M]. On the PE partition's own 319,064 keys (E2), a double-array automaton scans at 119 to 130 MB/s and zig-regex's sparse one at 75 to 76 MB/s (65 to 66 keyed by whole anchors). FDR shift-or with its confirm step reaches 195 to 197 MB/s, and Teddy in place of the stride-one gate costs about eight to nine times the gate [M].
 - Vectorise the hashing (overlapping loads from one vector via comptime shuffles), not the probes.
 - The sampled filter hashes the lanes its stride lands on in one vector (stride 3 steps 48 bytes, three loads); each test sets a bit of a mask and the rare hits are appended afterwards, so no test waits on the ring position of the one before.
 - The stride-one filters run only behind the gate, one byte load per position; passed positions are collected without a branch and tested once per batch against every gated filter, kept where the gate names it, so a pass costs block tests in L1 rather than mispredicted branches (a pass cost about 14 ns tested in place, 9 ns batched).
 - Measured with the full database (E2) [M]: on B1's PE files the PE partition runs 1.1 GB/s per core in stage one and about 0.97 GB/s with stage two (before: 0.50 and 0.39-0.43); B1 as typed 1.29 and 1.19 GB/s; B2 1.16 and 0.88 GB/s (Apple M3 Pro, shared machine).
+- With all of B1 and B2 forced through the PE partition, stages one and two together run at 0.93 GB/s on B1 and 0.71 on B2 on an Apple M2 Pro; 0.56 and 0.45 on the hosted EPYC 9V74 (before the later stage-one changes); 0.21 and 0.19 on a Skylake cloud vCPU [M]. The 1 GB/s line is missed. The stride-one tier is nearly half of stage one; #107 and P6.15 carry what remains (E2, "Decision").
 
 **Verify VM:**
 - Starts at the anchor part and searches the other parts within their gap bounds, using SIMD memchr and masked compares.
@@ -587,5 +588,13 @@ bench/         corpus manifests, runner, memory sampler, clamd driver, gates
 | E10 | Scan cache fault injection; warm-rescan speedup; delta rescan | 0 stale CLEAN results; ≥ 20x faster warm rescan |
 | E11 | fanotify permission latency | cached ≤ 20 µs |
 | E12 | Huge pages and 128-byte layouts | adopt only if ≥ 5% gain |
-| E13 | zig-regex byte mode vs PCRE2 | ≥ 99% compile with identical results |
+| E13 | zig-regex byte mode vs PCRE2 ([results](experiments/E13-regex.md)) | ≥ 99% compile with identical results |
 | E14 | 1000 concurrent INSTREAM connections | meets the INSTREAM targets |
+
+Phase 4 outcomes ([P4 gate](experiments/P4-gate.md)) [M]:
+- **E2 missed:** 0.93 / 0.71 GB/s per core through stage two on B1 / B2 (Apple M2 Pro), 0.56 / 0.45 on the hosted x86_64, against 1 GB/s. Every alternative is at least 3.6x slower.
+- **E3 met for candidates:** 45x to 200x fewer than prefix selection.
+- **E3 missed for tier D:** 56.8% deferred or anchored, capped by one `.ndb` family that has neither a partner nor an offset.
+- **E4 met:** 4.4x to 24.3x a stage-one pass.
+- **E13 met for ClamAV PCRE:** 1,222 of 1,222 patterns compile in both, and no subject disagrees.
+- **Raw-file gate:** zav's layer scan agrees with `clamscan --bytecode=no --allmatch` on 36,554 of 36,554 samples built from the target-0 body and logical signatures of main and daily. Agreeing means both are clean, or zav's detection is among clamscan's.
