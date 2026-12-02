@@ -12,6 +12,8 @@ pub const bodyscan = @import("bodyscan.zig");
 pub const container = @import("container.zig");
 pub const heuristics = @import("heuristics.zig");
 pub const layerscan = @import("layerscan.zig");
+pub const result = @import("result.zig");
+pub const scan = @import("scan.zig");
 
 test {
     _ = source;
@@ -23,6 +25,8 @@ test {
     _ = container;
     _ = heuristics;
     _ = layerscan;
+    _ = result;
+    _ = scan;
 }
 
 test "a file scan's working set comes from scratch, not the heap" {

@@ -107,9 +107,14 @@ pub const Engine = struct {
 
     /// `data`'s classification with this database's type magics, or null without them.
     pub fn classify(e: *const Engine, data: []const u8) ?ftm.Classification {
-        const f = e.types orelse return null;
         var budget: vm.Budget = .{};
-        return ftm.classify(f, data, .{}, &budget);
+        return e.classifyWith(data, &budget);
+    }
+
+    /// `classify` with the caller's verify budget, so the caller can see it run out.
+    pub fn classifyWith(e: *const Engine, data: []const u8, budget: *vm.Budget) ?ftm.Classification {
+        const f = e.types orelse return null;
+        return ftm.classify(f, data, .{}, budget);
     }
 
     /// Report PUA signatures (clamscan --detect-pua, clamd DetectPUA); off by default. The
@@ -121,6 +126,14 @@ pub const Engine = struct {
 
     pub fn handlerOf(e: *const Engine, sig: u32) ?types.ClType {
         return e.handlers.get(sig);
+    }
+
+    /// The HandlerType a detection of `sig` defers to while the object is scanned as `t`: a
+    /// logical signature for another type does not alert, the object is scanned again as that
+    /// type. Null means the detection stands.
+    pub fn deferredHandler(e: *const Engine, sig: u32, t: types.ClType) ?types.ClType {
+        const h = e.handlerOf(sig) orelse return null;
+        return if (h != t) h else null;
     }
 };
 
@@ -146,7 +159,7 @@ const Layer = struct {
 };
 
 /// Children are scanned to this depth.
-const max_depth = 8;
+pub const max_depth = 8;
 
 pub const Scanner = struct {
     gpa: std.mem.Allocator,
@@ -228,12 +241,7 @@ pub const Scanner = struct {
 
     fn scanObject(s: *Scanner, e: *Engine, data: []const u8, layer: Layer) anyerror!Result {
         if (data.len < limits.min_scan_size) return .clean;
-        const c = e.classify(data);
-        var t = if (c) |k| k.type else fallbackType(data);
-        // A GIF whose head holds an HTML magic stays a GIF here; scanAs adds the HTML scan.
-        if (c) |k| if (t == .html and k.retyped_from == .gif) {
-            t = .gif;
-        };
+        const t = objectType(e.classify(data), data);
         // An IGNORED object is not scanned at all, not even its whole-file hashes, as a file or
         // as a container member.
         if (t == .ignored) return .clean;
@@ -327,41 +335,14 @@ pub const Scanner = struct {
     }
 
     fn fileInfo(s: *Scanner, t: types.ClType, data: []const u8) vm.FileInfo {
-        var info: vm.FileInfo = .{ .size = data.len };
-        const src: @import("source.zig").Source = .{ .memory = data };
-        // Headers libclamav cannot read leave only absolute offsets (verify_vm.FileInfo), and
-        // no entry point or sections for a target description's conditions.
-        switch (t) {
-            .msexe => if (pe.parse(s.io, src, s.pe_sections)) |pi| {
-                if (pi.matchBroken()) return .{ .size = data.len, .broken_exe = true };
-                info.entry_point = pi.matchEntryPoint();
-                for (pi.sections, 0..) |sec, i| s.vm_sections[i] = .{ .offset = sec.raw_off, .size = sec.raw_size };
-                info.sections = s.vm_sections[0..pi.sections.len];
-                // More section headers than pe.max_sections: the true count and the last one.
-                if (pi.last_section) |last| {
-                    info.section_count = pi.nsections;
-                    info.last_section = .{ .offset = last.raw_off, .size = last.raw_size };
-                }
-            } else |_| {
-                // An MZ file without a readable PE header (a DOS executable).
-                info.broken_exe = true;
-            },
-            .elf => if (elf.parse(s.io, src, s.elf_segments, s.elf_sections)) |ei| {
-                if (ei.matchBroken()) return .{ .size = data.len, .broken_exe = true };
-                info.entry_point = ei.matchEntryPoint();
-                for (ei.sections, 0..) |sec, i| s.vm_sections[i] = .{ .offset = sec.offset, .size = sec.size };
-                info.sections = s.vm_sections[0..ei.sections.len];
-            } else |_| {
-                info.broken_exe = true;
-            },
-            .macho => if (macho.parse(s.io, src, s.macho_segments, s.macho_sections)) |mi| {
-                info.entry_point = mi.matchEntryPoint();
-                for (mi.sections, 0..) |sec, i| s.vm_sections[i] = .{ .offset = sec.offset, .size = sec.size };
-                info.sections = s.vm_sections[0..mi.sections.len];
-            } else |_| {},
-            else => {},
-        }
-        return info;
+        return objectInfo(s.io, .{
+            .pe_sections = s.pe_sections,
+            .elf_segments = s.elf_segments,
+            .elf_sections = s.elf_sections,
+            .macho_segments = s.macho_segments,
+            .macho_sections = s.macho_sections,
+            .vm_sections = s.vm_sections,
+        }, t, data);
     }
 
     /// The body stage over one buffer. A HandlerType signature for another type is recorded in
@@ -377,11 +358,9 @@ pub const Scanner = struct {
             .clean => return .clean,
             .limited => |ev| return .{ .limited = ev },
             .infected => |d| {
-                if (e.handlerOf(d.sig)) |h| {
-                    if (h != t) {
-                        if (handler.* == null) handler.* = h;
-                        return .clean;
-                    }
+                if (e.deferredHandler(d.sig, t)) |h| {
+                    if (handler.* == null) handler.* = h;
+                    return .clean;
                 }
                 return .{ .found = d.sig };
             },
@@ -394,8 +373,7 @@ pub const Scanner = struct {
     fn normalizeText(s: *Scanner, data: []const u8) ![]u8 {
         const out = try s.gpa.alloc(u8, data.len);
         errdefer s.gpa.free(out);
-        var n: text_norm.Normalizer = .{ .seams = .{ .pages = .{ .page = @intCast(std.heap.pageSize()) } } };
-        const len = n.feed(data, out);
+        const len = normalizeTextInto(data, out);
         return s.gpa.realloc(out, len);
     }
 
@@ -513,35 +491,12 @@ pub const Scanner = struct {
             }
             const tracker = c.tracker orelse return;
             if (tracker.depth != 0 or c.cdb_result != null) return;
-            c.cdb_result = switch (n.what) {
-                .container_signature => |sig| .{ .found = sig },
-                // What CdbHook reports when a record cannot be decided.
-                .limit => |ev| switch (ev) {
-                    .regex_steps, .container_size_unknown => .{ .limited = ev },
-                    else => return,
-                },
-                else => return,
-            };
+            c.cdb_result = cdbOutcome(n.what) orelse return;
             c.cdb_at = c.list.items.len;
         }
 
         const vtable: container.Visitor.VTable = .{ .enter = enter, .data = data, .leave = leave, .notice = notice };
     };
-
-    fn isContainer(t: types.ClType) bool {
-        return switch (t) {
-            .mail, .zip, .gz, .bz, .xz, .posix_tar, .old_tar, .cpio_newc, .cpio_crc, .cpio_odc, .cpio_old, .msole2, .msword, .msxl, .msppt, .pdf, .@"7z", .mscab, .iso9660, .dmg, .mschm, .nulsft, .rtf, .ooxml_word, .ooxml_xl, .ooxml_ppt => true,
-            .msexe, .elf, .macho, .macho_unibin => true,
-            else => false,
-        };
-    }
-
-    /// Whether `data`, typed `t`, is walked for children. zstd is keyed on zav's detection
-    /// because ClamAV has no type for it (an invented CL_TYPE would also be accepted in
-    /// databases clamscan refuses).
-    fn hasChildren(t: types.ClType, data: []const u8) bool {
-        return isContainer(t) or detect.detect(data[0..@min(data.len, detect.head_len)]) == .zstd;
-    }
 
     fn children(s: *Scanner, e: *Engine, data: []const u8, t: types.ClType, layer: Layer) anyerror!Result {
         if (!hasChildren(t, data) or layer.depth >= max_depth) return .clean;
@@ -555,11 +510,8 @@ pub const Scanner = struct {
     /// only when it is one of those archive types.
     fn embeddedArchive(s: *Scanner, e: *Engine, data: []const u8, layer: Layer) anyerror!Result {
         if (data.len < limits.min_scan_size) return .clean;
-        const t = e.fileType(data) orelse fallbackType(data);
-        return switch (t) {
-            .zip, .mscab, .rar, .@"7z", .nulsft => s.children(e, data, t, layer),
-            else => .clean,
-        };
+        const t = embeddedArchiveType(e, data) orelse return .clean;
+        return s.children(e, data, t, layer);
     }
 
     /// Walk `src` one level down and scan each child of it. The layer scan holds every object
@@ -584,11 +536,7 @@ pub const Scanner = struct {
                 .scratch = if (e.regex_scratch) |*rs| rs else null,
                 .meta = e.body.meta,
                 .detect_pua = e.body.detect_pua,
-                // libclamav names an OOXML document's container type CL_TYPE_OOXML_*.
-                .root_type = switch (t) {
-                    .ooxml_word, .ooxml_xl, .ooxml_ppt => t,
-                    else => null,
-                },
+                .root_type = cdbRootType(t),
             };
             break :blk &hook;
         } else null;
@@ -619,6 +567,119 @@ pub const Scanner = struct {
         return if (collect.window_refused) .{ .limited = .big_window_budget } else .clean;
     }
 };
+
+/// The type an object is scanned as: the database's type magics over the whole object
+/// (`classification`, null without them), else zav's own detection. A GIF whose head holds an
+/// HTML magic stays a GIF; the scan adds the HTML pass (`Engine.htmlIn`).
+pub fn objectType(classification: ?ftm.Classification, data: []const u8) types.ClType {
+    const c = classification orelse return fallbackType(data);
+    return if (c.type == .html and c.retyped_from == .gif) .gif else c.type;
+}
+
+pub fn isContainer(t: types.ClType) bool {
+    return switch (t) {
+        .mail, .zip, .gz, .bz, .xz, .posix_tar, .old_tar, .cpio_newc, .cpio_crc, .cpio_odc, .cpio_old, .msole2, .msword, .msxl, .msppt, .pdf, .@"7z", .mscab, .iso9660, .dmg, .mschm, .nulsft, .rtf, .ooxml_word, .ooxml_xl, .ooxml_ppt => true,
+        .msexe, .elf, .macho, .macho_unibin => true,
+        else => false,
+    };
+}
+
+/// Whether `data`, typed `t`, is walked for children. zstd is keyed on zav's detection
+/// because ClamAV has no type for it (an invented CL_TYPE would also be accepted in
+/// databases clamscan refuses).
+pub fn hasChildren(t: types.ClType, data: []const u8) bool {
+    return isContainer(t) or detect.detect(data[0..@min(data.len, detect.head_len)]) == .zstd;
+}
+
+/// The archive type of a PE overlay or resource whose members are scanned, or null when the
+/// region contributes nothing (see `Scanner.embeddedArchive`).
+pub fn embeddedArchiveType(e: *const Engine, data: []const u8) ?types.ClType {
+    const t = e.fileType(data) orelse fallbackType(data);
+    return switch (t) {
+        .zip, .mscab, .rar, .@"7z", .nulsft => t,
+        else => null,
+    };
+}
+
+/// The container type `.cdb` records see for a container typed `t`, when it differs from the
+/// format's own guess: libclamav names an OOXML document's container type CL_TYPE_OOXML_*.
+pub fn cdbRootType(t: types.ClType) ?types.ClType {
+    return switch (t) {
+        .ooxml_word, .ooxml_xl, .ooxml_ppt => t,
+        else => null,
+    };
+}
+
+/// What a walk notice on a direct member means for its container: a `.cdb` hit, or a record
+/// CdbHook could not decide. Null for every other notice.
+pub fn cdbOutcome(what: container.Notice.What) ?Result {
+    return switch (what) {
+        .container_signature => |sig| .{ .found = sig },
+        // What CdbHook reports when a record cannot be decided.
+        .limit => |ev| switch (ev) {
+            .regex_steps, .container_size_unknown => .{ .limited = ev },
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// The target type 7 form of text `data`, written to `out` (at least `data.len` bytes), with
+/// clamscan's normalisation rounds for this host's page size. Returns the bytes written.
+pub fn normalizeTextInto(data: []const u8, out: []u8) usize {
+    var n: text_norm.Normalizer = .{ .seams = .{ .pages = .{ .page = @intCast(std.heap.pageSize()) } } };
+    return n.feed(data, out);
+}
+
+/// Caller memory for the executable header arrays `objectInfo` parses into.
+pub const ExeBuffers = struct {
+    pe_sections: []pe.Section,
+    elf_segments: []elf.Segment,
+    elf_sections: []elf.Section,
+    macho_segments: []macho.Segment,
+    macho_sections: []macho.Section,
+    vm_sections: []vm.Section,
+};
+
+/// What the verifier knows about `data` typed `t`: its size, and for an executable libclamav
+/// can read, its entry point and sections.
+pub fn objectInfo(io: Io, bufs: ExeBuffers, t: types.ClType, data: []const u8) vm.FileInfo {
+    var info: vm.FileInfo = .{ .size = data.len };
+    const src: Source = .{ .memory = data };
+    // Headers libclamav cannot read leave only absolute offsets (verify_vm.FileInfo), and
+    // no entry point or sections for a target description's conditions.
+    switch (t) {
+        .msexe => if (pe.parse(io, src, bufs.pe_sections)) |pi| {
+            if (pi.matchBroken()) return .{ .size = data.len, .broken_exe = true };
+            info.entry_point = pi.matchEntryPoint();
+            for (pi.sections, 0..) |sec, i| bufs.vm_sections[i] = .{ .offset = sec.raw_off, .size = sec.raw_size };
+            info.sections = bufs.vm_sections[0..pi.sections.len];
+            // More section headers than pe.max_sections: the true count and the last one.
+            if (pi.last_section) |last| {
+                info.section_count = pi.nsections;
+                info.last_section = .{ .offset = last.raw_off, .size = last.raw_size };
+            }
+        } else |_| {
+            // An MZ file without a readable PE header (a DOS executable).
+            info.broken_exe = true;
+        },
+        .elf => if (elf.parse(io, src, bufs.elf_segments, bufs.elf_sections)) |ei| {
+            if (ei.matchBroken()) return .{ .size = data.len, .broken_exe = true };
+            info.entry_point = ei.matchEntryPoint();
+            for (ei.sections, 0..) |sec, i| bufs.vm_sections[i] = .{ .offset = sec.offset, .size = sec.size };
+            info.sections = bufs.vm_sections[0..ei.sections.len];
+        } else |_| {
+            info.broken_exe = true;
+        },
+        .macho => if (macho.parse(io, src, bufs.macho_segments, bufs.macho_sections)) |mi| {
+            info.entry_point = mi.matchEntryPoint();
+            for (mi.sections, 0..) |sec, i| bufs.vm_sections[i] = .{ .offset = sec.offset, .size = sec.size };
+            info.sections = bufs.vm_sections[0..mi.sections.len];
+        } else |_| {},
+        else => {},
+    }
+    return info;
+}
 
 /// The target type an object of type `t` is matched with (raw bytes).
 pub fn targetOf(t: types.ClType) u8 {
@@ -704,14 +765,14 @@ test "without type magics each cpio variant gets clamscan's cpio type, and execu
             if (std.mem.eql(u8, a.name, case[0])) break a.bytes;
         } else return error.MissingFixture;
         try std.testing.expectEqual(case[1], fallbackType(bytes));
-        try std.testing.expect(Scanner.isContainer(case[1]));
+        try std.testing.expect(isContainer(case[1]));
         try std.testing.expectEqual(@as(u8, 0), targetOf(case[1]));
     }
-    for ([_]types.ClType{ .msexe, .elf, .macho, .macho_unibin }) |t| try std.testing.expect(Scanner.isContainer(t));
+    for ([_]types.ClType{ .msexe, .elf, .macho, .macho_unibin }) |t| try std.testing.expect(isContainer(t));
     // zstd has no ClamAV type: the frame is not typed as a container, yet it is walked.
     const frame = "\x28\xb5\x2f\xfd\x20\x06\x31\x00\x00hello!";
-    try std.testing.expect(!Scanner.isContainer(fallbackType(frame)));
-    try std.testing.expect(Scanner.hasChildren(fallbackType(frame), frame));
+    try std.testing.expect(!isContainer(fallbackType(frame)));
+    try std.testing.expect(hasChildren(fallbackType(frame), frame));
 }
 
 test "an ISO 9660 descriptor at 32 KiB types the file only when the head names no format" {
