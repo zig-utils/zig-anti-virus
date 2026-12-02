@@ -12,6 +12,16 @@ const hasher = @import("hasher.zig");
 pub const Algo = hasher.Algo;
 pub const Set = std.EnumSet(Algo);
 
+/// The algorithms a hash need mask names (match/hashidx.zig `need_md5`, `need_sha1`,
+/// `need_sha256`): bit n is the nth `Algo`, so MD5, SHA-1, SHA-256. Higher bits are ignored.
+pub fn fromNeed(need: u8) Set {
+    var set: Set = .empty;
+    inline for (comptime std.enums.values(Algo)) |algo| {
+        if (need & (@as(u8, 1) << @backingInt(algo)) != 0) set.insert(algo);
+    }
+    return set;
+}
+
 /// Per-algorithm byte limits for speculative hashing. Null hashes without limit.
 pub const Limits = struct {
     md5: ?u64 = null,

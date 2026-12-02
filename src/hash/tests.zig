@@ -202,3 +202,55 @@ test "one-shot digests use the active variant" {
     Sha256Std.hash("abc", &want, .{});
     try std.testing.expectEqualSlices(u8, &want, &hasher.Sha256.hash("abc"));
 }
+
+test "fromNeed reads the hash need bits in Algo order" {
+    const hashidx = @import("../match/hashidx.zig");
+    try std.testing.expect(multihash.fromNeed(0).eql(.empty));
+    try std.testing.expect(multihash.fromNeed(hashidx.need_md5 | hashidx.need_sha1 | hashidx.need_sha256).eql(.full));
+    // The need map's algorithms (compile/ir.zig HashAlgo) and the hasher's are the same three in
+    // the same order, and each need bit names its own algorithm alone.
+    inline for (comptime std.enums.values(hashidx.Algo), comptime std.enums.values(hasher.Algo)) |need_algo, algo| {
+        try std.testing.expectEqualStrings(@tagName(need_algo), @tagName(algo));
+        try std.testing.expect(multihash.fromNeed(hashidx.needBit(need_algo)).eql(.initOne(algo)));
+    }
+    try std.testing.expectEqual(std.enums.values(hashidx.Algo).len, std.enums.values(hasher.Algo).len);
+    for (0..256) |need| {
+        const set = multihash.fromNeed(@intCast(need));
+        try std.testing.expectEqual(need & 1 != 0, set.contains(.md5));
+        try std.testing.expectEqual(need & 2 != 0, set.contains(.sha1));
+        try std.testing.expectEqual(need & 4 != 0, set.contains(.sha256));
+    }
+}
+
+test "Multihash over random chunkings matches std for every need mask on every runnable variant" {
+    const gpa = std.testing.allocator;
+    const data = try gpa.alloc(u8, 2 * multihash.Multihash.sub_block_len + 12_345);
+    defer gpa.free(data);
+    var prng = std.Random.DefaultPrng.init(0x603_0003);
+    const random = prng.random();
+    random.bytes(data);
+
+    var want_md5: [16]u8 = undefined;
+    var want_sha1: [20]u8 = undefined;
+    var want_sha256: [32]u8 = undefined;
+    Md5Std.hash(data, &want_md5, .{});
+    Sha1Std.hash(data, &want_sha1, .{});
+    Sha256Std.hash(data, &want_sha256, .{});
+
+    var buf: [8]*const dispatch.Kernels = undefined;
+    for (runnable(&buf)) |k| for (1..8) |need| for (0..4) |_| {
+        const algos = multihash.fromNeed(@intCast(need));
+        var m = multihash.Multihash.init(algos, .{ .kernels = k });
+        var off: usize = 0;
+        while (off < data.len) {
+            const end = @min(data.len, off + random.intRangeAtMost(usize, 1, 3 * multihash.Multihash.sub_block_len));
+            m.update(data[off..end]);
+            off = end;
+        }
+        const d = m.final();
+        try std.testing.expect(d.computed.eql(algos));
+        if (algos.contains(.md5)) try std.testing.expectEqualSlices(u8, &want_md5, &d.md5);
+        if (algos.contains(.sha1)) try std.testing.expectEqualSlices(u8, &want_sha1, &d.sha1);
+        if (algos.contains(.sha256)) try std.testing.expectEqualSlices(u8, &want_sha256, &d.sha256);
+    };
+}

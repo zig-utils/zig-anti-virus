@@ -11,6 +11,7 @@
 const std = @import("std");
 const container = @import("../engine/container.zig");
 const Source = @import("../engine/source.zig").Source;
+const multihash = @import("../hash/multihash.zig");
 const detect = @import("detect.zig");
 const heuristics = @import("../engine/heuristics.zig");
 const Walker = container.Walker;
@@ -292,7 +293,11 @@ fn inSection(info: *const Info, rva: u32) bool {
 /// The import hash .imp signatures match: MD5 over "dll.function" entries, lowercased, the DLL
 /// name without a .dll/.ocx/.sys extension, joined by commas in table order; size is the length
 /// of that string. Ordinal imports appear as "ord<number>". Null when there is no import table.
-pub const ImportHash = struct { md5: [16]u8, size: u64, functions: u32 };
+/// `capped`: the digest covers only the entries before a cap (limits.Event.import_cap). It is
+/// set when a function past `max_imports` would have been hashed (an ordinal, or a name that
+/// reads), and when any non-zero descriptor follows the first `max_import_descriptors`: one that
+/// would itself be skipped may still precede one that would not, and the read stops there.
+pub const ImportHash = struct { md5: [16]u8, size: u64, functions: u32, capped: bool = false };
 
 pub fn importHash(io: Io, src: Source, info: *const Info) ?ImportHash {
     const d = info.dirs[dir_import];
@@ -302,11 +307,19 @@ pub fn importHash(io: Io, src: Source, info: *const Info) ?ImportHash {
     var size: u64 = 0;
     var functions: u32 = 0;
     var descriptors: usize = 0;
-    while (descriptors < max_import_descriptors) : (descriptors += 1) {
+    var capped = false;
+    // Each cap is checked after the entry past it is read, so a table that ends exactly at the
+    // cap is whole; the entries hashed are the same either way. The function cap is checked once
+    // that entry has resolved, so a list that would have ended there is whole too.
+    while (true) : (descriptors += 1) {
         var desc: [20]u8 = undefined;
         src.readAllAt(io, off, &desc) catch break;
         off += 20;
         if (std.mem.allEqual(u8, &desc, 0)) break;
+        if (descriptors == max_import_descriptors) {
+            capped = true;
+            break;
+        }
         const oft = std.mem.readInt(u32, desc[0..4], .little);
         const name_rva = std.mem.readInt(u32, desc[12..16], .little);
         const ft = std.mem.readInt(u32, desc[16..20], .little);
@@ -322,7 +335,7 @@ pub fn importHash(io: Io, src: Source, info: *const Info) ?ImportHash {
         const thunks_rva = if (oft != 0) oft else ft;
         var t_off = info.rvaToOffset(thunks_rva) orelse continue;
         const thunk_len: u64 = if (info.is64) 8 else 4;
-        while (functions < max_imports) {
+        while (true) {
             var tb: [8]u8 = @splat(0);
             src.readAllAt(io, t_off, tb[0..@intCast(thunk_len)]) catch break;
             t_off += thunk_len;
@@ -337,6 +350,10 @@ pub fn importHash(io: Io, src: Source, info: *const Info) ?ImportHash {
                 // Hint (2 bytes), then the name.
                 func = readString(io, src, info, @intCast((thunk & 0x7fffffff) + 2), fn_buf[0..max_name]) orelse break;
             }
+            if (functions == max_imports) {
+                capped = true;
+                break;
+            }
             for (func) |*c| c.* = std.ascii.toLower(c.*);
             if (size != 0) md5.update(",");
             md5.update(dll);
@@ -347,7 +364,7 @@ pub fn importHash(io: Io, src: Source, info: *const Info) ?ImportHash {
         }
     }
     if (functions == 0) return null;
-    var out: ImportHash = .{ .md5 = undefined, .size = size, .functions = functions };
+    var out: ImportHash = .{ .md5 = undefined, .size = size, .functions = functions, .capped = capped };
     md5.final(&out.md5);
     return out;
 }
@@ -453,7 +470,57 @@ pub fn sectionDigest(io: Io, src: Source, s: *const Section, comptime Hash: type
     return out;
 }
 
+/// `sectionDigest` for a PE whose bytes are resident (`view` is the whole file): every algorithm
+/// in `algos` over the section's stored raw data in one fused pass, with no copy. Null when the
+/// data is cut by the end of the file, as there.
+pub fn sectionDigestBytes(view: []const u8, s: *const Section, algos: multihash.Set) ?multihash.Digests {
+    const len = @min(@as(u64, s.stored_raw_size), s.raw_size);
+    if (len != s.stored_raw_size) return null; // truncated: no exact digest exists
+    var m = multihash.Multihash.init(algos, .{});
+    if (len != 0) {
+        if (s.raw_off > view.len or len > view.len - s.raw_off) return null;
+        m.update(view[@intCast(s.raw_off)..][0..@intCast(len)]);
+    }
+    return m.final();
+}
+
 const fixtures = @import("fixtures/fixtures.zig");
+
+/// Test support: pe32.exe's headers with one section at RVA 0x1000 holding an import table of
+/// `descriptors` descriptors, each naming a.dll and the same list of `functions` ordinal
+/// imports (#1). Its import string is "a.ord1" for every function hashed, comma-joined.
+pub fn testImportPe(gpa: std.mem.Allocator, descriptors: usize, functions: usize) ![]u8 {
+    const pe32 = fixtures.exes[0].bytes;
+    const opt = 0x98;
+    const table = 0x178;
+    const name_rel = std.mem.alignForward(usize, (descriptors + 1) * 20, 16);
+    const thunks_rel = name_rel + 16;
+    const data_len = thunks_rel + (functions + 1) * 4;
+    const raw_len = std.mem.alignForward(usize, data_len, 0x200);
+    const bytes = try gpa.alloc(u8, 0x200 + raw_len);
+    @memset(bytes, 0);
+    @memcpy(bytes[0..table], pe32[0..table]);
+    std.mem.writeInt(u16, bytes[0x80 + 6 ..][0..2], 1, .little);
+    std.mem.writeInt(u32, bytes[opt + 16 ..][0..4], 0x1000, .little);
+    std.mem.writeInt(u32, bytes[opt + 104 ..][0..4], 0x1000, .little);
+    std.mem.writeInt(u32, bytes[opt + 108 ..][0..4], @intCast((descriptors + 1) * 20), .little);
+    const h = bytes[table..][0..40];
+    @memcpy(h[0..6], ".idata");
+    std.mem.writeInt(u32, h[8..12], @intCast(raw_len), .little);
+    std.mem.writeInt(u32, h[12..16], 0x1000, .little);
+    std.mem.writeInt(u32, h[16..20], @intCast(raw_len), .little);
+    std.mem.writeInt(u32, h[20..24], 0x200, .little);
+    const data = bytes[0x200..];
+    for (0..descriptors) |i| {
+        const d = data[i * 20 ..][0..20];
+        std.mem.writeInt(u32, d[0..4], @intCast(0x1000 + thunks_rel), .little);
+        std.mem.writeInt(u32, d[12..16], @intCast(0x1000 + name_rel), .little);
+        std.mem.writeInt(u32, d[16..20], @intCast(0x1000 + thunks_rel), .little);
+    }
+    @memcpy(data[name_rel..][0..5], "a.dll");
+    for (0..functions) |i| std.mem.writeInt(u32, data[thunks_rel + i * 4 ..][0..4], 0x80000001, .little);
+    return bytes;
+}
 
 test "PE fixtures: entry point, sections, import hash, anomalies" {
     var sections: [max_sections]Section = undefined;
@@ -483,6 +550,100 @@ test "PE fixtures: entry point, sections, import hash, anomalies" {
     try std.testing.expectEqual(@as(u64, 0x1010), info.ep_rva);
     try std.testing.expectEqual(@as(u64, 0x400000), info.image_base);
     try std.testing.expect(info.overlay_off < pe32.bytes.len);
+}
+
+test "sectionDigestBytes equals sectionDigest on the PE fixtures" {
+    var sections: [max_sections]Section = undefined;
+    var block: [1000]u8 = undefined;
+    var checked: usize = 0;
+    for (fixtures.exes) |e| {
+        const info = parse(std.testing.io, .{ .memory = e.bytes }, &sections) catch continue;
+        for (info.sections) |*s| {
+            const fused = sectionDigestBytes(e.bytes, s, .full);
+            const md5 = sectionDigest(std.testing.io, .{ .memory = e.bytes }, s, std.crypto.hash.Md5, &block);
+            const sha1 = sectionDigest(std.testing.io, .{ .memory = e.bytes }, s, std.crypto.hash.Sha1, &block);
+            const sha256 = sectionDigest(std.testing.io, .{ .memory = e.bytes }, s, std.crypto.hash.sha2.Sha256, &block);
+            try std.testing.expectEqual(md5 == null, fused == null);
+            try std.testing.expectEqual(sha1 == null, fused == null);
+            try std.testing.expectEqual(sha256 == null, fused == null);
+            const d = fused orelse continue;
+            try std.testing.expect(d.computed.eql(.full));
+            try std.testing.expectEqualSlices(u8, &md5.?, &d.md5);
+            try std.testing.expectEqualSlices(u8, &sha1.?, &d.sha1);
+            try std.testing.expectEqualSlices(u8, &sha256.?, &d.sha256);
+            // One algorithm alone is the same digest.
+            const one = sectionDigestBytes(e.bytes, s, .initOne(.sha1)).?;
+            try std.testing.expect(one.computed.eql(.initOne(.sha1)));
+            try std.testing.expectEqualSlices(u8, &sha1.?, &one.sha1);
+            checked += 1;
+        }
+    }
+    try std.testing.expect(checked >= 4);
+}
+
+test "an import table past either cap is hashed up to the cap and flagged" {
+    const gpa = std.testing.allocator;
+    var sections: [max_sections]Section = undefined;
+    const ord = "a.ord1";
+    for ([_]struct { descriptors: usize, functions: usize, hashed: usize, capped: bool }{
+        .{ .descriptors = 1, .functions = 3, .hashed = 3, .capped = false },
+        .{ .descriptors = 1, .functions = max_imports, .hashed = max_imports, .capped = false },
+        .{ .descriptors = 1, .functions = max_imports + 1, .hashed = max_imports, .capped = true },
+        .{ .descriptors = max_import_descriptors, .functions = 1, .hashed = max_import_descriptors, .capped = false },
+        .{ .descriptors = max_import_descriptors + 1, .functions = 1, .hashed = max_import_descriptors, .capped = true },
+    }) |c| {
+        const bytes = try testImportPe(gpa, c.descriptors, c.functions);
+        defer gpa.free(bytes);
+        const src: Source = .{ .memory = bytes };
+        const info = try parse(std.testing.io, src, &sections);
+        const ih = importHash(std.testing.io, src, &info) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(c.capped, ih.capped);
+        try std.testing.expectEqual(@as(u32, @intCast(c.hashed)), ih.functions);
+        try std.testing.expectEqual(@as(u64, c.hashed * (ord.len + 1) - 1), ih.size);
+        // The digest is of the entries before the cap, as before the flag existed.
+        var md5 = std.crypto.hash.Md5.init(.{});
+        for (0..c.hashed) |i| {
+            if (i != 0) md5.update(",");
+            md5.update(ord);
+        }
+        var want: [16]u8 = undefined;
+        md5.final(&want);
+        try std.testing.expectEqual(want, ih.md5);
+    }
+}
+
+test "an import entry past a cap flags the hash only when it could have been hashed" {
+    const gpa = std.testing.allocator;
+    var sections: [max_sections]Section = undefined;
+    const bytes = try testImportPe(gpa, 1, max_imports + 1);
+    defer gpa.free(bytes);
+    const data = bytes[0x200..];
+    const thunks_rel = std.mem.readInt(u32, data[0..4], .little) - 0x1000;
+    const name_rel = std.mem.readInt(u32, data[12..16], .little) - 0x1000;
+    const past = data[thunks_rel + max_imports * 4 ..][0..4];
+    // A name thunk past the function cap whose hint/name maps nowhere: the list ends there with
+    // or without the cap, so the hash is whole. One whose name reads ("a.dll") is cut by the cap.
+    for ([_]struct { thunk: u32, capped: bool }{
+        .{ .thunk = 0x7ff00000, .capped = false },
+        .{ .thunk = @intCast(0x1000 + name_rel - 2), .capped = true },
+    }) |c| {
+        std.mem.writeInt(u32, past, c.thunk, .little);
+        const src: Source = .{ .memory = bytes };
+        const info = try parse(std.testing.io, src, &sections);
+        const ih = importHash(std.testing.io, src, &info).?;
+        try std.testing.expectEqual(c.capped, ih.capped);
+        try std.testing.expectEqual(@as(u32, max_imports), ih.functions);
+    }
+
+    // A descriptor past the descriptor cap flags it even when that one would be skipped: what
+    // follows it is not read.
+    const many = try testImportPe(gpa, max_import_descriptors + 1, 1);
+    defer gpa.free(many);
+    std.mem.writeInt(u32, many[0x200 + max_import_descriptors * 20 + 12 ..][0..4], 0x7ff00000, .little);
+    const info = try parse(std.testing.io, .{ .memory = many }, &sections);
+    const ih = importHash(std.testing.io, .{ .memory = many }, &info).?;
+    try std.testing.expect(ih.capped);
+    try std.testing.expectEqual(@as(u32, max_import_descriptors), ih.functions);
 }
 
 test "header damage that leaves EP- and section-relative signatures unresolved" {

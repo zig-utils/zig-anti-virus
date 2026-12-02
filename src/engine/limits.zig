@@ -70,7 +70,21 @@ pub const Event = enum(u8) {
     container_header,
     /// A normalised HTML form over MaxHTMLNoTags was not matched.
     html_notags,
+    /// The file's size or modification time changed while it was scanned.
+    file_changed,
+    /// A whole-file hash saw a byte count other than the file's size, so no digest of the file
+    /// was looked up.
+    hash_incomplete,
+    /// A PE import table ran past `pe.max_import_descriptors` or `pe.max_imports`: the import
+    /// hash covers only the entries before the cap (`pe.ImportHash.capped` says when exactly).
+    import_cap,
 };
+
+comptime {
+    // Tags are appended, never renumbered, and a u32 bitset holds them all (engine Result.events).
+    std.debug.assert(@backingInt(Event.html_notags) == 21);
+    std.debug.assert(std.enums.values(Event).len <= 32);
+}
 
 /// Per-scan accounting. Lives in scratch; resetting it is O(1).
 pub const Tracker = struct {
