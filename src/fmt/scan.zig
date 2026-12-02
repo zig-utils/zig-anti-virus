@@ -54,11 +54,37 @@ pub fn parse(w: *Walker, obj: *Object, src: Source) Error!void {
 }
 
 fn parsePositional(w: *Walker, obj: *Object, src: Source) Error!void {
-    var head: [detect.head_len]u8 = undefined;
-    const n = src.readAt(w.io, 0, &head) catch 0;
-    obj.format = retype(w, obj, head[0..n], deepPositional(w, src, detect.detect(head[0..n])));
+    obj.format = positionalFormat(w, obj, src);
     try w.begin(obj);
     try w.feedSource(obj, src);
+    return walkFormat(w, obj, src);
+}
+
+/// Walk an object the caller has already begun and fed: `parsePositional` without `begin` and
+/// `feedSource`, for a caller that scans each object's bytes itself (engine/scan.zig). The
+/// format comes from `src` as `parse` finds it, with `Options.types` as the caller set it;
+/// children go through `w.child` and so through `w.parse`. `src` must be positional. A memory
+/// source is typed from subslices of itself, with no copy and no read.
+pub fn walk(w: *Walker, obj: *Object, src: Source) Error!void {
+    std.debug.assert(src != .stream);
+    obj.format = positionalFormat(w, obj, src);
+    return walkFormat(w, obj, src);
+}
+
+/// The format of a positional source, from its head and the deep probes.
+fn positionalFormat(w: *Walker, obj: *Object, src: Source) Format {
+    var buf: [detect.head_len]u8 = undefined;
+    const head = switch (src) {
+        .memory => |m| m[0..@min(m.len, detect.head_len)],
+        else => buf[0 .. src.readAt(w.io, 0, &buf) catch 0],
+    };
+    return retype(w, obj, head, deepPositional(w, src, detect.detect(head)));
+}
+
+/// Everything `parsePositional` does after the raw bytes are fed: name and entropy checks,
+/// children, normalised forms.
+fn walkFormat(w: *Walker, obj: *Object, src: Source) Error!void {
+    const derived = w.options.derived_streams;
     checkName(w, obj);
     checkEntropy(w, obj.format, src);
     switch (obj.format) {
@@ -103,9 +129,9 @@ fn parsePositional(w: *Walker, obj: *Object, src: Source) Error!void {
             var sr: container.SourceReader = .init(w.io, src, buf);
             try rtf.walk(w, &sr.interface);
         },
-        .html => try normalizeHtml(w, src),
+        .html => if (derived) try normalizeHtml(w, src),
         .binary, .text => {
-            if (obj.format == .text) {
+            if (obj.format == .text and derived) {
                 const buf = w.alloc(u8, container.block_len) orelse return;
                 var sr: container.SourceReader = .init(w.io, src, buf);
                 try normalizeText(w, &sr.interface);
@@ -117,7 +143,7 @@ fn parsePositional(w: *Walker, obj: *Object, src: Source) Error!void {
             }
         },
     }
-    if (obj.kind == .script and (obj.format == .text or obj.format == .binary or obj.format == .html)) try normalizeJs(w, src);
+    if (derived and obj.kind == .script and (obj.format == .text or obj.format == .binary or obj.format == .html)) try normalizeJs(w, src);
 }
 
 /// The normalised JavaScript of an extracted script (a PDF /JS value), as a derived child "js".
@@ -170,7 +196,8 @@ fn parseStream(w: *Walker, obj: *Object, st: Source.Stream) Error!void {
     const tee_buf = w.alloc(u8, container.block_len) orelse return w.drain(r);
     var tee: container.Tee = .init(w, obj, r, tee_buf);
     defer tee.interface = undefined;
-    if (obj.kind == .script and (obj.format == .text or obj.format == .binary or obj.format == .html)) {
+    const derived = w.options.derived_streams;
+    if (derived and obj.kind == .script and (obj.format == .text or obj.format == .binary or obj.format == .html)) {
         // An extracted script gets its text or HTML stream and its normalised JavaScript: two
         // passes, so it is materialised first (scripts are bounded by MaxScriptNormalize).
         var mat = try w.materialize(&tee.interface, st.len_hint) orelse return w.drain(&tee.interface);
@@ -198,7 +225,7 @@ fn parseStream(w: *Walker, obj: *Object, st: Source.Stream) Error!void {
             try cpio.walk(w, &cursor);
         },
         // Normalised text is produced in the same pass that feeds the raw bytes.
-        .text => try normalizeText(w, &tee.interface),
+        .text => if (derived) try normalizeText(w, &tee.interface),
         .rtf => try rtf.walk(w, &tee.interface),
         .zip, .pe, .elf, .macho, .macho_fat, .ole2, .iso9660, .cab, .dmg, .nsis, .chm, .mail, .pdf, .sevenzip, .html => {
             var mat = try w.materialize(&tee.interface, st.len_hint) orelse return w.drain(&tee.interface);
@@ -237,6 +264,11 @@ fn deepPositional(w: *Walker, src: Source, head_format: Format) Format {
     }
     if (dmg.hasTrailer(w, src)) return .dmg;
     if (head_format != .binary) return head_format;
+    if (src == .memory) {
+        const m = src.memory;
+        if (m.len < detect.deep_probe_end) return .binary;
+        return detect.detectDeep(m[detect.deep_probe_off..detect.deep_probe_end]) orelse .binary;
+    }
     var probe: [detect.deep_probe_end - detect.deep_probe_off]u8 = undefined;
     src.readAllAt(w.io, detect.deep_probe_off, &probe) catch return .binary;
     return detect.detectDeep(&probe) orelse .binary;
@@ -301,7 +333,7 @@ fn randomAccess(w: *Walker, format: Format, src: Source) Error!void {
         .mail => try mime.walk(w, src),
         .pdf => try pdf.walk(w, src),
         .sevenzip => try sevenzip.walk(w, src),
-        .html => try normalizeHtml(w, src),
+        .html => if (w.options.derived_streams) try normalizeHtml(w, src),
         else => unreachable,
     }
 }
@@ -810,5 +842,271 @@ test "container metadata (.cdb) checks follow libclamav: none in DMG or CHM, eve
             std.debug.print("{s}\n", .{c[0]});
             return err;
         };
+    }
+}
+
+/// Whether two recorded walks saw the same objects (path, kind, format, depth, bytes, CRC) and
+/// the same notices, in order.
+fn sameTree(a: *const container.Recorder, b: *const container.Recorder) bool {
+    if (a.objects.items.len != b.objects.items.len or a.notices.items.len != b.notices.items.len) return false;
+    for (a.objects.items, b.objects.items) |x, y| {
+        if (!std.mem.eql(u8, x.path, y.path) or x.kind != y.kind or x.format != y.format or x.depth != y.depth or x.bytes != y.bytes or x.crc != y.crc) return false;
+    }
+    for (a.notices.items, b.notices.items) |x, y| {
+        if (!std.meta.eql(x.what, y.what) or !std.mem.eql(u8, x.path, y.path) or !std.mem.eql(u8, x.detail, y.detail)) return false;
+    }
+    return true;
+}
+
+/// A zip of one stored member.
+fn storedZip(gpa: std.mem.Allocator, name: []const u8, data: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const crc = std.hash.Crc32.hash(data);
+    const Put = struct {
+        fn int(o: *std.ArrayList(u8), g: std.mem.Allocator, comptime T: type, v: T) !void {
+            var b: [@sizeOf(T)]u8 = undefined;
+            std.mem.writeInt(T, &b, v, .little);
+            try o.appendSlice(g, &b);
+        }
+    };
+    const n16: u16 = @intCast(name.len);
+    const n32: u32 = @intCast(data.len);
+    // Local header: signature, version 2.0, flags, stored, time, date, CRC, sizes, name, extra.
+    try Put.int(&out, gpa, u32, 0x04034b50);
+    for ([_]u16{ 20, 0, 0, 0, 0 }) |v| try Put.int(&out, gpa, u16, v);
+    for ([_]u32{ crc, n32, n32 }) |v| try Put.int(&out, gpa, u32, v);
+    for ([_]u16{ n16, 0 }) |v| try Put.int(&out, gpa, u16, v);
+    try out.appendSlice(gpa, name);
+    try out.appendSlice(gpa, data);
+    const cd_off: u32 = @intCast(out.items.len);
+    try Put.int(&out, gpa, u32, 0x02014b50);
+    for ([_]u16{ 20, 20, 0, 0, 0, 0 }) |v| try Put.int(&out, gpa, u16, v);
+    for ([_]u32{ crc, n32, n32 }) |v| try Put.int(&out, gpa, u32, v);
+    for ([_]u16{ n16, 0, 0, 0, 0 }) |v| try Put.int(&out, gpa, u16, v);
+    for ([_]u32{ 0, 0 }) |v| try Put.int(&out, gpa, u32, v);
+    try out.appendSlice(gpa, name);
+    const cd_len: u32 = @intCast(out.items.len - cd_off);
+    try Put.int(&out, gpa, u32, 0x06054b50);
+    for ([_]u16{ 0, 0, 1, 1 }) |v| try Put.int(&out, gpa, u16, v);
+    for ([_]u32{ cd_len, cd_off }) |v| try Put.int(&out, gpa, u32, v);
+    try Put.int(&out, gpa, u16, 0);
+    return out.toOwnedSlice(gpa);
+}
+
+/// A gzip member of `data` as stored deflate blocks.
+fn storedGzip(gpa: std.mem.Allocator, data: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, &.{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff });
+    var rest = data;
+    while (true) {
+        const n: u16 = @intCast(@min(rest.len, 0xffff));
+        var len: [2]u8 = undefined;
+        std.mem.writeInt(u16, &len, n, .little);
+        try out.append(gpa, if (n == rest.len) 1 else 0); // BFINAL on the last, stored
+        try out.appendSlice(gpa, &len);
+        try out.appendSlice(gpa, &.{ ~len[0], ~len[1] });
+        try out.appendSlice(gpa, rest[0..n]);
+        rest = rest[n..];
+        if (rest.len == 0) break;
+    }
+    var trailer: [8]u8 = undefined;
+    std.mem.writeInt(u32, trailer[0..4], std.hash.Crc32.hash(data), .little);
+    std.mem.writeInt(u32, trailer[4..8], @truncate(data.len), .little);
+    try out.appendSlice(gpa, &trailer);
+    return out.toOwnedSlice(gpa);
+}
+
+/// A `ParseFn` that begins and feeds every positional object itself and then hands it to
+/// `walk`, as engine/scan.zig does.
+fn feedThenWalk(w: *Walker, obj: *Object, src: Source) Error!void {
+    if (src == .stream) return parse(w, obj, src);
+    try w.begin(obj);
+    try w.feedSource(obj, src);
+    return walk(w, obj, src);
+}
+
+test "walk on a fed object yields the tree parse yields" {
+    const docs = @import("fixtures/docs.zig");
+    const Case = struct { []const u8, []const u8 };
+    var cases: std.ArrayList(Case) = .empty;
+    defer cases.deinit(std.testing.allocator);
+    for (fixtures.archives) |a| try cases.append(std.testing.allocator, .{ a.name, a.bytes });
+    for (fixtures.exes) |e| try cases.append(std.testing.allocator, .{ e.name, e.bytes });
+    for (docs.docs) |d| try cases.append(std.testing.allocator, .{ d.name, d.bytes });
+    try cases.append(std.testing.allocator, .{ "p.html", "<html><script>var a = 'x' + 'y';</script></html>" });
+    try cases.append(std.testing.allocator, .{ "t.txt", "plain text, long enough to scan\n" });
+    for (cases.items) |c| {
+        var want: TestRig = undefined;
+        try want.init(.{});
+        defer want.deinit();
+        var got: TestRig = undefined;
+        try got.init(.{});
+        defer got.deinit();
+        got.walker.parse = feedThenWalk;
+        want.walker.scan(.{ .memory = c[1] }, c[0]) catch |e| if (want.walker.halt == null) return e;
+        got.walker.scan(.{ .memory = c[1] }, c[0]) catch |e| if (got.walker.halt == null) return e;
+        if (!sameTree(&want.rec, &got.rec)) {
+            std.debug.print("{s}: parse\n", .{c[0]});
+            want.rec.dump();
+            std.debug.print("{s}: feed then walk\n", .{c[0]});
+            got.rec.dump();
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(@as(usize, 0), got.scratch.used());
+    }
+}
+
+test "derived_streams off: no normalised forms, the same raw objects" {
+    const docs = @import("fixtures/docs.zig");
+    const pdf_js = for (docs.docs) |d| {
+        if (std.mem.eql(u8, d.name, "js-embedded.pdf")) break d.bytes;
+    } else unreachable;
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "p.html", "<html><!-- c --><body><script>var P = 'EV' + 'AL'; window[P]('1');</script></body></html>" },
+        .{ "t.txt", "Some text, LONG enough to normalise.\r\n" },
+        .{ "js-embedded.pdf", pdf_js },
+    }) |c| {
+        var on: TestRig = undefined;
+        try on.init(.{});
+        defer on.deinit();
+        var off: TestRig = undefined;
+        try off.init(.{});
+        defer off.deinit();
+        off.walker.options.derived_streams = false;
+        try on.scanBoth(c[1], c[0]);
+        try off.scanBoth(c[1], c[0]);
+        const isForm = struct {
+            fn f(k: container.Kind) bool {
+                return k == .normalized_html or k == .normalized_text or k == .normalized_js;
+            }
+        }.f;
+        var forms: usize = 0;
+        for (on.rec.objects.items) |e| forms += @intFromBool(isForm(e.kind));
+        try std.testing.expect(forms != 0);
+        // The objects without the forms, in the same order with the same bytes.
+        var i: usize = 0;
+        for (on.rec.objects.items) |e| {
+            if (isForm(e.kind)) continue;
+            const o = off.rec.objects.items[i];
+            try std.testing.expectEqualStrings(e.path, o.path);
+            try std.testing.expectEqual(e.kind, o.kind);
+            try std.testing.expectEqual(e.bytes, o.bytes);
+            try std.testing.expectEqual(e.crc, o.crc);
+            i += 1;
+        }
+        try std.testing.expectEqual(off.rec.objects.items.len, i);
+        try std.testing.expectEqual(@as(usize, 0), off.scratch.used());
+    }
+}
+
+test "CdbHook.root_type_at types a docx nested in a zip as OOXML" {
+    const gpa = std.testing.allocator;
+    const ir = @import("../compile/ir.zig");
+    const cdb = @import("../compile/cdb.zig");
+    const cdb_match = @import("../match/container.zig");
+    const regex_pool = @import("../match/regex_pool.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var column: u32 = 0;
+    // tests/differential/cases/cdb.case: Diff.Cdb.Ooxml.Word.
+    const rules = [_]ir.CdbRule{try cdb.parseLine(arena, "Ooxml.Word-1-0:CL_TYPE_OOXML_WORD:*:^word/document\\.xml$:*:*:*:*:*:*", &column)};
+    const pool_bytes = try regex_pool.build(arena, &.{rules[0].filename_program.?});
+    const pool_image = try arena.alignedAlloc(u8, .@"8", pool_bytes.len);
+    @memcpy(pool_image, pool_bytes);
+    const pool = try regex_pool.RegexPool.init(pool_image);
+    const table_bytes = try cdb_match.build(arena, &rules, &.{1}, &.{0});
+    const table_image = try arena.alignedAlloc(u8, .@"8", table_bytes.len);
+    @memcpy(table_image, table_bytes);
+    const mem = try arena.alignedAlloc(u8, .@"8", pool.scratchBytes(64));
+    var scratch = try regex_pool.Scratch.initBuffer(mem, pool, 64);
+    const docx = for (fixtures.archives) |x| {
+        if (std.mem.eql(u8, x.name, "plain.docx")) break x.bytes;
+    } else unreachable;
+    const outer = try storedZip(gpa, "plain.docx", docx);
+    defer gpa.free(outer);
+    // The caller's per-depth types, reached through root_type_ctx.
+    const frames = [_]?types.ClType{ .zip, .ooxml_word };
+    const At = struct {
+        fn at(ctx: ?*const anyopaque, depth: u8) ?types.ClType {
+            const table: *const [frames.len]?types.ClType = @ptrCast(@alignCast(ctx orelse return null));
+            return if (depth < table.len) table[depth] else null;
+        }
+    };
+    for ([_]bool{ false, true }) |with_at| {
+        var hook: container.CdbHook = .{ .table = try cdb_match.CdbTable.init(table_image, pool), .scratch = &scratch };
+        if (with_at) {
+            hook.root_type_at = At.at;
+            hook.root_type_ctx = &frames;
+        }
+        var rig: TestRig = undefined;
+        try rig.init(.{});
+        defer rig.deinit();
+        rig.walker.options.cdb = &hook;
+        try rig.walker.scan(.{ .memory = outer }, "outer.zip");
+        var hit: ?[]const u8 = null;
+        for (rig.rec.notices.items) |n| if (n.what == .container_signature) {
+            hit = n.path;
+        };
+        if (with_at) {
+            try std.testing.expectEqualStrings("outer.zip/plain.docx/word/document.xml", hit orelse return error.TestUnexpectedResult);
+        } else {
+            // Without it the hook answers only at depth 0: the nested docx is a plain zip.
+            try std.testing.expect(hit == null);
+        }
+    }
+}
+
+test "eight gzip-wrapped zips of a 6 MiB payload fit in scratch; a scratch floor spills them" {
+    const gpa = std.testing.allocator;
+    const levels = 8;
+    const payload_len = 6 * 1024 * 1024;
+    var cur = try gpa.alloc(u8, payload_len);
+    for (cur, 0..) |*b, i| b.* = @truncate(i *% 0x9e37);
+    var name: []const u8 = "payload.bin";
+    for (0..levels) |_| {
+        const z = try storedZip(gpa, name, cur);
+        gpa.free(cur);
+        defer gpa.free(z);
+        cur = try storedGzip(gpa, z);
+        name = "n.zip.gz";
+    }
+    defer gpa.free(cur);
+    var baseline: TestRig = undefined;
+    try baseline.init(.{});
+    defer baseline.deinit();
+    for ([_]usize{ 0, 16 * 1024 * 1024 }) |floor| {
+        var rig: TestRig = undefined;
+        try rig.init(.{});
+        defer rig.deinit();
+        rig.walker.options.scratch_floor = floor;
+        try rig.walker.scan(.{ .memory = cur }, "top.zip.gz");
+        if (rig.rec.hasLimit(.memory) or rig.rec.notices.items.len != 0) {
+            rig.rec.dump();
+            return error.TestUnexpectedResult;
+        }
+        var deepest: ?container.Recorder.Entry = null;
+        for (rig.rec.objects.items) |e| if (std.mem.endsWith(u8, e.path, "/payload.bin")) {
+            deepest = e;
+        };
+        const p = deepest orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u8, 2 * levels), p.depth);
+        try std.testing.expectEqual(@as(u64, payload_len), p.bytes);
+        try std.testing.expectEqual(@as(usize, 0), rig.scratch.used());
+        if (floor == 0) {
+            // Every level materialised in scratch at about its own size (an 8 MiB first
+            // buffer a level fills scratch at the seventh and spills the eighth), none spilled.
+            // high_water is the true peak, the deepest buffer counted at its 8 MiB doubling.
+            try std.testing.expectEqual(@as(u32, 0), rig.walker.spills);
+            try std.testing.expect(rig.scratch.high_water < levels * (payload_len + 1024 * 1024));
+            try baseline.walker.scan(.{ .memory = cur }, "top.zip.gz");
+        } else {
+            // The deep levels spilled, and scanned the same.
+            try std.testing.expect(rig.walker.spills != 0);
+            try std.testing.expect(sameTree(&baseline.rec, &rig.rec));
+        }
     }
 }

@@ -12,6 +12,8 @@ pub const default_keep: usize = 2 * 1024 * 1024;
 pub const Scratch = struct {
     region: []align(std.heap.page_size_min) u8,
     fba: std.heap.FixedBufferAllocator,
+    /// The most bytes ever allocated at once (since the last `trim`), including a buffer grown in
+    /// place and shrunk again before its release: every page below it has been touched.
     high_water: usize = 0,
 
     pub fn init(reservation: usize) !Scratch {
@@ -25,7 +27,33 @@ pub const Scratch = struct {
 
     /// Allocator for one scan's working set. Freed all at once by `reset`.
     pub fn allocator(s: *Scratch) std.mem.Allocator {
-        return s.fba.allocator();
+        return .{ .ptr = s, .vtable = &vtable };
+    }
+
+    const Fba = std.heap.FixedBufferAllocator;
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *Scratch = @ptrCast(@alignCast(ctx));
+        const p = Fba.alloc(&s.fba, n, alignment, ra);
+        s.high_water = @max(s.high_water, s.fba.end_index);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const s: *Scratch = @ptrCast(@alignCast(ctx));
+        const ok = Fba.resize(&s.fba, buf, alignment, new_len, ra);
+        s.high_water = @max(s.high_water, s.fba.end_index);
+        return ok;
+    }
+
+    fn remap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return if (resize(ctx, buf, alignment, new_len, ra)) buf.ptr else null;
+    }
+
+    fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const s: *Scratch = @ptrCast(@alignCast(ctx));
+        Fba.free(&s.fba, buf, alignment, ra);
     }
 
     /// Forget every allocation from the last scan. O(1); keeps pages resident for the next one.
@@ -91,4 +119,17 @@ test "mark and release free a child's allocations in place" {
     try std.testing.expect(s.used() > m);
     s.release(m);
     try std.testing.expectEqual(m, s.used());
+}
+
+test "high_water counts a buffer grown in place and shrunk before its release" {
+    var s = try Scratch.init(1024 * 1024);
+    defer s.deinit();
+    const a = s.allocator();
+    const m = s.mark();
+    const buf = try a.alloc(u8, 4096);
+    try std.testing.expect(a.resize(buf, 64 * 1024));
+    try std.testing.expect(a.resize(buf.ptr[0 .. 64 * 1024], 100));
+    a.free(buf.ptr[0..100]);
+    s.release(m);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), s.high_water);
 }

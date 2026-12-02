@@ -64,9 +64,16 @@ pub fn isMail(head: []const u8) bool {
 
 pub fn walk(w: *Walker, src: Source) Error!void {
     const total = src.len() orelse return;
-    var starts: [max_messages]u64 = undefined;
-    const n = try mboxStarts(w, src, &starts);
-    if (n <= 1) return walkMessage(w, src);
+    var head: [5]u8 = undefined;
+    src.readAllAt(w.io, 0, &head) catch return walkMessage(w, src);
+    if (!std.mem.eql(u8, &head, "From ")) return walkMessage(w, src);
+    // 32 KiB of offsets: scratch, not the stack, which nests with the walk.
+    const starts = w.alloc(u64, max_messages) orelse return;
+    const n = try mboxStarts(w, src, starts);
+    if (n <= 1) {
+        w.free(starts);
+        return walkMessage(w, src);
+    }
     if (n == max_messages) w.limit(.files);
     for (0..n) |i| {
         const end = if (i + 1 < n) starts[i + 1] else total;
@@ -81,12 +88,10 @@ pub fn walk(w: *Walker, src: Source) Error!void {
 /// last message, whose raw bytes are still scanned.
 const max_messages = 4096;
 
-/// Offsets of the messages in an mbox file: 0, and every "From " line that follows a blank line.
+/// Offsets of the messages in an mbox file, which starts with "From ": 0, and every "From "
+/// line that follows a blank line.
 fn mboxStarts(w: *Walker, src: Source, out: []u64) Error!usize {
     const total = src.len().?;
-    var head: [5]u8 = undefined;
-    src.readAllAt(w.io, 0, &head) catch return 0;
-    if (!std.mem.eql(u8, &head, "From ")) return 0;
     out[0] = 0;
     var n: usize = 1;
     const buf = w.alloc(u8, container.block_len) orelse return n;

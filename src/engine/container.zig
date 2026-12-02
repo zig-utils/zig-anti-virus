@@ -36,9 +36,17 @@ pub const CdbHook = struct {
     /// The type the caller gave the top-level object, when it knows better than the format's
     /// own guess: an OOXML document is a ZIP that libclamav names CL_TYPE_OOXML_*.
     root_type: ?@import("../fmt/types.zig").ClType = null,
+    /// The type of the container being walked at `depth`, for a caller that walks nested
+    /// containers in one walker and types each one itself (a docx inside a zip is
+    /// CL_TYPE_OOXML_WORD at depth 1). Called with `root_type_ctx`. Null keeps `root_type`,
+    /// which answers only at depth 0.
+    root_type_at: ?*const fn (ctx: ?*const anyopaque, depth: u8) ?@import("../fmt/types.zig").ClType = null,
+    root_type_ctx: ?*const anyopaque = null,
 
+    /// The caller's type for the container being walked: `root_type_at` when it is set, else
     /// `root_type` while the walker is in the top-level object, else null.
     pub fn rootType(hook: *const CdbHook, w: *const Walker) ?@import("../fmt/types.zig").ClType {
+        if (hook.root_type_at) |at| return at(hook.root_type_ctx, w.tracker.depth);
         return if (w.tracker.depth == 0) hook.root_type else null;
     }
 
@@ -60,6 +68,11 @@ pub const CdbHook = struct {
 pub const block_len: usize = 64 * 1024;
 /// Random-access children up to this size are held in scratch; larger ones spill.
 pub const memory_child_max: u64 = 8 * 1024 * 1024;
+/// The first scratch buffer `materialize` takes for a stream of unknown size. It grows in place
+/// up to `memory_child_max`, so nested children hold what they need, not 8 MiB each.
+pub const materialize_first: u64 = 256 * 1024;
+/// The scan deadline is checked on the first feed of a scan, then once per this many bytes fed.
+pub const clock_every: u64 = 256 * 1024;
 pub const max_path_len = 1024;
 
 pub const Kind = enum(u8) {
@@ -164,6 +177,10 @@ pub const Walker = struct {
     path: PathStack = .{},
     halt: ?Halt = null,
     deadline: ?Io.Timestamp = null,
+    /// Bytes still to feed before the deadline is checked again (0: check on the next feed).
+    clock_left: u64 = 0,
+    /// Spill files `materialize` has created, over the walker's life (tests and diagnostics).
+    spills: u32 = 0,
 
     pub const Options = struct {
         /// How long a decoder waits for a big-window token before reporting the limit.
@@ -175,6 +192,15 @@ pub const Walker = struct {
         cdb: ?*const CdbHook = null,
         /// The database's file-type magics (unused until the clean-room rewrite lands).
         types: ?*const @import("../fmt/ftm.zig").Ftm = null,
+        /// The normalised forms fmt derives itself: the "text" stream of text, the "nocomment",
+        /// "notags" and "js" streams of HTML, and the "js" stream of an extracted script. A
+        /// caller that produces those forms itself turns them off. The script heuristics ride
+        /// on the same passes, so they go too. Extracted scripts (a VBA module, a PDF /JS value)
+        /// are objects, not forms, and are still walked.
+        derived_streams: bool = true,
+        /// Scratch bytes `materialize` leaves free for the rest of the walk: a stream child that
+        /// would take scratch below this spills to disk instead. 0 lets it take all of scratch.
+        scratch_floor: usize = 0,
     };
 
     /// Scan a top-level object. Limit events are reported as notices; error.Halted means the walk
@@ -182,6 +208,7 @@ pub const Walker = struct {
     pub fn scan(w: *Walker, src: Source, name: []const u8) Error!void {
         w.halt = null;
         w.path = .{};
+        w.clock_left = 0;
         if (w.tracker.limits.max_scan_time_ms != 0) {
             const now = Io.Clock.awake.now(w.io);
             w.deadline = now.addDuration(.fromMilliseconds(@intCast(@min(w.tracker.limits.max_scan_time_ms, std.math.maxInt(i64)))));
@@ -263,7 +290,7 @@ pub const Walker = struct {
     }
 
     /// Hand raw bytes of `obj` to the visitor, counting them against MaxScanSize and checking the
-    /// scan deadline.
+    /// scan deadline (on the first feed, then once per `clock_every` bytes).
     pub fn feed(w: *Walker, obj: *const Object, bytes: []const u8) Error!void {
         if (w.halt != null) return error.Halted;
         if (bytes.len == 0) return;
@@ -271,10 +298,16 @@ pub const Walker = struct {
             w.limit(.scan_size);
             return w.stop(.scan_size);
         };
-        if (w.deadline) |d| if (Io.Clock.awake.now(w.io).nanoseconds > d.nanoseconds) {
-            w.limit(.scan_time);
-            return w.stop(.scan_time);
-        };
+        if (w.deadline) |d| {
+            if (w.clock_left == 0) {
+                w.clock_left = clock_every;
+                if (Io.Clock.awake.now(w.io).nanoseconds > d.nanoseconds) {
+                    w.limit(.scan_time);
+                    return w.stop(.scan_time);
+                }
+            }
+            w.clock_left -|= bytes.len;
+        }
         w.visitor.vtable.data(w.visitor.ptr, obj, bytes) catch return w.stop(.stop);
     }
 
@@ -330,6 +363,12 @@ pub const Walker = struct {
         };
     }
 
+    /// Whether taking `n` more bytes of scratch leaves `Options.scratch_floor` free.
+    pub fn scratchRoom(w: *const Walker, n: usize) bool {
+        const left = w.scratch.region.len -| w.scratch.used();
+        return left >= n and left - n >= w.options.scratch_floor;
+    }
+
     /// Free the most recent allocation early (scratch is a bump allocator: only the last one is
     /// actually returned; everything else goes when the child finishes).
     pub fn free(w: *Walker, mem: anytype) void {
@@ -351,26 +390,36 @@ pub const Walker = struct {
     }
 
     /// Copy a stream child into memory or a spill file so its format can be parsed positionally.
+    /// Scratch holds it while it fits under `memory_child_max` and above `scratch_floor`: the
+    /// buffer starts at the size hint (`materialize_first` without one) and grows in place.
     /// Null means it exceeded MaxFileSize (reported) or could not be stored; the stream is then
     /// left partly consumed and the caller drains it.
     pub fn materialize(w: *Walker, r: *Io.Reader, size_hint: ?u64) Error!?Materialized {
         const max = w.tracker.limits.max_file_size;
         const mem_max = @min(w.options.memory_child_max, max);
-        const first = @min(mem_max, size_hint orelse mem_max);
-        var buf: []u8 = w.scratch.allocator().alloc(u8, @intCast(@max(first, 1))) catch &.{};
+        const first: usize = @intCast(@max(@min(mem_max, size_hint orelse materialize_first), 1));
+        var buf: []u8 = if (w.scratchRoom(first)) w.scratch.allocator().alloc(u8, first) catch &.{} else &.{};
         var len: usize = 0;
         while (true) {
             if (len == buf.len) {
                 if (buf.len >= mem_max) break;
+                // A child that fills its buffer exactly (an exact size hint) ends here: look for
+                // its end before growing, so seeing EOF never costs scratch or a spill.
+                if (buf.len != 0 and r.buffer.len != 0) {
+                    _ = r.peekByte() catch |e| switch (e) {
+                        error.EndOfStream => return .{ .source = .{ .memory = buf } },
+                        error.ReadFailed => return if (w.halt != null) error.Halted else .{ .source = .{ .memory = buf } },
+                    };
+                }
                 // Grow in place when the buffer is the last allocation, else switch to a spill.
                 const want: usize = @intCast(@min(mem_max, @max(buf.len * 2, block_len)));
-                if (buf.len != 0 and w.scratch.allocator().resize(buf, want)) {
+                if (buf.len != 0 and w.scratchRoom(want - buf.len) and w.scratch.allocator().resize(buf, want)) {
                     buf = buf.ptr[0..want];
                 } else break;
             }
             const n = readSome(r, buf[len..]) catch |e| switch (e) {
-                error.EndOfStream => return .{ .source = .{ .memory = buf[0..len] } },
-                error.ReadFailed => return if (w.halt != null) error.Halted else .{ .source = .{ .memory = buf[0..len] } },
+                error.EndOfStream => return .{ .source = .{ .memory = w.shrink(buf, len) } },
+                error.ReadFailed => return if (w.halt != null) error.Halted else .{ .source = .{ .memory = w.shrink(buf, len) } },
             };
             len += n;
         }
@@ -379,34 +428,66 @@ pub const Walker = struct {
             w.limit(.memory);
             return null;
         };
+        w.spills +|= 1;
         errdefer spill.close(w.io);
         spill.append(w.io, buf[0..len]) catch {
             w.limit(.memory);
             spill.close(w.io);
             return null;
         };
-        if (buf.len != 0) w.free(buf);
-        var block: [block_len]u8 = undefined;
+        // The copy block: the head of the scratch buffer when it is big enough (the rest goes
+        // back), else as much of scratch as is left once the buffer is freed, else a small block
+        // on the stack. Copying is transient, so the floor does not apply and the block goes back
+        // before the child is walked.
+        const block: []u8 = if (buf.len >= block_len) w.shrink(buf, block_len) else blk: {
+            if (buf.len != 0) w.free(buf);
+            const left = w.scratch.region.len -| w.scratch.used();
+            if (left < spill_block_min) break :blk &.{};
+            break :blk w.scratch.allocator().alloc(u8, @min(left, block_len)) catch &.{};
+        };
+        defer if (block.len != 0) w.free(block);
+        const copied = if (block.len != 0) try w.spillRest(r, &spill, block) else try w.spillRestSmall(r, &spill);
+        if (!copied) {
+            spill.close(w.io);
+            return null;
+        }
+        return .{ .source = spill.source(), .spill = spill };
+    }
+
+    /// The copy block `materialize` takes from the stack when scratch is exhausted.
+    const spill_block_min = 4096;
+
+    noinline fn spillRestSmall(w: *Walker, r: *Io.Reader, spill: *Spill) Error!bool {
+        var block: [spill_block_min]u8 = undefined;
+        return w.spillRest(r, spill, &block);
+    }
+
+    /// Copy the rest of `r` to `spill` through `block`. False means it was refused (reported).
+    fn spillRest(w: *Walker, r: *Io.Reader, spill: *Spill, block: []u8) Error!bool {
+        const max = w.tracker.limits.max_file_size;
         while (true) {
-            const n = readSome(r, &block) catch |e| switch (e) {
-                error.EndOfStream => break,
+            const n = readSome(r, block) catch |e| switch (e) {
+                error.EndOfStream => return true,
                 error.ReadFailed => {
                     if (w.halt != null) return error.Halted;
-                    break;
+                    return true;
                 },
             };
             if (spill.len + n > max) {
                 w.limit(.file_size);
-                spill.close(w.io);
-                return null;
+                return false;
             }
             spill.append(w.io, block[0..n]) catch {
                 w.limit(.memory);
-                spill.close(w.io);
-                return null;
+                return false;
             };
         }
-        return .{ .source = spill.source(), .spill = spill };
+    }
+
+    /// `buf[0..len]`, returning the rest to scratch when `buf` is the last allocation.
+    fn shrink(w: *Walker, buf: []u8, len: usize) []u8 {
+        if (len < buf.len) _ = w.scratch.allocator().resize(buf, len);
+        return buf[0..len];
     }
 
     pub const Materialized = struct {
@@ -1030,6 +1111,192 @@ test "stream children needing random access go to scratch or a spill file" {
         try std.testing.expectEqual(Format.zip, rig.rec.find("p.rle/rle").?.format);
         try std.testing.expectEqual(@as(usize, 0), rig.rec.notices.items.len);
     }
+}
+
+test "a stream of unknown size starts small in scratch; a scratch floor spills it, scanned the same" {
+    const gpa = std.testing.allocator;
+    // RLE output that is a NEST: one member "z" of 300 KiB of 'Z', so the buffer grows once.
+    var runs: std.ArrayList(struct { u16, u8 }) = .empty;
+    defer runs.deinit(gpa);
+    for ("NEST\x01\x01z") |c| try runs.append(gpa, .{ 1, c });
+    const member_len: u32 = 300 * 1024;
+    var lb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &lb, member_len, .little);
+    for (lb) |c| try runs.append(gpa, .{ 1, c });
+    var left: u32 = member_len;
+    while (left > 0) {
+        const n: u16 = @intCast(@min(left, 60000));
+        try runs.append(gpa, .{ n, 'Z' });
+        left -= n;
+    }
+    const packed_bytes = try rleBytes(gpa, runs.items);
+    defer gpa.free(packed_bytes);
+    var want: TestRig = undefined;
+    try want.init(.{ .max_ratio = 1_000_000 }, 64 << 20);
+    defer want.deinit();
+    try want.walker.scan(.{ .memory = packed_bytes }, "p.rle");
+    try std.testing.expectEqual(@as(u32, 0), want.walker.spills);
+    // The peak, counting the buffer before it shrinks to fit: 256 KiB grown once to 512 KiB, plus
+    // the walk's own buffers. A memory_child_max first allocation would be 8 MiB.
+    try std.testing.expect(want.scratch.high_water < 1024 * 1024);
+    // A floor the first 256 KiB clears but the growth to 512 KiB does not (the walk holds 192 KiB
+    // of buffers before it), and one nothing clears.
+    for ([_]usize{ 31 * 1024 * 1024 + 512 * 1024, 32 * 1024 * 1024 }) |floor| {
+        var rig: TestRig = undefined;
+        try rig.init(.{ .max_ratio = 1_000_000 }, 64 << 20);
+        defer rig.deinit();
+        rig.walker.options.scratch_floor = floor;
+        try rig.walker.scan(.{ .memory = packed_bytes }, "p.rle");
+        try std.testing.expectEqual(@as(u32, 1), rig.walker.spills);
+        try std.testing.expectEqual(want.rec.objects.items.len, rig.rec.objects.items.len);
+        for (want.rec.objects.items, rig.rec.objects.items) |a, b| {
+            try std.testing.expectEqualStrings(a.path, b.path);
+            try std.testing.expectEqual(a.format, b.format);
+            try std.testing.expectEqual(a.bytes, b.bytes);
+            try std.testing.expectEqual(a.crc, b.crc);
+        }
+        try std.testing.expectEqual(@as(u64, member_len), rig.rec.find("p.rle/rle/z").?.bytes);
+        try std.testing.expectEqual(@as(usize, 0), rig.rec.notices.items.len);
+        try std.testing.expectEqual(@as(usize, 0), rig.scratch.used());
+    }
+    {
+        // A member smaller than materialize_first never grows, so only the floor check on the
+        // first allocation spills it.
+        const small_len: u32 = 100 * 1024;
+        var small: std.ArrayList(struct { u16, u8 }) = .empty;
+        defer small.deinit(gpa);
+        for ("NEST\x01\x01z") |c| try small.append(gpa, .{ 1, c });
+        std.mem.writeInt(u32, &lb, small_len, .little);
+        for (lb) |c| try small.append(gpa, .{ 1, c });
+        try small.append(gpa, .{ 50 * 1024, 'Z' });
+        try small.append(gpa, .{ 50 * 1024, 'Z' });
+        const small_bytes = try rleBytes(gpa, small.items);
+        defer gpa.free(small_bytes);
+        for ([_]usize{ 0, 32 * 1024 * 1024 }) |floor| {
+            var rig: TestRig = undefined;
+            try rig.init(.{ .max_ratio = 1_000_000 }, 64 << 20);
+            defer rig.deinit();
+            rig.walker.options.scratch_floor = floor;
+            try rig.walker.scan(.{ .memory = small_bytes }, "s.rle");
+            try std.testing.expectEqual(@as(u32, if (floor == 0) 0 else 1), rig.walker.spills);
+            try std.testing.expectEqual(@as(u64, small_len), rig.rec.find("s.rle/rle/z").?.bytes);
+            try std.testing.expectEqual(@as(usize, 0), rig.rec.notices.items.len);
+        }
+    }
+    {
+        // A spill still stops at MaxFileSize.
+        var rig: TestRig = undefined;
+        try rig.init(.{ .max_ratio = 1_000_000, .max_file_size = 200 * 1024 }, 64 << 20);
+        defer rig.deinit();
+        rig.walker.options.scratch_floor = 32 * 1024 * 1024;
+        try rig.walker.scan(.{ .memory = packed_bytes }, "p.rle");
+        try std.testing.expect(rig.rec.hasLimit(.file_size));
+        try std.testing.expect(rig.rec.find("p.rle/rle/z") == null);
+    }
+}
+
+test "materialize sees the end of an exactly hinted child without growing past the floor" {
+    const gpa = std.testing.allocator;
+    const data = try gpa.alloc(u8, 600 * 1024);
+    defer gpa.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 31);
+    var rig: TestRig = undefined;
+    try rig.init(.{}, 64 << 20);
+    defer rig.deinit();
+    const floor = 1024 * 1024;
+    rig.walker.options.scratch_floor = floor;
+    // Room for the child above the floor, not for the doubling a probe for EOF would take.
+    _ = try rig.scratch.allocator().alloc(u8, rig.scratch.region.len - (floor + 700 * 1024));
+    var r: Io.Reader = .fixed(data);
+    var mat = (try rig.walker.materialize(&r, data.len)) orelse return error.TestUnexpectedResult;
+    defer mat.deinit(rig.walker.io);
+    try std.testing.expectEqual(@as(u32, 0), rig.walker.spills);
+    try std.testing.expectEqualSlices(u8, data, mat.source.memory);
+}
+
+test "materialize near scratch exhaustion spills through what scratch has left, then gives it back" {
+    const gpa = std.testing.allocator;
+    const data = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 0x9e37);
+    const Case = struct { left: usize, hint: ?u64, floor: usize = 0 };
+    for ([_]Case{
+        // No buffer at all, and less than a copy block left.
+        .{ .left = 40 * 1024, .hint = null },
+        // A buffer under a copy block that cannot grow to see the rest.
+        .{ .left = 40 * 1024, .hint = 30 * 1024 },
+        // Nothing left: the block comes from the stack.
+        .{ .left = 0, .hint = null },
+        // A 256 KiB buffer the floor stops from growing: its head is the copy block.
+        .{ .left = 2 * 1024 * 1024, .hint = null, .floor = 1024 * 1024 + 512 * 1024 },
+    }) |c| {
+        var rig: TestRig = undefined;
+        try rig.init(.{}, 64 << 20);
+        defer rig.deinit();
+        rig.walker.options.scratch_floor = c.floor;
+        _ = try rig.scratch.allocator().alloc(u8, rig.scratch.region.len - c.left);
+        const before = rig.scratch.used();
+        var r: Io.Reader = .fixed(data);
+        var mat = (try rig.walker.materialize(&r, c.hint)) orelse return error.TestUnexpectedResult;
+        defer mat.deinit(rig.walker.io);
+        try std.testing.expect(mat.spill != null);
+        try std.testing.expect(!rig.tracker.raised.contains(.memory));
+        // The copy block is not held while the child is walked.
+        try std.testing.expectEqual(before, rig.scratch.used());
+        const got = try gpa.alloc(u8, data.len);
+        defer gpa.free(got);
+        try mat.source.readAllAt(rig.walker.io, 0, got);
+        try std.testing.expectEqualSlices(u8, data, got);
+    }
+}
+
+test "the scan deadline is checked on the first feed and then every 256 KiB" {
+    const Slow = struct {
+        io: Io,
+        calls: usize = 0,
+        slow_enter: bool = false,
+        fn visitor(s: *@This()) Visitor {
+            return .{ .ptr = s, .vtable = &.{ .enter = enter, .data = data, .leave = leave, .notice = notice } };
+        }
+        fn enter(ptr: *anyopaque, _: *const Object) error{Stop}!void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (s.slow_enter) s.spin();
+        }
+        fn data(ptr: *anyopaque, _: *const Object, _: []const u8) error{Stop}!void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.calls += 1;
+            // Each block takes longer than the whole deadline.
+            s.spin();
+        }
+        fn spin(s: *@This()) void {
+            const until = Io.Clock.awake.now(s.io).nanoseconds + 60 * std.time.ns_per_ms;
+            while (Io.Clock.awake.now(s.io).nanoseconds < until) {}
+        }
+        fn leave(_: *anyopaque, _: *const Object) void {}
+        fn notice(_: *anyopaque, _: Notice) void {}
+    };
+    const bytes = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes, 'x');
+    var rig: TestRig = undefined;
+    try rig.init(.{ .max_scan_time_ms = 50 }, 64 << 20);
+    defer rig.deinit();
+    var slow: Slow = .{ .io = std.testing.io };
+    rig.walker.visitor = slow.visitor();
+    try std.testing.expectError(error.Halted, rig.walker.scan(.{ .memory = bytes }, "slow"));
+    try std.testing.expectEqual(Halt.scan_time, rig.walker.halt.?);
+    try std.testing.expect(rig.tracker.raised.contains(.scan_time));
+    // Blocks 1 to 4 run (the clock is read at block 1, inside the deadline); block 5 reads it
+    // again and stops.
+    try std.testing.expectEqual(@as(usize, clock_every / block_len), slow.calls);
+    // The first scan stopped with a fresh 256 KiB left before the next clock read. A second scan
+    // on the same walker still reads the clock on its first feed: the deadline passes during
+    // `enter`, so no block is handed over.
+    slow.calls = 0;
+    slow.slow_enter = true;
+    try std.testing.expectError(error.Halted, rig.walker.scan(.{ .memory = bytes }, "slow"));
+    try std.testing.expectEqual(Halt.scan_time, rig.walker.halt.?);
+    try std.testing.expectEqual(@as(usize, 0), slow.calls);
 }
 
 test "big windows need a budget token; an exhausted budget costs no memory" {
