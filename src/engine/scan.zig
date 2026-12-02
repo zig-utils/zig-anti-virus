@@ -8,21 +8,29 @@
 //!   parent, a stream child materialised once (`Walker.materialize`, scratch or a spill file),
 //!   or a file range mapped read-only (`rt/vm.mapFile`; the SIGBUS guard for a file truncated
 //!   under the scan is a later stage). The pipeline installs its own `ParseFn`: per object it
-//!   types the whole view, hashes it, matches it, then walks its children with
-//!   `fmt/scan.walk`, so recursion goes through the same `Walker.child` the format parsers use.
-//! - Matching runs once the view is whole, on the worker's bodyscan scratch (the fused
-//!   per-sub-block loop is a later stage). An object's own passes end before its children
-//!   begin, and its view outlives them, so one matcher context per worker is enough.
+//!   types the whole view and plans its passes, feeds the view to the walker, finishes the
+//!   passes, then walks its children with `fmt/scan.walk`, so recursion goes through the same
+//!   `Walker.child` the format parsers use.
+//! - The raw pass is fused (`Raw`): each block the walker feeds steps the body scan over every
+//!   absolute 64 KiB sub-block it completes, then goes through the whole-file hashers and the
+//!   text and HTML normalisers, so the view is read once for all of them. `Walker.feed` stays
+//!   the one place MaxScanSize and the deadline are counted. The passes that need the whole
+//!   object (the body scan's end, the forms, a HandlerType re-scan) then run on the resident
+//!   view. What the matcher reports depends on the bytes alone, never on the block size.
+//! - An object's own passes end before its children begin, and its view outlives them, so one
+//!   matcher context per worker is enough (`busy` holds it to that in debug builds).
 //! - Results resolve in slot order, layerscan's: whole-file hash, PE section and import hashes,
 //!   the raw pass (with the HandlerType re-scan), the HTML forms, data URIs, the JavaScript
 //!   form and its text child, the text form, the GIF's HTML scan, then the children with `.cdb`
 //!   hits ahead of the member they name. The first non-clean slot wins, a limited one included.
-//!   Slots run in that order, so the first non-clean one met is final, and the walk stops there.
+//!   Slots resolve in that order, so the first non-clean one met is final, and the walk stops
+//!   there. A pass the fused loop ran ahead of a decided slot is dropped unfinished, and raises
+//!   no events.
 //! - Limits that libclamav does not turn into verdicts are events, never silent: a hash fed
 //!   other than the object's size, a type-magic budget that ran out, HTML input cut at
 //!   MaxHTMLNormalize, data URIs cut at MaxScanSize, a notags form over MaxHTMLNoTags, a capped
-//!   import table, scratch that could not hold a form, and children (data URIs and the
-//!   JavaScript file included) past `max_depth`.
+//!   import table, a form that could not be kept, and children (data URIs and the JavaScript
+//!   file included) past `max_depth`.
 //! - A root file that reads back shorter than its stat, or not at all, is `limited` by
 //!   `file_changed`: its bytes are never mapped past the end the read found.
 //!
@@ -43,10 +51,12 @@ const budget_mod = @import("budget.zig");
 const ftm = @import("../fmt/ftm.zig");
 const types = @import("../fmt/types.zig");
 const scan_fmt = @import("../fmt/scan.zig");
+const collect = @import("../fmt/collect.zig");
 const pe = @import("../fmt/pe.zig");
 const elf = @import("../fmt/elf.zig");
 const macho = @import("../fmt/macho.zig");
 const html_norm = @import("../fmt/html_norm.zig");
+const text_norm = @import("../fmt/text_norm.zig");
 const vm = @import("../match/verify_vm.zig");
 const logical = @import("../match/logical.zig");
 const regex_pool = @import("../match/regex_pool.zig");
@@ -61,6 +71,11 @@ const Error = container.Error;
 
 /// Scratch a stream child may not take from the rest of the scan: past this it spills.
 pub const scratch_floor: usize = 16 * 1024 * 1024;
+
+/// Scratch a normalised form starts with, at most: past what it starts with it spills, so
+/// forms of a page at MaxHTMLNormalize never need scratch the size of the page. A form that
+/// cannot spill grows in scratch instead, as it was kept before the fused loop.
+pub const form_reserve: usize = 1024 * 1024;
 
 /// How the next object `Walker.child` hands the pipeline is scanned.
 const Mode = enum {
@@ -101,13 +116,6 @@ fn Collector(comptime T: type) type {
             return c.buf[0..c.len];
         }
 
-        /// Start an empty collector at `n` items, when scratch has room for them: one that
-        /// never outgrows it leaves no moved-from buffers behind.
-        fn reserve(c: *Self, a: std.mem.Allocator, n: usize) void {
-            if (c.buf.len != 0) return;
-            c.buf = a.alloc(T, n) catch return;
-        }
-
         /// False when scratch cannot hold it (the caller notes `memory`). It grows to double
         /// its size, or to exactly what it needs when doubling does not fit.
         fn append(c: *Self, a: std.mem.Allocator, xs: []const T) bool {
@@ -134,14 +142,321 @@ fn Collector(comptime T: type) type {
     };
 }
 
-/// The four outputs of one HTML normalisation, collected in the page's frame.
+/// The bytes a form collector holds, as one slice: its scratch buffer, or its spill file
+/// mapped (into `map`, unmapped by the form's owner). Null when the spill cannot be read back.
+fn formBytes(p: *Pipeline, c: *const collect.Collector, map: *?rt_vm.Mapping) ?[]const u8 {
+    const sp = c.spill orelse return c.buf[0..c.len];
+    return p.fileView(sp.source().file, map, false) catch null;
+}
+
+/// One HTML normalisation and its four outputs, in the page's frame: the nocomment and notags
+/// forms and the JavaScript file in collectors that start in scratch and spill past it, and
+/// the data URI files back to back. It is fed a block at a time on the raw pass of a page (or
+/// of a GIF holding HTML), or a whole view at once for a HandlerType re-scan; both cut the
+/// input into the same chunks (html_norm.zig). What stops it is noted only when the forms are
+/// used, so a page a hash decided raises nothing here.
 const Forms = struct {
     p: *Pipeline,
     /// nocomment, notags, the JavaScript file.
-    out: [3]Collector(u8) = @splat(.{}),
+    out: [3]collect.Collector,
     /// Data URI files back to back, and where each ends.
-    durls: Collector(u8) = .{},
+    durls: collect.Collector,
     durl_ends: Collector(usize) = .{},
+    sinks: [3]FormSink,
+    /// Input offered so far, and whether it went past MaxHTMLNormalize. Both are counted after
+    /// the normalisation ended too, so a page longer than the limit is cut however it ended.
+    seen: u64 = 0,
+    cut: bool = false,
+    /// A sink ended the normalisation: nothing more is fed.
+    ended: bool = false,
+    /// Why it ended, noted when the forms are used.
+    events: std.EnumSet(limits.Event) = .empty,
+    /// Spilled outputs mapped for matching: the three forms, then the data URIs.
+    maps: [4]?rt_vm.Mapping = @splat(null),
+
+    /// Start normalising `len` bytes of input. `f` stays in place until `deinit`.
+    fn start(f: *Forms, p: *Pipeline, len: u64) void {
+        const lim = p.tracker.limits;
+        const w = &p.walker;
+        // Each output starts with room for about its input, up to `form_reserve`, when scratch
+        // has room for all four; past that it spills, or grows in scratch if it cannot. A notags form is kept to one byte over
+        // MaxHTMLNoTags, which is enough to know it is not matched.
+        const want: usize = @intCast(@min(@min(len, lim.max_html_normalize) + 4096, form_reserve));
+        const cap = if (w.scratchRoom(4 * want)) want else 0;
+        const opts: collect.Collector.Options = .{ .capacity = cap, .max = std.math.maxInt(u64), .quiet = true, .grow = true };
+        f.* = .{
+            .p = p,
+            .out = .{
+                .initOptions(w, opts),
+                .initOptions(w, .{ .capacity = cap, .max = lim.max_html_notags +| 1, .quiet = true, .grow = true }),
+                .initOptions(w, opts),
+            },
+            .durls = .initOptions(w, opts),
+            .sinks = .{ .{ .forms = f, .i = 0 }, .{ .forms = f, .i = 1 }, .{ .forms = f, .i = 2 } },
+        };
+        p.js.* = .{ .out = .{ .ctx = &f.sinks[2], .write = FormSink.write } };
+        p.html.* = .init(.{
+            .nocomment = .{ .ctx = &f.sinks[0], .write = FormSink.write },
+            .notags = .{ .ctx = &f.sinks[1], .write = FormSink.write },
+            .scripts = p.js.pieces(),
+            .data_uris = .{ .ctx = f, .begin = DurlSink.begin, .data = DurlSink.data, .end = DurlSink.end },
+        });
+    }
+
+    /// The next bytes of the input, up to MaxHTMLNormalize in all.
+    fn feed(f: *Forms, bytes: []const u8) void {
+        const room = f.p.tracker.limits.max_html_normalize -| f.seen;
+        f.seen +|= bytes.len;
+        if (bytes.len > room) f.cut = true;
+        if (f.ended) return;
+        const take = bytes[0..@intCast(@min(bytes.len, room))];
+        if (take.len == 0) return;
+        // A sink that stops it leaves the rest of the input unread, however it is fed.
+        f.p.html.feed(take) catch {
+            f.ended = true;
+        };
+    }
+
+    /// The end of the input. The normaliser is free for another page once this returns.
+    fn end(f: *Forms) void {
+        f.p.html.finish() catch {};
+    }
+
+    const Used = struct {
+        nocomment: []const u8 = &.{},
+        notags: []const u8 = &.{},
+        js: []const u8 = &.{},
+        durls: []const u8 = &.{},
+    };
+
+    /// The forms to match, with the limits that shaped them noted.
+    fn use(f: *Forms) Used {
+        const p = f.p;
+        if (f.cut) p.tracker.note(.html_normalize);
+        var it = f.events.iterator();
+        while (it.next()) |ev| p.tracker.note(ev);
+        var u: Used = .{ .nocomment = f.form(0), .js = f.form(2), .durls = f.form(3) };
+        // MaxHTMLNoTags: a notags form over the limit is not matched.
+        if (f.out[1].size() > p.tracker.limits.max_html_notags) p.tracker.note(.html_notags) else u.notags = f.form(1);
+        return u;
+    }
+
+    fn form(f: *Forms, i: usize) []const u8 {
+        const c = if (i == 3) &f.durls else &f.out[i];
+        return formBytes(f.p, c, &f.maps[i]) orelse {
+            f.p.tracker.note(.memory);
+            return &.{};
+        };
+    }
+
+    fn deinit(f: *Forms) void {
+        for (&f.out) |*c| c.deinit();
+        f.durls.deinit();
+        for (f.maps) |m| if (m) |mapping| rt_vm.unmapFile(mapping);
+    }
+};
+
+const FormSink = struct {
+    forms: *Forms,
+    i: usize,
+
+    fn write(ctx: *anyopaque, bytes: []const u8) error{Stop}!void {
+        const s: *FormSink = @ptrCast(@alignCast(ctx));
+        const c = &s.forms.out[s.i];
+        c.append(bytes);
+        // A notags form past its bound is only counted; one that cannot be stored ends it.
+        if (c.stopped == .memory) {
+            s.forms.events.insert(.memory);
+            return error.Stop;
+        }
+    }
+};
+
+const DurlSink = struct {
+    fn begin(_: *anyopaque) error{Stop}!void {}
+
+    fn data(ctx: *anyopaque, bytes: []const u8) error{Stop}!void {
+        const f: *Forms = @ptrCast(@alignCast(ctx));
+        if (f.durls.size() + bytes.len > f.p.tracker.limits.max_scan_size) {
+            // It ends the whole normalisation, every form after this point with it.
+            f.events.insert(.scan_size);
+            return error.Stop;
+        }
+        f.durls.append(bytes);
+        if (f.durls.stopped == .memory) {
+            f.events.insert(.memory);
+            return error.Stop;
+        }
+    }
+
+    fn end(ctx: *anyopaque) error{Stop}!void {
+        const f: *Forms = @ptrCast(@alignCast(ctx));
+        if (!f.durl_ends.append(f.p.scratch.allocator(), &.{@intCast(f.durls.size())})) {
+            f.events.insert(.memory);
+            return error.Stop;
+        }
+    }
+};
+
+/// The text normaliser for target 7, with clamscan's rounds on this host's page size.
+fn textNormalizer() text_norm.Normalizer {
+    return .{ .seams = .{ .pages = .{ .page = @intCast(std.heap.pageSize()) } } };
+}
+
+/// The text form (target 7) of an object, normalised a block at a time on its raw pass.
+const TextForm = struct {
+    norm: text_norm.Normalizer,
+    out: collect.Collector,
+    map: ?rt_vm.Mapping = null,
+
+    fn start(t: *TextForm, p: *Pipeline, len: usize) void {
+        // The form is never longer than its input.
+        const want = @min(len, form_reserve);
+        const cap = if (p.walker.scratchRoom(want)) want else 0;
+        t.* = .{ .norm = textNormalizer(), .out = .initOptions(&p.walker, .{ .capacity = cap, .max = std.math.maxInt(u64), .quiet = true, .grow = true }) };
+    }
+
+    fn feed(t: *TextForm, bytes: []const u8) void {
+        const c = &t.out;
+        // Straight into the scratch buffer while it has room, else through a block here.
+        if (c.spill == null and !c.full and c.buf.len - c.len >= bytes.len) {
+            c.len += t.norm.feed(bytes, c.buf[c.len..]);
+            return;
+        }
+        var block: [4096]u8 = undefined;
+        var rest = bytes;
+        while (rest.len != 0 and !c.full) {
+            const n = @min(rest.len, block.len);
+            c.append(block[0..t.norm.feed(rest[0..n], &block)]);
+            rest = rest[n..];
+        }
+    }
+
+    /// The form, or null with `memory` noted when it could not be kept.
+    fn form(t: *TextForm, p: *Pipeline) ?[]const u8 {
+        if (t.out.stopped == null) if (formBytes(p, &t.out, &t.map)) |bytes| return bytes;
+        p.tracker.note(.memory);
+        return null;
+    }
+
+    fn deinit(t: *TextForm) void {
+        t.out.deinit();
+        if (t.map) |m| rt_vm.unmapFile(m);
+    }
+};
+
+/// What an object's own passes are, decided on its whole view before its bytes are fed.
+const Plan = struct {
+    kind: enum {
+        /// Fed for the walker's accounting only: under `min_scan_size`, IGNORED, or a PE
+        /// overlay or resource holding no archive.
+        none,
+        /// A PE overlay or resource holding an archive: only its members are scanned.
+        slice,
+        /// An HTML page's JavaScript file (`Mode.js_text`).
+        js_text,
+        /// Typed, hashed and matched.
+        object,
+    },
+    type: types.ClType = .any,
+    /// The type magics ran out of verify budget: noted once the object has been fed.
+    ftm_exhausted: bool = false,
+    /// A GIF with an HTML magic in it: its raw pass feeds the HTML normaliser too.
+    html_in: bool = false,
+};
+
+/// The fused raw pass of one object: begun on the whole view before its bytes are fed, run on
+/// every block the walker feeds (`Pipeline.onData`), and finished by the object's passes. It
+/// lives in place on `parseObject`'s frame.
+const Raw = struct {
+    obj: *const container.Object,
+    view: []const u8,
+    /// The prefix of the view fed so far: blocks arrive in order.
+    fed: usize = 0,
+    hashes: ?hashscan.FileHashes = null,
+    /// The raw body pass is begun and not finished.
+    matching: bool = false,
+    session: bodyscan.Session = undefined,
+    budget: vm.Budget = .{},
+    text_on: bool = false,
+    text: TextForm = undefined,
+    html_on: bool = false,
+    html: Forms = undefined,
+
+    fn begin(r: *Raw, p: *Pipeline, plan: Plan) void {
+        const view = r.view;
+        const t = plan.type;
+        if (plan.kind == .object) r.hashes = hashscan.FileHashes.init(&p.engine.hashes, view.len);
+        const text = ftm.isText(t);
+        // HTML is never matched raw.
+        if (t != .html) {
+            const target: u8 = if (text) 0 else layerscan.targetOf(t);
+            const info: vm.FileInfo = if (text) .{ .size = view.len } else layerscan.objectInfo(p.io, p.exe, t, view);
+            const file: bodyscan.File = .{ .info = info, .target = target, .container = p.frames[p.tracker.depth].container };
+            p.beginPass();
+            r.session.begin(&p.engine.body, view, file, &r.budget, &p.tracker, &p.state, .auto, null, p.body_scratch);
+            r.matching = true;
+        }
+        if (text) {
+            r.text_on = true;
+            r.text.start(p, view.len);
+        }
+        if (t == .html or plan.html_in) {
+            r.html_on = true;
+            r.html.start(p, view.len);
+        }
+    }
+
+    /// One block the walker fed: the body scan over every absolute sub-block it completes,
+    /// then the hashers and the normalisers over the same bytes.
+    fn data(r: *Raw, p: *Pipeline, bytes: []const u8) void {
+        std.debug.assert(bytes.ptr == r.view.ptr + r.fed);
+        r.fed += bytes.len;
+        // The matcher is this object's own pass, or idle.
+        std.debug.assert(p.busy == r.matching);
+        if (r.matching) r.session.step(r.fed);
+        if (r.hashes) |*h| h.update(bytes);
+        if (r.text_on) r.text.feed(bytes);
+        if (r.html_on) r.html.feed(bytes);
+    }
+
+    /// The view has all been fed.
+    fn endFeed(r: *Raw) void {
+        std.debug.assert(r.fed == r.view.len);
+        if (r.html_on) r.html.end();
+    }
+
+    /// The body pass's verdict, its session finished.
+    fn finish(r: *Raw, p: *Pipeline) anyerror!bodyscan.Verdict {
+        std.debug.assert(r.matching);
+        defer {
+            r.matching = false;
+            p.endPass();
+        }
+        return r.session.finish();
+    }
+
+    /// A body pass not finished (a hash decided the object, or the feed stopped) is dropped
+    /// as it is: `finish` notes the limits, so nothing it ran into is noted.
+    fn deinit(r: *Raw, p: *Pipeline) void {
+        if (r.matching) {
+            r.matching = false;
+            p.endPass();
+        }
+        if (r.text_on) r.text.deinit();
+        if (r.html_on) r.html.deinit();
+    }
+};
+
+/// Counters for the single-matcher invariant, per root, read by tests. That no walk of
+/// children begins while a body pass runs is asserted where it begins (`children`).
+pub const Probe = struct {
+    /// Blocks the walker fed, of any object or derived stream.
+    feeds: u64 = 0,
+    /// Those fed while a body pass ran: only the fused loop's, to the object it is matching.
+    busy_feeds: u64 = 0,
+    /// Walks of an object's children.
+    walks: u64 = 0,
 };
 
 /// An extracted script fed as a derived stream (an OLE2 VBA module), collected while it is fed
@@ -177,8 +492,15 @@ pub const Pipeline = struct {
     /// walker's default on a shared `budget` and not at all on a root's own pool, where only
     /// the scan's own ancestors hold tokens and none can be given back while it waits.
     budget_wait_ms: ?u32 = null,
-    /// Where large stream children spill.
+    /// Where large stream children and forms spill.
     spill_dir: Io.Dir,
+    /// Match, hash and normalise each object's raw bytes as they are fed. False does it all
+    /// once the view has been fed, as the pipeline did before the fused loop: the reference
+    /// the fused loop is tested against, which gives the same `Result` byte for byte.
+    fused: bool = true,
+    /// The block size views are fed to the walker in. Results do not depend on it; tests vary
+    /// it to show that.
+    feed_block: usize = container.block_len,
     scratch: scratch_mod.Scratch,
     /// The end of the fixed region: every scan starts here.
     base: usize = 0,
@@ -204,6 +526,12 @@ pub const Pipeline = struct {
     /// Meter trips (file size, ratio, total output) reported so far: a stream child that
     /// raised one while it was materialised is a prefix.
     meter_trips: u32 = 0,
+    /// The raw pass of the object being fed.
+    raw: ?*Raw = null,
+    /// A body pass is running: the bodyscan scratch and the logical state are in use. At most
+    /// one runs at a time, and never while children are walked (asserted in debug builds).
+    busy: bool = false,
+    probe: Probe = .{},
     settled: bool = false,
     result: Result = .{},
 
@@ -267,12 +595,15 @@ pub const Pipeline = struct {
     }
 
     fn beginRoot(p: *Pipeline) void {
+        std.debug.assert(!p.busy);
         p.scratch.release(p.base);
         p.tracker = .init(p.limits);
         p.own_budget = .init(budget_mod.default_capacity);
         p.next = .object;
         p.script = .{};
         p.meter_trips = 0;
+        p.raw = null;
+        p.probe = .{};
         p.settled = false;
         p.result = .{};
         const e = p.engine;
@@ -408,21 +739,34 @@ pub const Pipeline = struct {
             .stream => unreachable,
         };
         frame.size = view.len;
-
-        // The walker accounts for every byte (MaxScanSize, the deadline) as it is fed.
         try w.begin(obj);
-        try w.feedSource(obj, .{ .memory = view });
-        if (view.len < limits.min_scan_size) return;
-        switch (mode) {
-            .js_text => return p.scanAs(obj, view, .text_ascii, false),
-            .object => {},
+        const plan = p.planObject(obj, view, mode);
+        if (!p.fused or plan.kind == .none or plan.kind == .slice) {
+            try p.feedView(obj, view);
+            return p.passes(obj, view, plan, null);
         }
-        // A PE overlay or resource contributes only the members of an archive it holds.
-        if (d > 0 and p.frames[d - 1].child_type == .msexe and obj.kind == .slice) {
-            const t = layerscan.embeddedArchiveType(p.engine, view) orelse return;
-            return p.children(obj, view, t);
+        // The raw pass runs as the view is fed: the walker accounts for every byte
+        // (MaxScanSize, the deadline) and hands each block to `onData`.
+        var raw: Raw = .{ .obj = obj, .view = view };
+        defer raw.deinit(p);
+        raw.begin(p, plan);
+        p.raw = &raw;
+        const fed = p.feedView(obj, view);
+        p.raw = null;
+        try fed;
+        raw.endFeed();
+        return p.passes(obj, view, plan, &raw);
+    }
+
+    /// Feed `view` to the walker in `feed_block` pieces.
+    fn feedView(p: *Pipeline, obj: *const container.Object, view: []const u8) Error!void {
+        const n = @max(p.feed_block, 1);
+        var rest = view;
+        while (rest.len != 0) {
+            const k = @min(rest.len, n);
+            try p.walker.feed(obj, rest[0..k]);
+            rest = rest[k..];
         }
-        return p.scanObject(obj, view);
     }
 
     /// A positional file range as a view: mapped, or read into scratch when mapping fails. A
@@ -450,80 +794,125 @@ pub const Pipeline = struct {
         return buf;
     }
 
-    fn scanObject(p: *Pipeline, obj: *container.Object, view: []const u8) Error!void {
-        const e = p.engine;
+    /// The object's passes, decided on its whole view: its type, and whether it is scanned at
+    /// all. Nothing here has side effects: what the typing ran into is noted by `passes`.
+    fn planObject(p: *Pipeline, obj: *const container.Object, view: []const u8, mode: Mode) Plan {
+        if (view.len < limits.min_scan_size) return .{ .kind = .none };
+        if (mode == .js_text) return .{ .kind = .js_text, .type = .text_ascii };
+        // A PE overlay or resource contributes only the members of an archive it holds.
+        const d = p.tracker.depth;
+        if (d > 0 and p.frames[d - 1].child_type == .msexe and obj.kind == .slice) {
+            const t = layerscan.embeddedArchiveType(p.engine, view) orelse return .{ .kind = .none };
+            return .{ .kind = .slice, .type = t };
+        }
         var budget: vm.Budget = .{};
-        const classification = e.classifyWith(view, &budget);
+        const t = layerscan.objectType(p.engine.classifyWith(view, &budget), view);
+        return .{
+            // An IGNORED object is not scanned at all, not even its whole-file hashes.
+            .kind = if (t == .ignored) .none else .object,
+            .type = t,
+            .ftm_exhausted = budget.exhausted,
+            .html_in = t == .gif and p.engine.htmlIn(view),
+        };
+    }
+
+    /// The object's passes once it has been fed, in slot order: with `raw` the fused loop has
+    /// run the raw pass's hashing, matching and normalising, and they are finished here;
+    /// without it they run now over the view.
+    fn passes(p: *Pipeline, obj: *container.Object, view: []const u8, pl: Plan, raw: ?*Raw) Error!void {
         // The type magics ran out of verify budget: typed on what they decided.
-        if (budget.exhausted) p.tracker.note(.verify_steps);
-        const t = layerscan.objectType(classification, view);
-        // An IGNORED object is not scanned at all, not even its whole-file hashes.
-        if (t == .ignored) return;
-        if (hashscan.FileHashes.init(&e.hashes, view.len)) |fh_init| {
+        if (pl.ftm_exhausted) p.tracker.note(.verify_steps);
+        switch (pl.kind) {
+            .none => return,
+            .slice => return p.children(obj, view, pl.type),
+            .js_text => return p.scanAs(obj, view, .text_ascii, false, raw),
+            .object => {},
+        }
+        const e = p.engine;
+        const t = pl.type;
+        const hashed: ?hashscan.Verdict = if (raw) |r|
+            (if (r.hashes) |*fh| fh.finish(&e.hashes) else null)
+        else if (hashscan.FileHashes.init(&e.hashes, view.len)) |fh_init| h: {
             var fh = fh_init;
             fh.update(view);
-            switch (fh.finish(&e.hashes)) {
-                .infected => |sig| return p.found(.{ .kind = .file_hash, .sig = sig, .start = 0, .end = view.len, .type = t }),
-                // An allowlisted file: nothing in it is reported.
-                .allowed => return,
-                .limited => |ev| p.tracker.note(ev),
-                .clean => {},
-            }
-        }
-        return p.scanAs(obj, view, t, true);
+            break :h fh.finish(&e.hashes);
+        } else null;
+        // The hash slot comes first: a body detection the fused loop already found waits.
+        if (hashed) |v| switch (v) {
+            .infected => |sig| return p.found(.{ .kind = .file_hash, .sig = sig, .start = 0, .end = view.len, .type = t }),
+            // An allowlisted file: nothing in it is reported.
+            .allowed => return,
+            .limited => |ev| p.tracker.note(ev),
+            .clean => {},
+        };
+        return p.scanAs(obj, view, t, true, raw);
     }
 
     /// Match `view` as an object of type `t`, then its children. `rescan` allows one
-    /// HandlerType re-scan, which replaces this type's children with the handler's.
-    fn scanAs(p: *Pipeline, obj: *container.Object, view: []const u8, t: types.ClType, rescan: bool) Error!void {
+    /// HandlerType re-scan, which replaces this type's children with the handler's. `raw` is
+    /// the fused raw pass, for the first type only: a re-scan runs over the resident view.
+    fn scanAs(p: *Pipeline, obj: *container.Object, view: []const u8, t: types.ClType, rescan: bool, raw: ?*Raw) Error!void {
         var handler: ?types.ClType = null;
-        try p.matchAs(view, t, &handler);
-        if (handler) |h| if (rescan) return p.scanAs(obj, view, h, false);
+        try p.matchAs(view, t, &handler, raw);
+        if (handler) |h| if (rescan) return p.scanAs(obj, view, h, false, null);
         // A GIF with an HTML magic anywhere in it is scanned as HTML too, after its raw match.
-        if (t == .gif and p.engine.htmlIn(view)) try p.scanAs(obj, view, .html, rescan);
+        if (t == .gif and if (raw) |r| r.html_on else p.engine.htmlIn(view)) try p.scanAs(obj, view, .html, rescan, raw);
         return p.children(obj, view, t);
     }
 
-    fn matchAs(p: *Pipeline, view: []const u8, t: types.ClType, handler: *?types.ClType) Error!void {
+    fn matchAs(p: *Pipeline, view: []const u8, t: types.ClType, handler: *?types.ClType, raw: ?*Raw) Error!void {
         const w = &p.walker;
         const d = p.tracker.depth;
         if (t == .html) {
             // Never matched raw: its forms with target 3, its data URIs as children, its
-            // JavaScript file with target 3 and as a text child. The forms go back to scratch
-            // when they have been matched, before the object's siblings or a second pass.
+            // JavaScript file with target 3 and as a text child. Forms made here go back to
+            // scratch when they have been matched, before the object's siblings or a second
+            // pass; the fused loop's live in the object's frame.
             const forms_mark = p.scratch.mark();
             defer p.scratch.release(forms_mark);
-            var forms: Forms = .{ .p = p };
-            p.normalizeHtml(view, &forms);
-            try p.body(forms.out[0].items(), 3, .{ .size = forms.out[0].len }, t, handler, .html_nocomment);
-            try p.body(forms.out[1].items(), 3, .{ .size = forms.out[1].len }, t, handler, .html_notags);
+            var own: Forms = undefined;
+            const forms: *Forms = if (raw != null and raw.?.html_on) &raw.?.html else f: {
+                own.start(p, view.len);
+                own.feed(view);
+                own.end();
+                break :f &own;
+            };
+            defer if (forms == &own) own.deinit();
+            const u = forms.use();
+            try p.body(u.nocomment, 3, .{ .size = u.nocomment.len }, t, handler, .html_nocomment);
+            try p.body(u.notags, 3, .{ .size = u.notags.len }, t, handler, .html_notags);
+            const ends = forms.durl_ends.items();
             // Children past the depth are not scanned: say so rather than pass them as clean.
-            if (d >= layerscan.max_depth and (forms.durl_ends.len > 0 or forms.out[2].len > 0)) p.tracker.note(.recursion);
-            if (d < layerscan.max_depth and forms.durl_ends.len > 0) {
+            if (d >= layerscan.max_depth and (ends.len > 0 or u.js.len > 0)) p.tracker.note(.recursion);
+            if (d < layerscan.max_depth and ends.len > 0) {
                 p.frames[d].child_type = .html;
-                const all = forms.durls.items();
                 var start: usize = 0;
-                for (forms.durl_ends.items(), 0..) |end, i| {
+                for (ends, 0..) |end, i| {
                     var name_buf: [32]u8 = undefined;
                     const name = std.fmt.bufPrint(&name_buf, "data/{d}", .{i}) catch unreachable;
-                    try w.child(name, .{ .memory = all[start..end] }, .member);
+                    // A data URI file the forms could not keep whole is not there to scan.
+                    if (end > u.durls.len) break;
+                    try w.child(name, .{ .memory = u.durls[start..end] }, .member);
                     start = end;
                 }
             }
-            const js = forms.out[2].items();
-            if (js.len > 0) {
-                try p.body(js, 3, .{ .size = js.len }, t, handler, .html_js);
+            if (u.js.len > 0) {
+                try p.body(u.js, 3, .{ .size = u.js.len }, t, handler, .html_js);
                 if (d < layerscan.max_depth) {
                     p.frames[d].child_type = .html;
                     p.next = .js_text;
                     defer p.next = .object;
-                    try w.child("javascript", .{ .memory = js }, .script);
+                    try w.child("javascript", .{ .memory = u.js }, .script);
                 }
             }
             return;
         }
         if (ftm.isText(t)) {
-            try p.body(view, 0, .{ .size = view.len }, t, handler, .raw);
+            try p.rawBody(view, 0, .{ .size = view.len }, t, handler, raw);
+            if (raw) |r| if (r.text_on) {
+                const form = r.text.form(p) orelse return;
+                return p.body(form, 7, .{ .size = form.len }, t, handler, .text_norm);
+            };
             const a = p.scratch.allocator();
             // The form is the last allocation when it has been matched, so it goes back then.
             const out = a.alloc(u8, view.len) catch {
@@ -534,10 +923,22 @@ pub const Pipeline = struct {
             const n = layerscan.normalizeTextInto(view, out);
             return p.body(out[0..n], 7, .{ .size = n }, t, handler, .text_norm);
         }
+        if (raw) |r| if (r.matching) {
+            // The fused loop parsed the executable's headers before the feed.
+            if (t == .msexe) try p.peHashes(view, t);
+            return p.rawBody(view, 0, .{ .size = view.len }, t, handler, r);
+        };
         const target = layerscan.targetOf(t);
         const info = layerscan.objectInfo(p.io, p.exe, t, view);
         if (t == .msexe) try p.peHashes(view, t);
         return p.body(view, target, info, t, handler, .raw);
+    }
+
+    /// The raw body pass: the fused loop's, finished now, or one over the view.
+    fn rawBody(p: *Pipeline, view: []const u8, target: u8, info: vm.FileInfo, t: types.ClType, handler: *?types.ClType, raw: ?*Raw) Error!void {
+        const r = raw orelse return p.body(view, target, info, t, handler, .raw);
+        if (!r.matching) return p.body(view, target, info, t, handler, .raw);
+        return p.judge(r.finish(p), t, handler, .raw);
     }
 
     /// Section (.mdb/.msb) and import (.imp) hashes, for a PE whose headers libclamav reads.
@@ -572,16 +973,35 @@ pub const Pipeline = struct {
         return .{ .kind = .pe_import_hash, .start = 0, .end = 0 };
     }
 
-    /// The body stage over one form of the object. A HandlerType signature for another type
-    /// is recorded in `handler` instead of alerting.
+    /// The body stage over one form of the object, run now. A HandlerType signature for
+    /// another type is recorded in `handler` instead of alerting.
     fn body(p: *Pipeline, data: []const u8, target: u8, info: vm.FileInfo, t: types.ClType, handler: *?types.ClType, stream: result_mod.Stream) Error!void {
         if (data.len < limits.min_scan_size) return;
-        p.state.reset();
-        p.state.regex_scratch = if (p.regex) |*rs| rs else null;
         var budget: vm.Budget = .{};
         const file: bodyscan.File = .{ .info = info, .target = target, .container = p.frames[p.tracker.depth].container };
+        p.beginPass();
+        const v = bodyscan.scanBufferScratch(&p.engine.body, data, file, &budget, &p.tracker, &p.state, .auto, null, p.body_scratch);
+        p.endPass();
+        return p.judge(v, t, handler, stream);
+    }
+
+    /// Take the bodyscan scratch and a fresh logical state for one body pass.
+    fn beginPass(p: *Pipeline) void {
+        std.debug.assert(!p.busy);
+        p.busy = true;
+        p.state.reset();
+        p.state.regex_scratch = if (p.regex) |*rs| rs else null;
+    }
+
+    fn endPass(p: *Pipeline) void {
+        std.debug.assert(p.busy);
+        p.busy = false;
+    }
+
+    /// What a body pass's verdict means for the scan.
+    fn judge(p: *Pipeline, verdict: anyerror!bodyscan.Verdict, t: types.ClType, handler: *?types.ClType, stream: result_mod.Stream) Error!void {
         // The body stage returns no error today; one would be a limit here, never a clean.
-        const v = bodyscan.scanBufferScratch(&p.engine.body, data, file, &budget, &p.tracker, &p.state, .auto, null, p.body_scratch) catch {
+        const v = verdict catch {
             p.tracker.note(.logical_state);
             return p.limited(.logical_state, t, stream);
         };
@@ -606,84 +1026,6 @@ pub const Pipeline = struct {
     }
 
     // -------------------------------------------------------------------------------------------
-    // Normalised forms
-
-    const FormSink = struct {
-        forms: *Forms,
-        i: usize,
-
-        fn write(ctx: *anyopaque, bytes: []const u8) error{Stop}!void {
-            const f: *FormSink = @ptrCast(@alignCast(ctx));
-            const p = f.forms.p;
-            if (!f.forms.out[f.i].append(p.scratch.allocator(), bytes)) {
-                p.tracker.note(.memory);
-                return error.Stop;
-            }
-        }
-    };
-
-    const DurlSink = struct {
-        fn begin(_: *anyopaque) error{Stop}!void {}
-
-        fn data(ctx: *anyopaque, bytes: []const u8) error{Stop}!void {
-            const forms: *Forms = @ptrCast(@alignCast(ctx));
-            const p = forms.p;
-            if (forms.durls.len + bytes.len > p.tracker.limits.max_scan_size) {
-                // It ends the whole normalisation, every form after this point with it.
-                p.tracker.note(.scan_size);
-                return error.Stop;
-            }
-            if (!forms.durls.append(p.scratch.allocator(), bytes)) {
-                p.tracker.note(.memory);
-                return error.Stop;
-            }
-        }
-
-        fn end(ctx: *anyopaque) error{Stop}!void {
-            const forms: *Forms = @ptrCast(@alignCast(ctx));
-            const p = forms.p;
-            if (!forms.durl_ends.append(p.scratch.allocator(), &.{forms.durls.len})) {
-                p.tracker.note(.memory);
-                return error.Stop;
-            }
-        }
-    };
-
-    /// The nocomment and notags forms of an HTML object, its JavaScript file and its data URI
-    /// files, in one pass over at most MaxHTMLNormalize bytes. A form scratch cannot hold
-    /// stops the pass with `memory` noted, and what the forms hold by then is matched, as the
-    /// forms of input cut at MaxHTMLNormalize are.
-    fn normalizeHtml(p: *Pipeline, view: []const u8, forms: *Forms) void {
-        const max = p.tracker.limits.max_html_normalize;
-        const input = view[0..@intCast(@min(view.len, max))];
-        // The two forms are written in turns, so neither could grow in place: each starts at
-        // the input's size plus a flush, which they rarely pass, when scratch holds both.
-        const start = input.len + 4096;
-        const left = p.scratch.region.len -| p.scratch.used();
-        if (left / 2 >= start) {
-            const a = p.scratch.allocator();
-            forms.out[0].reserve(a, start);
-            forms.out[1].reserve(a, start);
-        }
-        var sinks: [3]FormSink = .{ .{ .forms = forms, .i = 0 }, .{ .forms = forms, .i = 1 }, .{ .forms = forms, .i = 2 } };
-        p.js.* = .{ .out = .{ .ctx = &sinks[2], .write = FormSink.write } };
-        p.html.* = .init(.{
-            .nocomment = .{ .ctx = &sinks[0], .write = FormSink.write },
-            .notags = .{ .ctx = &sinks[1], .write = FormSink.write },
-            .scripts = p.js.pieces(),
-            .data_uris = .{ .ctx = forms, .begin = DurlSink.begin, .data = DurlSink.data, .end = DurlSink.end },
-        });
-        if (view.len > max) p.tracker.note(.html_normalize);
-        p.html.feed(input) catch {};
-        p.html.finish() catch {};
-        // MaxHTMLNoTags: a notags form over the limit is not matched.
-        if (forms.out[1].len > p.tracker.limits.max_html_notags) {
-            forms.out[1].len = 0;
-            p.tracker.note(.html_notags);
-        }
-    }
-
-    // -------------------------------------------------------------------------------------------
     // Containers
 
     /// Walk `view`, typed `t`, one level down: each child comes back through `parseObject`.
@@ -695,6 +1037,9 @@ pub const Pipeline = struct {
             p.tracker.note(.recursion);
             return;
         }
+        // The object's own passes have all ended.
+        p.probe.walks += 1;
+        std.debug.assert(!p.busy);
         const frame = &p.frames[d];
         frame.child_type = t;
         frame.cdb_type = layerscan.cdbRootType(t);
@@ -718,8 +1063,7 @@ pub const Pipeline = struct {
     }
 
     // -------------------------------------------------------------------------------------------
-    // The visitor: the pipeline matches objects itself, so it only collects extracted scripts and
-    // reads notices.
+    // The visitor: the raw pass of the object being fed, extracted scripts, and notices.
 
     const visitor_vtable: container.Visitor.VTable = .{ .enter = onEnter, .data = onData, .leave = onLeave, .notice = onNotice };
 
@@ -737,6 +1081,13 @@ pub const Pipeline = struct {
 
     fn onData(ptr: *anyopaque, obj: *const container.Object, bytes: []const u8) error{Stop}!void {
         const p: *Pipeline = @ptrCast(@alignCast(ptr));
+        p.probe.feeds += 1;
+        if (p.busy) {
+            // A body pass runs only for the object the fused loop is feeding.
+            p.probe.busy_feeds += 1;
+            std.debug.assert(p.raw != null and p.raw.?.obj == obj);
+        }
+        if (p.raw) |r| if (r.obj == obj) return r.data(p, bytes);
         if (!p.script.active or !p.derived(obj)) return;
         if (!p.script.bytes.append(p.scratch.allocator(), bytes)) {
             p.tracker.note(.memory);
@@ -1969,4 +2320,475 @@ test "a collector that cannot double grows to exactly what it needs" {
     try testing.expect(c.append(a, chunk[0..1000]));
     try testing.expectEqual(@as(usize, 7000), c.len);
     try testing.expect(!c.append(a, &chunk));
+}
+
+// -----------------------------------------------------------------------------------------------
+// The fused loop against the seal-time reference
+
+/// The fused pipeline's result for `bytes` at each feed block size in `feeds`, against the
+/// seal-time reference's (`Pipeline.fused` off), byte for byte. False with the first
+/// difference printed.
+fn sameResults(fused: *Pipeline, seal: *Pipeline, bytes: []const u8, name: []const u8, feeds: []const usize) !bool {
+    const want = seal.scanSource(.{ .memory = bytes }, name);
+    for (feeds) |n| {
+        fused.feed_block = n;
+        const got = fused.scanSource(.{ .memory = bytes }, name);
+        if (std.mem.eql(u8, std.mem.asBytes(&want), std.mem.asBytes(&got))) continue;
+        std.debug.print("{s}, feed {d}: seal {t} {s} {d}..{d} events {x} at {s}; fused {t} {s} {d}..{d} events {x} at {s}\n", .{
+            name,       n,           want.verdict,    want.nameText(), want.offset,
+            want.end,   want.events, want.pathText(), got.verdict,     got.nameText(),
+            got.offset, got.end,     got.events,      got.pathText(),
+        });
+        return false;
+    }
+    return true;
+}
+
+const Sample = struct { name: []const u8, bytes: []const u8 };
+
+/// Seeded bytes no signature of the fused tests holds, with `marks` (offset, bytes) written over them.
+fn filler(a: std.mem.Allocator, len: usize, seed: u64, marks: []const struct { usize, []const u8 }) ![]u8 {
+    const out = try a.alloc(u8, len);
+    var prng = std.Random.DefaultPrng.init(seed);
+    prng.random().bytes(out);
+    const head = "ZAVMIX\x00\x01";
+    @memcpy(out[0..@min(len, head.len)], head[0..@min(len, head.len)]);
+    for (marks) |m| @memcpy(out[m[0]..][0..m[1].len], m[1]);
+    return out;
+}
+
+/// `len` bytes of words and spaces, with `marks` written over them.
+fn words(a: std.mem.Allocator, prefix: []const u8, len: usize, suffix: []const u8, marks: []const struct { usize, []const u8 }) ![]u8 {
+    const out = try a.alloc(u8, prefix.len + len + suffix.len);
+    @memcpy(out[0..prefix.len], prefix);
+    for (out[prefix.len..][0..len], 0..) |*b, i| b.* = if (i % 9 == 8) ' ' else if (i % 61 == 60) '\n' else 'a' + @as(u8, @intCast(i % 23));
+    @memcpy(out[prefix.len + len ..], suffix);
+    for (marks) |m| @memcpy(out[m[0]..][0..m[1].len], m[1]);
+    return out;
+}
+
+const fused_body = "ZAVFUSED";
+const fused_eicar_head = builtin_rules.eicar[0..24];
+
+/// Objects for the fused loop: sizes on both sides of the 64 KiB sub-blocks, and body,
+/// logical, PCRE and EICAR matches that start on, end on and straddle them, as files of their
+/// own, as text, HTML, a GIF holding HTML, and inside archives.
+fn fusedMix(a: std.mem.Allocator) ![]Sample {
+    var out: std.ArrayList(Sample) = .empty;
+    const sb = bodyscan.sub_block;
+    for ([_]usize{ 6, 100, 4096, sb - 1, sb, sb + 1, 2 * sb - 1, 2 * sb, 2 * sb + 1, 200_000 }, 0..) |len, i| {
+        try out.append(a, .{ .name = "plain.bin", .bytes = try filler(a, len, i, &.{}) });
+    }
+    for ([_]usize{ sb - 1, sb, 2 * sb - 1, sb - fused_body.len, 2 * sb - fused_body.len }, 0..) |at, i| {
+        try out.append(a, .{ .name = "body.bin", .bytes = try filler(a, 200_000, 100 + i, &.{.{ at, fused_body }}) });
+        try out.append(a, .{ .name = "eicar.bin", .bytes = try filler(a, 200_000, 200 + i, &.{.{ at, builtin_rules.eicar }}) });
+    }
+    // Logical: both subsigs, each across a boundary; one alone is clean.
+    try out.append(a, .{ .name = "ldb.bin", .bytes = try filler(a, 200_000, 300, &.{ .{ sb - 3, "ZAVLOGA" }, .{ 2 * sb - 2, "ZAVLOGB" } }) });
+    try out.append(a, .{ .name = "ldb-half.bin", .bytes = try filler(a, 200_000, 301, &.{.{ 2 * sb - 2, "ZAVLOGB" }}) });
+    // PCRE: the trigger before a boundary, the regex match over it.
+    try out.append(a, .{ .name = "pcre.bin", .bytes = try filler(a, 200_000, 302, &.{.{ sb - 5, "ZAVPCRE4242X" }}) });
+    try out.append(a, .{ .name = "eicar.com", .bytes = builtin_rules.eicar });
+    // Text: the target 7 form's match straddles a boundary in the raw bytes.
+    try out.append(a, .{ .name = "t.txt", .bytes = try words(a, "", 140_000, "\n", &.{.{ sb - 6, "ZAV TEXT\t\t\r\n PROBE" }}) });
+    try out.append(a, .{ .name = "clean.txt", .bytes = try words(a, "", 140_000, "\n", &.{}) });
+    // HTML: a probe past two sub-blocks, a script, and a data URI holding EICAR.
+    const html_tail = "<script>var zavjs = 1;</script><a href=\"data:application/octet-stream;base64," ++ eicar_b64 ++ "\">x</a> ZAVHTMLPROBE</body></html>";
+    try out.append(a, .{ .name = "p.html", .bytes = try words(a, "<html><body>", 140_000, html_tail, &.{}) });
+    try out.append(a, .{ .name = "durl.html", .bytes = try words(a, "<html><body>", 70_000, "<a href=\"data:application/octet-stream;base64," ++ eicar_b64 ++ "\">x</a></body></html>", &.{}) });
+    try out.append(a, .{ .name = "plain.html", .bytes = try words(a, "<html><body>", 140_000, "</body></html>", &.{.{ sb + 5, "<b>ZAVHTMLPROBE</b>" }}) });
+    // A GIF holding HTML past the first sub-block, matched raw and as HTML.
+    const gif_html = "<html><body>ZAVHTMLPROBE hi</body></html>";
+    const gif = try a.alloc(u8, 70_000 + gif_html.len);
+    @memset(gif, 0);
+    @memcpy(gif[0..6], "GIF89a");
+    @memcpy(gif[70_000..], gif_html);
+    try out.append(a, .{ .name = "x.gif", .bytes = gif });
+    // Archives: a zip of several of the above, a gzip, and three nested zips.
+    const zip = try storedZip(a, &.{ .{ "a.bin", out.items[10].bytes }, .{ "t.txt", out.items[24].bytes }, .{ "p.html", out.items[26].bytes } });
+    try out.append(a, .{ .name = "mix.zip", .bytes = zip });
+    try out.append(a, .{ .name = "b.bin.gz", .bytes = try gzipStored(a, out.items[16].bytes) });
+    try out.append(a, .{ .name = "n.zip", .bytes = try nestedZips(a, "e.bin", out.items[13].bytes, 3) });
+    try out.append(a, .{ .name = "eicar.zip", .bytes = try storedZip(a, &.{ .{ "clean.bin", out.items[0].bytes }, .{ "eicar.com", builtin_rules.eicar } }) });
+    return out.toOwnedSlice(a);
+}
+
+test "the fused loop gives the seal-time result byte for byte, at any feed block size" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mix = try fusedMix(a);
+    // A file hash for an object a body signature also matches, past its first sub-block.
+    const hashed = try filler(a, 140_000, 400, &.{.{ bodyscan.sub_block - 1, fused_body }});
+    var md5: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(hashed, &md5, .{});
+    const hdb = try std.fmt.allocPrint(a, "{s}:{d}:Test.Fused.Hash\n", .{ std.fmt.bytesToHex(md5, .lower), hashed.len });
+    const ndb = try std.fmt.allocPrint(a, "Test.Fused.Body:0:*:{x}\nTest.Fused.Eicar:0:*:{x}\nTest.Fused.Html:3:*:{x}\nTest.Fused.Text:7:*:{x}\n", .{ fused_body, fused_eicar_head, "zavhtmlprobe", "zav text probe" });
+    const ldb = "Test.Fused.Ldb;Engine:51-255,Target:0;0&1;5a41564c4f4741;5a41564c4f4742\n" ++
+        "Test.Fused.Pcre;Engine:81-255,Target:0;0&1;5a4156504352;0/ZAVPCRE[0-9]+X/\n";
+    const ftm_lines = "0:0:474946:GIF:CL_TYPE_ANY:CL_TYPE_GIF\n1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML\n";
+    const sets = [_][]const [2][]const u8{
+        &.{},
+        &.{ .{ "t.ndb", ndb }, .{ "t.ldb", ldb }, .{ "t.hdb", hdb } },
+        &.{ .{ "t.ndb", ndb }, .{ "t.ldb", ldb }, .{ "t.hdb", hdb }, .{ "t.ftm", ftm_lines } },
+    };
+    const lim: limits.Limits = .{ .max_scan_time_ms = 0 };
+    var compared: usize = 0;
+    var differences: usize = 0;
+    var found: usize = 0;
+    for (sets, 0..) |set, n| {
+        var name_buf: [16]u8 = undefined;
+        var engine = try testEngine(tmp.dir, try std.fmt.bufPrint(&name_buf, "f{d}.zavdb", .{n}), true, set);
+        defer engine.close(gpa);
+        const fused = try Pipeline.init(gpa, io, &engine);
+        defer fused.deinit();
+        const seal = try Pipeline.init(gpa, io, &engine);
+        defer seal.deinit();
+        for ([_]*Pipeline{ fused, seal }) |q| {
+            q.limits = lim;
+            q.spill_dir = tmp.dir;
+        }
+        seal.fused = false;
+        // The mix at every feed size, a byte at a time included; the fixtures at a few.
+        const all_feeds = [_]usize{ container.block_len, 1, 4093, std.math.maxInt(usize) };
+        for (mix) |s| {
+            compared += 1;
+            if (!try sameResults(fused, seal, s.bytes, s.name, &all_feeds)) differences += 1;
+            if (seal.scanSource(.{ .memory = s.bytes }, s.name).verdict == .found) found += 1;
+        }
+        compared += 1;
+        if (!try sameResults(fused, seal, hashed, "hashed.bin", &all_feeds)) differences += 1;
+        const feeds = [_]usize{ container.block_len, 4093, std.math.maxInt(usize) };
+        for (fixtures.archives) |x| {
+            compared += 1;
+            if (!try sameResults(fused, seal, x.bytes, x.name, &feeds)) differences += 1;
+        }
+        for (fixtures.exes) |x| {
+            compared += 1;
+            if (!try sameResults(fused, seal, x.bytes, x.name, &feeds)) differences += 1;
+        }
+        for (doc_fixtures.docs) |x| {
+            compared += 1;
+            if (!try sameResults(fused, seal, x.bytes, x.name, &feeds)) differences += 1;
+        }
+        inline for (.{ "gzip", "bzip2", "xz", "lzma", "zstd", "bomb", "lzfse" }) |group| {
+            for (@field(fixtures, group ++ "_vectors")) |v| {
+                compared += 1;
+                if (!try sameResults(fused, seal, v.compressed, group ++ ".bin", &feeds)) differences += 1;
+            }
+        }
+        if (n != 1) continue;
+        // The mix finds what it was built to, where it was put.
+        fused.feed_block = container.block_len;
+        const sb = bodyscan.sub_block;
+        for ([_]struct { usize, []const u8, result_mod.Kind, result_mod.Stream, ?u64 }{
+            .{ 10, "Test.Fused.Body", .body, .raw, sb - 1 },
+            .{ 11, "Test.Fused.Eicar", .body, .raw, sb - 1 },
+            .{ 12, "Test.Fused.Body", .body, .raw, sb },
+            .{ 14, "Test.Fused.Body", .body, .raw, 2 * sb - 1 },
+            .{ 20, "Test.Fused.Ldb", .logical, .raw, null },
+            .{ 22, "Test.Fused.Pcre", .logical, .raw, null },
+            .{ 23, builtin_rules.eicar_name, .file_hash, .raw, 0 },
+            .{ 24, "Test.Fused.Text", .body, .text_norm, null },
+            .{ 26, "Test.Fused.Html", .body, .html_nocomment, null },
+            .{ 27, builtin_rules.eicar_name, .file_hash, .raw, 0 },
+        }) |want| {
+            const r = fused.scanSource(.{ .memory = mix[want[0]].bytes }, mix[want[0]].name);
+            testing.expectEqualStrings(want[1], r.nameText()) catch |err| {
+                std.debug.print("mix {d} ({s}): {s}\n", .{ want[0], mix[want[0]].name, r.pathText() });
+                return err;
+            };
+            try testing.expectEqual(want[2], r.kind);
+            try testing.expectEqual(want[3], r.stream);
+            if (want[4]) |at| try testing.expectEqual(at, r.offset);
+        }
+        try testing.expect(fused.scanSource(.{ .memory = mix[21].bytes }, "ldb-half.bin").verdict == .clean);
+        const r = fused.scanSource(.{ .memory = hashed }, "hashed.bin");
+        try testing.expectEqualStrings("Test.Fused.Hash", r.nameText());
+    }
+    try testing.expect(compared > 3 * 150);
+    try testing.expect(found > 40);
+    try testing.expectEqual(@as(usize, 0), differences);
+}
+
+test "an HTML page at MaxHTMLNormalize is normalised whole, its forms spilled, the payload at its end found" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var engine = try testEngine(tmp.dir, "big.zavdb", false, &.{.{ "t.ndb", "Test.Html.Tail:3:*:7a617670726f6265\n" }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.spill_dir = tmp.dir;
+    // 40 MiB: its nocomment form alone is more than half the worker's scratch.
+    const size: usize = @intCast(p.limits.max_html_normalize);
+    try testing.expect(2 * size > scratch_mod.default_reservation);
+    const page = try gpa.alloc(u8, size);
+    defer gpa.free(page);
+    const head = "<html><body>";
+    const tail = " ZAVPROBE</body></html>";
+    @memcpy(page[0..head.len], head);
+    for (page[head.len .. size - tail.len], head.len..) |*b, i| b.* = if (i % 8 == 7) ' ' else 'w';
+    @memcpy(page[size - tail.len ..], tail);
+    const r = p.scanSource(.{ .memory = page }, "big.html");
+    try testing.expect(!r.hasEvent(.memory));
+    try testing.expect(!r.hasEvent(.html_normalize));
+    try testing.expectEqual(result_mod.Verdict.found, r.verdict);
+    try testing.expectEqualStrings("Test.Html.Tail", r.nameText());
+    try testing.expectEqual(result_mod.Stream.html_nocomment, r.stream);
+    // Its notags form is over MaxHTMLNoTags: kept to a byte past it, and not matched.
+    try testing.expect(r.hasEvent(.html_notags));
+    // A byte more, and the payload's last byte past the cut: not found, and said so.
+    const longer = try gpa.alloc(u8, size + 1);
+    defer gpa.free(longer);
+    @memcpy(longer[0..size], page);
+    @memset(longer[size - tail.len ..], ' ');
+    @memcpy(longer[size - 7 ..], "ZAVPROBE");
+    const cut = p.scanSource(.{ .memory = longer }, "big.html");
+    try testing.expectEqual(result_mod.Verdict.clean, cut.verdict);
+    try testing.expect(cut.hasEvent(.html_normalize));
+}
+
+test "the matcher runs for one object at a time, never while children are walked" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var engine = try testEngine(tmp.dir, "busy.zavdb", true, &.{.{ "t.ndb", "Test.Busy.Body:0:*:5a41564255535950524f4245\n" }});
+    defer engine.close(gpa);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Three levels of members over several sub-blocks each.
+    const inner = try filler(a, 3 * bodyscan.sub_block, 7, &.{});
+    const mid = try storedZip(a, &.{ .{ "a.bin", try filler(a, 200_000, 8, &.{}) }, .{ "inner.bin", inner } });
+    const outer = try storedZip(a, &.{ .{ "b.bin", try filler(a, 150_000, 9, &.{}) }, .{ "mid.zip", mid }, .{ "t.txt", try words(a, "", 100_000, "\n", &.{}) } });
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    const r = p.scanSource(.{ .memory = outer }, "o.zip");
+    try testing.expectEqual(result_mod.Verdict.clean, r.verdict);
+    // Set while each object's raw pass was fed, clear before each walk (asserted), clear at
+    // the end.
+    try testing.expect(p.probe.busy_feeds > 0);
+    try testing.expectEqual(@as(u64, 2), p.probe.walks);
+    try testing.expect(!p.busy);
+    // A detection ends the walk with the flag clear too.
+    const hit = try storedZip(a, &.{ .{ "b.bin", try filler(a, 150_000, 9, &.{}) }, .{ "p.bin", try filler(a, 150_000, 10, &.{.{ bodyscan.sub_block - 3, "ZAVBUSYPROBE" }}) } });
+    try testing.expectEqualStrings("Test.Busy.Body", p.scanSource(.{ .memory = hit }, "h.zip").nameText());
+    try testing.expect(!p.busy);
+    // The seal-time path runs its passes after the feed: never busy while a block is fed.
+    p.fused = false;
+    _ = p.scanSource(.{ .memory = outer }, "o.zip");
+    try testing.expect(p.probe.feeds > 0);
+    try testing.expectEqual(@as(u64, 0), p.probe.busy_feeds);
+    try testing.expectEqual(@as(u64, 2), p.probe.walks);
+    try testing.expect(!p.busy);
+}
+
+test "a file hash decides an object a body signature matched first, and the dropped pass raises nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The body signature's match is in the first sub-block, so the fused loop has it before
+    // the hash is known. Without it, a PCRE subsig that runs out of regex steps ends the body
+    // pass limited, were it finished: `pcre` is hashed too, and its pass is dropped unfinished.
+    const data = try filler(a, 3 * bodyscan.sub_block + 17, 11, &.{ .{ 100, fused_body }, .{ 200, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } });
+    const pcre = try filler(a, 2 * bodyscan.sub_block + 5, 12, &.{.{ 200, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }});
+    var md5: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(data, &md5, .{});
+    var md5_pcre: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(pcre, &md5_pcre, .{});
+    const hdb = try std.fmt.allocPrint(a, "{s}:{d}:Test.Fused.Hash\n{s}:{d}:Test.Fused.HashPcre\n", .{ std.fmt.bytesToHex(md5, .lower), data.len, std.fmt.bytesToHex(md5_pcre, .lower), pcre.len });
+    const ndb = try std.fmt.allocPrint(a, "Test.Fused.Body:0:*:{x}\n", .{fused_body});
+    const ldb = "Test.Pcre;Engine:81-255,Target:0;0&1;6161;0/[ab]*[ab]*[ab]*c/\n";
+    var engine = try testEngine(tmp.dir, "hb.zavdb", false, &.{ .{ "t.hdb", hdb }, .{ "t.ndb", ndb }, .{ "t.ldb", ldb } });
+    defer engine.close(gpa);
+    const fused = try Pipeline.init(gpa, io, &engine);
+    defer fused.deinit();
+    const seal = try Pipeline.init(gpa, io, &engine);
+    defer seal.deinit();
+    seal.fused = false;
+    for ([_]*Pipeline{ fused, seal }) |q| {
+        q.limits = .{ .max_scan_time_ms = 0 };
+        q.regex.?.setStepBudget(1);
+    }
+    const r = fused.scanSource(.{ .memory = data }, "h.bin");
+    try testing.expectEqual(result_mod.Kind.file_hash, r.kind);
+    try testing.expectEqualStrings("Test.Fused.Hash", r.nameText());
+    try testing.expectEqual(@as(u32, 0), r.events);
+    try testing.expect(try sameResults(fused, seal, data, "h.bin", &.{ container.block_len, 1000, std.math.maxInt(usize) }));
+    const hp = fused.scanSource(.{ .memory = pcre }, "p.bin");
+    try testing.expectEqualStrings("Test.Fused.HashPcre", hp.nameText());
+    try testing.expectEqual(@as(u32, 0), hp.events);
+    try testing.expect(try sameResults(fused, seal, pcre, "p.bin", &.{ container.block_len, 1000 }));
+    // Without the hash the body signature decides; a byte changed and neither does.
+    var other = try a.dupe(u8, data);
+    other[other.len - 1] ^= 1;
+    const body = fused.scanSource(.{ .memory = other }, "h.bin");
+    try testing.expectEqualStrings("Test.Fused.Body", body.nameText());
+    try testing.expectEqual(@as(u64, 100), body.offset);
+    try testing.expect(try sameResults(fused, seal, other, "h.bin", &.{ container.block_len, 1000 }));
+    @memset(other[100..][0..fused_body.len], 'q');
+    const limited_r = fused.scanSource(.{ .memory = other }, "h.bin");
+    try testing.expectEqual(result_mod.Verdict.limited, limited_r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .regex_steps), limited_r.limitEvent());
+    try testing.expect(try sameResults(fused, seal, other, "h.bin", &.{ container.block_len, 1000 }));
+}
+
+/// A directory no spill can be made in: deleted while open. Skips the test on a host that
+/// does not delete an open directory.
+fn goneDir(tmp: *std.testing.TmpDir) !Io.Dir {
+    const io = testing.io;
+    try tmp.dir.createDir(io, "gone", .default_dir);
+    const gone = try tmp.dir.openDir(io, "gone", .{});
+    errdefer gone.close(io);
+    tmp.dir.deleteDir(io, "gone") catch return error.SkipZigTest;
+    if (@import("source.zig").Spill.create(io, gone)) |created| {
+        var s = created;
+        s.close(io);
+        return error.SkipZigTest;
+    } else |_| {}
+    return gone;
+}
+
+test "a text or HTML form past form_reserve is spilled, or grown in scratch when it cannot spill, and matched whole" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ndb = try std.fmt.allocPrint(a, "Test.Fused.Html:3:*:{x}\nTest.Fused.Text:7:*:{x}\n", .{ "zavhtmlprobe", "zav text probe" });
+    var engine = try testEngine(tmp.dir, "big.zavdb", false, &.{.{ "t.ndb", ndb }});
+    defer engine.close(gpa);
+    const gone = try goneDir(&tmp);
+    defer gone.close(io);
+    const fused = try Pipeline.init(gpa, io, &engine);
+    defer fused.deinit();
+    const seal = try Pipeline.init(gpa, io, &engine);
+    defer seal.deinit();
+    seal.fused = false;
+    // Three times form_reserve, each payload well past it: text through the normaliser's
+    // block once the form is past its scratch, and an HTML page through its sinks.
+    const n = 3 * form_reserve;
+    const text = try words(a, "", n, "\n", &.{.{ n - 100, "ZAV TEXT\t\t\r\n PROBE" }});
+    const page = try words(a, "<html><body>", n, " ZAVHTMLPROBE</body></html>", &.{});
+    for ([_]Io.Dir{ tmp.dir, gone }) |dir| {
+        for ([_]*Pipeline{ fused, seal }) |q| {
+            q.limits = .{ .max_scan_time_ms = 0 };
+            q.spill_dir = dir;
+        }
+        for ([_]struct { []const u8, []const u8, []const u8, result_mod.Stream }{
+            .{ text, "t.txt", "Test.Fused.Text", .text_norm },
+            .{ page, "p.html", "Test.Fused.Html", .html_nocomment },
+        }) |c| {
+            fused.feed_block = container.block_len;
+            const r = fused.scanSource(.{ .memory = c[0] }, c[1]);
+            try testing.expectEqualStrings(c[2], r.nameText());
+            try testing.expectEqual(c[3], r.stream);
+            try testing.expectEqual(@as(u32, 0), r.events);
+            try testing.expect(try sameResults(fused, seal, c[0], c[1], &.{ container.block_len, 4093, std.math.maxInt(usize) }));
+        }
+    }
+}
+
+test "a page past MaxHTMLNormalize is cut, even when its normalisation ran out of memory first" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var engine = try testEngine(tmp.dir, "cut.zavdb", false, &.{.{ "t.ndb", "Test.Html.Probe:3:*:7a617670726f6265\n" }});
+    defer engine.close(gpa);
+    const gone = try goneDir(&tmp);
+    defer gone.close(io);
+    const fused = try Pipeline.init(gpa, io, &engine);
+    defer fused.deinit();
+    const seal = try Pipeline.init(gpa, io, &engine);
+    defer seal.deinit();
+    seal.fused = false;
+    // Each root has 192 KiB of scratch, and no spill can be made: the forms of a page past
+    // 256 KiB stop with `memory` long before its last block, the one past the limit.
+    const max: usize = 512 * 1024;
+    for ([_]*Pipeline{ fused, seal }) |q| {
+        q.limits = .{ .max_scan_time_ms = 0, .max_html_normalize = max };
+        q.spill_dir = gone;
+        _ = try q.scratch.allocator().alloc(u8, q.scratch.region.len - q.scratch.used() - 192 * 1024);
+        q.base = q.scratch.used();
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const page = try words(arena.allocator(), "<html><body>", max + 1000, " ZAVPROBE</body></html>", &.{});
+    fused.feed_block = container.block_len;
+    const r = fused.scanSource(.{ .memory = page }, "p.html");
+    try testing.expect(r.hasEvent(.memory));
+    try testing.expect(r.hasEvent(.html_normalize));
+    try testing.expect(try sameResults(fused, seal, page, "p.html", &.{ container.block_len, 4093, std.math.maxInt(usize) }));
+}
+
+test "an HTML page or a GIF decided before its forms are used raises nothing the forms ran into" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const page = try words(a, "<html><body>", 3000, "</body></html>", &.{});
+    var md5: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(page, &md5, .{});
+    const hdb = try std.fmt.allocPrint(a, "{s}:{d}:Test.Probe.Hash\n", .{ std.fmt.bytesToHex(md5, .lower), page.len });
+    const ndb = try std.fmt.allocPrint(a, "Test.Fused.Body:0:*:{x}\n", .{fused_body});
+    const ftm_lines = "0:0:474946:GIF:CL_TYPE_ANY:CL_TYPE_GIF\n1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML\n";
+    var engine = try testEngine(tmp.dir, "dec.zavdb", false, &.{ .{ "t.hdb", hdb }, .{ "t.ndb", ndb }, .{ "t.ftm", ftm_lines } });
+    defer engine.close(gpa);
+    // A GIF matched raw in its first sub-block, with HTML past it.
+    const gif_html = "<html><body>" ++ rep('w', 200) ++ "</body></html>";
+    const gif = try a.alloc(u8, 70_000 + gif_html.len);
+    @memset(gif, 0);
+    @memcpy(gif[0..6], "GIF89a");
+    @memcpy(gif[100..][0..fused_body.len], fused_body);
+    @memcpy(gif[70_000..], gif_html);
+    try testing.expect(engine.htmlIn(gif));
+    const fused = try Pipeline.init(gpa, io, &engine);
+    defer fused.deinit();
+    const seal = try Pipeline.init(gpa, io, &engine);
+    defer seal.deinit();
+    seal.fused = false;
+    // Both forms are cut and their notags forms over the limit, were they used.
+    for ([_]*Pipeline{ fused, seal }) |q| {
+        q.limits = .{ .max_scan_time_ms = 0, .max_html_normalize = 64, .max_html_notags = 16 };
+        q.spill_dir = tmp.dir;
+    }
+    const feeds = [_]usize{ container.block_len, 1000, std.math.maxInt(usize) };
+    fused.feed_block = container.block_len;
+    const hashed = fused.scanSource(.{ .memory = page }, "p.html");
+    try testing.expectEqualStrings("Test.Probe.Hash", hashed.nameText());
+    try testing.expectEqual(@as(u32, 0), hashed.events);
+    try testing.expect(try sameResults(fused, seal, page, "p.html", &feeds));
+    const raw = fused.scanSource(.{ .memory = gif }, "x.gif");
+    try testing.expectEqualStrings("Test.Fused.Body", raw.nameText());
+    try testing.expectEqual(@as(u32, 0), raw.events);
+    try testing.expect(try sameResults(fused, seal, gif, "x.gif", &feeds));
+    // Undecided, the same page and GIF have their forms used, and the limits noted.
+    const other = try a.dupe(u8, page);
+    other[20] = 'q';
+    fused.feed_block = container.block_len;
+    const used = fused.scanSource(.{ .memory = other }, "p.html");
+    try testing.expectEqual(result_mod.Verdict.clean, used.verdict);
+    try testing.expect(used.hasEvent(.html_normalize));
+    try testing.expect(try sameResults(fused, seal, other, "p.html", &feeds));
+    @memset(gif[100..][0..fused_body.len], 0);
+    fused.feed_block = container.block_len;
+    try testing.expect(fused.scanSource(.{ .memory = gif }, "x.gif").hasEvent(.html_normalize));
+    try testing.expect(try sameResults(fused, seal, gif, "x.gif", &feeds));
 }

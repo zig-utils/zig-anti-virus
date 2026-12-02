@@ -6,8 +6,13 @@
 //! release scratch around its own work while collecting), then to an unlinked spill file. Past
 //! MaxFileSize the rest is dropped and the file_size limit is reported once; what was collected
 //! is still scanned.
+//!
+//! The scan pipeline collects the normalised forms of an object (engine/scan.zig) the same way,
+//! with a bound of its own and quietly: what stopped a form is noted only if the form is used.
+//! A form is matched in place, so one that cannot spill grows in scratch instead.
 const std = @import("std");
 const container = @import("../engine/container.zig");
+const limits = @import("../engine/limits.zig");
 const source_mod = @import("../engine/source.zig");
 const Walker = container.Walker;
 const Source = source_mod.Source;
@@ -21,8 +26,30 @@ pub const Collector = struct {
     buf: []u8 = &.{},
     len: usize = 0,
     spill: ?Spill = null,
-    /// Bytes past MaxFileSize, or storage failed: the rest of this child is dropped.
+    /// Bytes past `max`, or storage failed: the rest of this child is dropped.
     full: bool = false,
+    /// The most bytes kept.
+    max: u64 = std.math.maxInt(u64),
+    /// Nothing is reported as it happens; `stopped` holds it for the caller.
+    quiet: bool = false,
+    /// When no spill can be made, grow in scratch instead.
+    grow: bool = false,
+    /// Why bytes were dropped: `file_size` past `max`, `memory` when storing failed.
+    stopped: ?limits.Event = null,
+
+    pub const Options = struct {
+        /// Scratch reserved now (at most memory_child_max and `max`); past it the bytes spill.
+        capacity: usize = default_capacity,
+        /// The most bytes kept; the rest is dropped. Null is MaxFileSize, a child's bound.
+        max: ?u64 = null,
+        /// Report nothing as it happens, for a caller that notes `stopped` only when it uses
+        /// what was collected.
+        quiet: bool = false,
+        /// When no spill can be made (an unwritable spill directory, a full disk), keep the
+        /// bytes in scratch, growing the buffer, as a caller that matches them in place would
+        /// have without a spill. Only a scratch that cannot grow then stops it.
+        grow: bool = false,
+    };
 
     /// Reserve `default_capacity` (at most memory_child_max) of scratch now.
     pub fn init(w: *Walker) Collector {
@@ -30,9 +57,14 @@ pub const Collector = struct {
     }
 
     pub fn initCapacity(w: *Walker, capacity: usize) Collector {
-        const cap: usize = @intCast(@min(capacity, w.options.memory_child_max, w.tracker.limits.max_file_size));
+        return initOptions(w, .{ .capacity = capacity });
+    }
+
+    pub fn initOptions(w: *Walker, o: Options) Collector {
+        const max = o.max orelse w.tracker.limits.max_file_size;
+        const cap: usize = @intCast(@min(o.capacity, w.options.memory_child_max, max));
         const buf: []u8 = w.scratch.allocator().alloc(u8, cap) catch &[_]u8{};
-        return .{ .w = w, .buf = buf };
+        return .{ .w = w, .buf = buf, .max = max, .quiet = o.quiet, .grow = o.grow };
     }
 
     /// Bytes collected so far.
@@ -43,22 +75,16 @@ pub const Collector = struct {
     pub fn append(c: *Collector, bytes: []const u8) void {
         if (c.full or bytes.len == 0) return;
         const w = c.w;
-        const max = w.tracker.limits.max_file_size;
         var take = bytes;
-        if (c.size() + take.len > max) {
-            take = take[0..@intCast(max -| c.size())];
+        if (c.size() + take.len > c.max) {
+            take = take[0..@intCast(c.max -| c.size())];
             c.full = true;
-            w.limit(.file_size);
+            c.stopped = .file_size;
+            if (!c.quiet) w.limit(.file_size);
         }
         if (c.spill == null and c.len + take.len > c.buf.len) {
-            // Past the reserved buffer: move to a spill file.
-            var s = Spill.create(w.io, w.spill_dir) catch return c.fail();
-            s.append(w.io, c.buf[0..c.len]) catch {
-                s.close(w.io);
-                return c.fail();
-            };
-            c.spill = s;
-            c.len = 0;
+            // Past the reserved buffer: move to a spill file, or grow when none can be made.
+            if (!c.spillOut() and !(c.grow and c.growTo(c.len + take.len))) return c.fail();
         }
         if (c.spill) |*s| {
             s.append(w.io, take) catch c.fail();
@@ -68,9 +94,42 @@ pub const Collector = struct {
         c.len += take.len;
     }
 
+    /// Move what is in the scratch buffer to a new spill file. False when it cannot be made.
+    fn spillOut(c: *Collector) bool {
+        const w = c.w;
+        var s = Spill.create(w.io, w.spill_dir) catch return false;
+        s.append(w.io, c.buf[0..c.len]) catch {
+            s.close(w.io);
+            return false;
+        };
+        c.spill = s;
+        c.len = 0;
+        return true;
+    }
+
+    /// Grow the scratch buffer to hold `need` bytes: in place while it is the last allocation,
+    /// else in a bigger one. It doubles, or takes exactly what it needs when doubling does not fit.
+    fn growTo(c: *Collector, need: usize) bool {
+        const a = c.w.scratch.allocator();
+        const double: usize = @intCast(@min(@max(need, 2 * c.buf.len, 4096), c.max));
+        for ([_]usize{ double, need }) |want| {
+            if (want < need) continue;
+            if (c.buf.len != 0 and a.resize(c.buf, want)) {
+                c.buf = c.buf.ptr[0..want];
+                return true;
+            }
+            const grown = a.alloc(u8, want) catch continue;
+            @memcpy(grown[0..c.len], c.buf[0..c.len]);
+            c.buf = grown;
+            return true;
+        }
+        return false;
+    }
+
     fn fail(c: *Collector) void {
         c.full = true;
-        c.w.limit(.memory);
+        c.stopped = .memory;
+        if (!c.quiet) c.w.limit(.memory);
     }
 
     pub fn source(c: *const Collector) Source {
@@ -89,6 +148,7 @@ pub const Collector = struct {
         c.spill = null;
         c.len = 0;
         c.full = false;
+        c.stopped = null;
     }
 
     pub fn deinit(c: *Collector) void {
@@ -120,4 +180,35 @@ test "collects in scratch, then spills, and stops at MaxFileSize" {
     c.append("abc");
     try std.testing.expectEqualStrings("abc", c.source().memory);
     rig.scratch.release(mark);
+}
+
+test "a quiet collector keeps its own bound and reports nothing" {
+    var rig: @import("scan.zig").TestRig = undefined;
+    try rig.init(.{});
+    defer rig.deinit();
+    const mark = rig.scratch.mark();
+    defer rig.scratch.release(mark);
+    var block: [1000]u8 = undefined;
+    for (&block, 0..) |*b, i| b.* = @truncate(i *% 7);
+    // Past its 4 KiB in scratch it spills, past 10,000 bytes it drops the rest.
+    var c: Collector = .initOptions(&rig.walker, .{ .capacity = 4096, .max = 10_000, .quiet = true });
+    defer c.deinit();
+    for (0..12) |_| c.append(&block);
+    try std.testing.expect(c.spill != null);
+    try std.testing.expect(c.full);
+    try std.testing.expectEqual(@as(?limits.Event, .file_size), c.stopped);
+    try std.testing.expectEqual(@as(u64, 10_000), c.size());
+    try std.testing.expect(!rig.rec.hasLimit(.file_size));
+    try std.testing.expect(!rig.tracker.raised.contains(.file_size));
+    var got: [1000]u8 = undefined;
+    try c.source().readAllAt(std.testing.io, 9_000, &got);
+    try std.testing.expectEqualSlices(u8, &block, &got);
+    c.reset();
+    try std.testing.expectEqual(@as(?limits.Event, null), c.stopped);
+    // Unbounded, it keeps everything it is given.
+    var u: Collector = .initOptions(&rig.walker, .{ .capacity = 0, .max = std.math.maxInt(u64), .quiet = true });
+    defer u.deinit();
+    for (0..300) |_| u.append(&block);
+    try std.testing.expectEqual(@as(u64, 300_000), u.size());
+    try std.testing.expect(!u.full);
 }
