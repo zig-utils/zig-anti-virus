@@ -13,8 +13,15 @@
 //! per position, and the positions it passes are collected without a branch. They are tested
 //! in one pass per batch, against the filters the gate names, without a branch on the names:
 //! a pass costs a few block tests on filters that sit in L1, not two mispredicted branches.
-//! Every filter of a partition shares one seed. A full ring (or the end of the data) returns
+//! Every filter of a partition shares one seed. A full ring (or the end of the range) returns
 //! to the caller for stage two.
+//!
+//! A call tests the positions from `start` up to `end`, a range of the data: a gram at a
+//! position near `end` reads past it, up to `data_len`, and a candidate's position is an index
+//! into the whole data, so a stride samples the same positions however the data is split into
+//! ranges. A vector step that starts below `end` finishes, so the position returned may pass
+//! `end` by less than a step; the caller resumes there, and consecutive ranges then test every
+//! position exactly once (bodyscan runs absolute 64 KiB ranges, P6.03).
 //!
 //! The sampled filter set is fixed per partition, so the loop is specialised at comptime for
 //! each combination of sampled strides present and for whether any stride-one filter exists.
@@ -63,12 +70,17 @@ pub const Args = extern struct {
     /// The stride-one gate (`gate_len` bytes), or undefined when no gated filter exists.
     gate: [*]const u8,
     data: [*]const u8,
+    /// Bytes grams may read.
     data_len: usize,
+    /// The first position tested.
     start: usize,
+    /// No step starts at or past this position (clamped to `data_len`).
+    end: usize,
     ring: *[ring_len]Candidate,
 };
 
-/// What a call returns: candidates written and where to resume.
+/// What a call returns: candidates written and where to resume (below `end` when the ring
+/// filled, else `end` or a little past it).
 pub const Result = extern struct { n: usize, next: usize };
 
 pub const Fn = *const fn (*const Args, *Result) callconv(.c) void;
@@ -113,7 +125,7 @@ pub fn runArgs(a: *const Args, out: *Result) callconv(.c) void {
     for (&blocks, a.blocks) |*b, x| b.* = x.ptr[0..x.len];
     const gate: []const u8 = if (cfg.gated) a.gate[0..gate_len] else &.{};
     const n, const next = switch (@as(u5, @bitCast(cfg))) {
-        inline else => |bits| loop(@bitCast(bits), a.seed, blocks, gate, a.idx, a.present, a.data[0..a.data_len], a.start, a.ring),
+        inline else => |bits| loop(@bitCast(bits), a.seed, blocks, gate, a.idx, a.present, a.data[0..a.data_len], a.start, @min(a.end, a.data_len), a.ring),
     };
     out.* = .{ .n = n, .next = next };
 }
@@ -128,7 +140,7 @@ inline fn testBlock(blocks: []const sbbf.Block, h: u32) bool {
 /// absent gated filters cost a test and never a branch.
 pub const no_blocks = [1]sbbf.Block{@splat(0)};
 
-fn loop(comptime cfg: Config, seed: u32, blocks: [kinds][]const sbbf.Block, gate: []const u8, idx: Idx, present: [kinds]bool, data: []const u8, start: usize, ring: *[ring_len]Candidate) struct { usize, usize } {
+fn loop(comptime cfg: Config, seed: u32, blocks: [kinds][]const sbbf.Block, gate: []const u8, idx: Idx, present: [kinds]bool, data: []const u8, start: usize, end: usize, ring: *[ring_len]Candidate) struct { usize, usize } {
     const width = comptime stepWidth(cfg);
     const s3_only = comptime cfg.s3 and !cfg.s8 and !cfg.s4 and !cfg.s2;
     const subs = width / lanes;
@@ -152,14 +164,14 @@ fn loop(comptime cfg: Config, seed: u32, blocks: [kinds][]const sbbf.Block, gate
     var n: usize = 0;
     var i = start;
     // An unaligned start (a resumed scalar run): one position at a time up to a step boundary.
-    while (i % width != 0 and i < data.len and n + kinds <= ring_len) : (i += 1) n = scalarAt(cfg, idx, present, seed, blocks, gate, data, i, ring, n);
+    while (i % width != 0 and i < end and n + kinds <= ring_len) : (i += 1) n = scalarAt(cfg, idx, present, seed, blocks, gate, data, i, ring, n);
     if (i % width == 0) {
         // Positions the gate passed, as offsets from `base`, tested once per batch.
         var passes: [pass_cap]u32 = undefined;
         while (true) {
             var np: usize = 0;
             const base = i;
-            while (i + width + lanes <= data.len and n + tests_per_step + gated * (np + width) <= ring_len and np + width <= pass_cap) : (i += width) {
+            while (i < end and i + width + lanes <= data.len and n + tests_per_step + gated * (np + width) <= ring_len and np + width <= pass_cap) : (i += width) {
                 // Stride 3 alone (what the compiler emits): the 16 grams of a 48-byte step in
                 // one 64-byte shuffle and one hash, rather than three of each.
                 if (comptime s3_only) {
@@ -218,13 +230,13 @@ fn loop(comptime cfg: Config, seed: u32, blocks: [kinds][]const sbbf.Block, gate
                     n += @intFromBool(flags & gate_q2 != 0) & @intFromBool(testBlock(blocks[k_q2], sbbf.hash(g & 0xffff, seed)));
                 }
             };
-            if (i + width + lanes > data.len) break;
+            if (i >= end or i + width + lanes > data.len) break;
             // The ring is nearly full: back to stage two.
             if (n + tests_per_step + gated * width > ring_len) return .{ n, i };
         }
     }
     // The last positions: one at a time.
-    while (i < data.len and n + kinds <= ring_len) : (i += 1) n = scalarAt(cfg, idx, present, seed, blocks, gate, data, i, ring, n);
+    while (i < end and n + kinds <= ring_len) : (i += 1) n = scalarAt(cfg, idx, present, seed, blocks, gate, data, i, ring, n);
     return .{ n, i };
 }
 

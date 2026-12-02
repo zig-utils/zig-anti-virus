@@ -564,7 +564,7 @@ fn Stage1Bench(comptime k: usize, comptime kern: *const zav.match.prefilter.Kern
             var pos: usize = 0;
             var n: usize = 0;
             while (pos < tier_data.len) {
-                const got, const next = zav.match.prefilter.stage1With(kern.run, &tier_parts[k], tier_data, pos, &tier_ring);
+                const got, const next = zav.match.prefilter.stage1With(kern.run, &tier_parts[k], tier_data, pos, tier_data.len, &tier_ring);
                 n += got;
                 pos = next;
             }

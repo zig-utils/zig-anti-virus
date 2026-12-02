@@ -230,6 +230,7 @@ const Sink = struct {
     }
 
     pub fn candidate(s: *Sink, prog_index: u32, anchor_start: usize) bool {
+        if (s.stats) |st| st.record(prog_index, anchor_start);
         const p = s.c.programs.get(prog_index);
         if (p.header.target != 0 and p.header.target != s.target) return true;
         const is_ldb = p.header.flags & prog.flag_ldb != 0;
@@ -481,9 +482,10 @@ const CompactMemo = struct {
     }
 };
 
-/// Per-worker memory for the prefiltered search (about 300 KiB): the candidate ring, the
+/// Per-worker memory for the prefiltered search (about 600 KiB): the candidate ring, the
 /// deferred pass's table and the verify memo caches. Workers allocate one from their scratch
-/// and pass it to `scanBufferScratch`; without one a smaller copy lives on the stack.
+/// and pass it to `scanBufferScratch` or `Session.begin`; without one a smaller copy lives on
+/// the stack of `scanSmall`.
 pub const Scratch = struct {
     pub const compact_slots = 1024;
     pub const memo_slots = 8;
@@ -494,15 +496,33 @@ pub const Scratch = struct {
     working: vm.Memo,
     memos: [memo_slots]vm.Memo,
     memo_progs: [memo_slots]u32,
+
+    fn buffers(sc: *Scratch) Buffers {
+        return .{ .ring = &sc.ring, .pending = &sc.pending, .compact = &sc.compact, .working = &sc.working, .memos = &sc.memos, .memo_progs = &sc.memo_progs };
+    }
 };
 
-/// The stack fallback when the caller has no `Scratch`.
+/// The stack fallback when the caller has no `Scratch` (about 150 KiB).
 const SmallScratch = struct {
     ring: [prefilter.ring_len]prefilter.Candidate,
     pending: Pending,
     working: vm.Memo,
     memos: [2]vm.Memo,
     memo_progs: [2]u32,
+
+    fn buffers(sc: *SmallScratch) Buffers {
+        return .{ .ring = &sc.ring, .pending = &sc.pending, .compact = &.{}, .working = &sc.working, .memos = &sc.memos, .memo_progs = &sc.memo_progs };
+    }
+};
+
+/// The memory a session searches with: a worker's `Scratch` or a `SmallScratch`.
+const Buffers = struct {
+    ring: *[prefilter.ring_len]prefilter.Candidate,
+    pending: *Pending,
+    compact: []CompactMemo,
+    working: *vm.Memo,
+    memos: []vm.Memo,
+    memo_progs: []u32,
 };
 
 /// `scanBuffer` with the search mode chosen, worker scratch, and prefilter counters for
@@ -511,180 +531,285 @@ pub fn scanBufferMode(index: *const BodyIndex, data: []const u8, file: File, bud
     return scanBufferScratch(index, data, file, budget, tracker, state, mode, stats, null);
 }
 
+/// Bytes per sub-block. Stages one and two run over absolute ranges of this size and drain
+/// the candidate ring at the end of each, so the order in which candidates reach the verifier
+/// (which decides the first signature reported and where a verify budget runs out) depends
+/// only on the bytes and the database, never on how a caller feeds or reads them (P6.03).
+pub const sub_block = 64 * 1024;
+
+/// Scan `data`, the whole file, through a `Session` stepped over every sub-block. With
+/// `worker` the search memory comes from it; without one a `SmallScratch` is put on the stack
+/// of a separate frame, so callers with a worker do not reserve it.
 pub fn scanBufferScratch(index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, mode: Mode, stats: ?*prefilter.Stats, worker: ?*Scratch) !Verdict {
-    if (index.programs == null and index.ldb == null) return .clean;
-    const progs = index.programs orelse prog.Programs.empty;
-    const target = file.target;
-    const info = file.info;
-    var c: Collector = .{ .index = index, .programs = progs, .state = state, .ctx = file.context() };
-    // Signatures pinned to an offset: direct lookups through the file's partition and type 0.
-    for ([_]u8{ target, 0 }, 0..) |part, n| {
-        if (n == 1 and target == 0) break;
-        const a = if (part < index.anchored.len) index.anchored[part] orelse continue else continue;
-        anchored.scan(a, progs, data, info, budget, &c, Collector.take) catch break;
-        if (c.hit) |d| return .{ .infected = d };
-        if (c.overflow) break;
+    const sc = worker orelse return scanSmall(index, data, file, budget, tracker, state, mode, stats);
+    return scanWith(index, data, file, budget, tracker, state, mode, stats, sc.buffers());
+}
+
+/// The stack fallback: its own frame, never inlined into `scanBufferScratch`.
+noinline fn scanSmall(index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, mode: Mode, stats: ?*prefilter.Stats) !Verdict {
+    var small: SmallScratch = undefined;
+    return scanWith(index, data, file, budget, tracker, state, mode, stats, small.buffers());
+}
+
+fn scanWith(index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, mode: Mode, stats: ?*prefilter.Stats, bufs: Buffers) !Verdict {
+    var s: Session = undefined;
+    s.beginWith(index, data, file, budget, tracker, state, mode, stats, bufs);
+    var end: usize = sub_block;
+    while (end < data.len and s.searching) : (end += sub_block) s.step(end);
+    return s.finish();
+}
+
+/// One object's body scan in three parts, so a caller can run the matcher as the object's
+/// bytes arrive: `begin` (the anchored pass), `step` (stages one to three over each whole
+/// sub-block the caller has), then `finish` (the passes that need the whole object). The view
+/// `data` holds the whole object from `begin` on: stage two and the verifier read past a
+/// sub-block's end, and the anchored pass reads anywhere. A session lives in place: `begin`
+/// fills it, and it must not move until `finish`.
+pub const Session = struct {
+    index: *const BodyIndex,
+    data: []const u8,
+    file: File,
+    budget: *vm.Budget,
+    tracker: *limits_mod.Tracker,
+    state: ?*logical.State,
+    stats: ?*prefilter.Stats,
+    progs: prog.Programs,
+    c: Collector,
+    /// The prefilter searched, or null for the reference path.
+    part: ?*const prefilter.Partition,
+    sink: Sink,
+    bufs: Buffers,
+    /// Where stage one resumes: a sub-block's end, or past it by less than a vector step.
+    pos: usize,
+    /// More steps would search: no detection, and the verify budget or the logical state has
+    /// not stopped the prefiltered search.
+    searching: bool,
+    /// The verdict, when it is known before any step: no programs, or an anchored hit.
+    early: ?Verdict,
+
+    /// Start the scan of `data` with a worker's scratch: the anchored pass, and the verify
+    /// count cap from the object's size (`vm.Budget.verifyCap`).
+    pub fn begin(s: *Session, index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, mode: Mode, stats: ?*prefilter.Stats, worker: *Scratch) void {
+        s.beginWith(index, data, file, budget, tracker, state, mode, stats, worker.buffers());
     }
-    const part: ?*const prefilter.Partition = if (mode == .auto) index.partitionFor(target) else null;
-    if (part) |pf| search: {
-        // Stages one and two find candidates, the verify VM confirms them.
-        var small: SmallScratch = undefined;
-        var ring: *[prefilter.ring_len]prefilter.Candidate = &small.ring;
-        var pending: *Pending = &small.pending;
-        var memos: []vm.Memo = &small.memos;
-        var memo_progs: []u32 = &small.memo_progs;
-        var working: *vm.Memo = &small.working;
-        var compact: []CompactMemo = &.{};
-        if (worker) |sc| {
-            ring = &sc.ring;
-            pending = &sc.pending;
-            memos = &sc.memos;
-            memo_progs = &sc.memo_progs;
-            working = &sc.working;
-            compact = &sc.compact;
+
+    fn beginWith(s: *Session, index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, mode: Mode, stats: ?*prefilter.Stats, bufs: Buffers) void {
+        const progs = index.programs orelse prog.Programs.empty;
+        s.* = .{
+            .index = index,
+            .data = data,
+            .file = file,
+            .budget = budget,
+            .tracker = tracker,
+            .state = state,
+            .stats = stats,
+            .progs = progs,
+            .c = .{ .index = index, .programs = progs, .state = state, .ctx = file.context() },
+            .part = null,
+            .sink = undefined,
+            .bufs = bufs,
+            .pos = 0,
+            .searching = false,
+            .early = null,
+        };
+        if (index.programs == null and index.ldb == null) {
+            s.early = .clean;
+            return;
         }
-        @memset(memo_progs, std.math.maxInt(u32));
-        for (compact) |*e| e.prog = std.math.maxInt(u32);
-        var sink: Sink = .{ .c = &c, .data = data, .info = info, .budget = budget, .target = target, .stats = stats, .compact = compact, .working = working, .memos = memos, .memo_progs = memo_progs, .verify_cap = budget.verifyCap(data.len) };
-        _ = prefilter.scan(pf, data, ring, &sink, stats);
-        if (c.hit) |d| return .{ .infected = d };
-        if (sink.stopped or c.overflow) break :search;
-        // Programs with no atom.
-        for (pf.short) |i| {
-            const p = progs.get(i);
-            if (p.header.target != 0 and p.header.target != target) continue;
-            if (stats) |s| {
-                s.scans += 1;
-                if (s.per_prog_scans) |pp| pp[i] +|= 1;
+        const target = file.target;
+        // Signatures pinned to an offset: direct lookups through the file's partition and type 0.
+        for ([_]u8{ target, 0 }, 0..) |part, n| {
+            if (n == 1 and target == 0) break;
+            const a = if (part < index.anchored.len) index.anchored[part] orelse continue else continue;
+            anchored.scan(a, progs, data, file.info, budget, &s.c, Collector.take) catch break;
+            if (s.c.hit) |d| {
+                s.early = .{ .infected = d };
+                return;
             }
-            switch (searchProgram(&c, p, data, info, budget)) {
-                .more => {},
-                .detected => return .{ .infected = c.hit.? },
-                .stop => break :search,
-            }
+            if (s.c.overflow) break;
         }
-        // Deferred subsigs of the logical signatures the first pass touched: one of their
-        // cover subsigs matched, so they are searched now, their atoms all in one pass.
-        const st = state orelse break :search;
-        const table = index.ldb orelse break :search;
-        pending.n = 0;
-        var pending_ready = false;
-        var it = st.liveTouched();
-        while (it.next()) |ldb| {
-            if (ldb >= table.records.len) continue;
-            const rec = table.records[ldb];
-            for (rec.prog_first..rec.prog_first + rec.prog_count) |i| {
+        s.part = if (mode == .auto) index.partitionFor(target) else null;
+        if (s.part == null) return;
+        @memset(bufs.memo_progs, std.math.maxInt(u32));
+        for (bufs.compact) |*e| e.prog = std.math.maxInt(u32);
+        s.sink = .{ .c = &s.c, .data = data, .info = file.info, .budget = budget, .target = target, .stats = stats, .compact = bufs.compact, .working = bufs.working, .memos = bufs.memos, .memo_progs = bufs.memo_progs, .verify_cap = budget.verifyCap(data.len) };
+        s.searching = true;
+    }
+
+    /// Stages one to three over every whole sub-block below `avail`, and over the rest of the
+    /// data once `avail` reaches its end. Call it as bytes arrive, as often as convenient: the
+    /// candidate order is the same however `avail` moves.
+    pub fn step(s: *Session, avail: usize) void {
+        if (!s.searching) return;
+        const pf = s.part.?;
+        const end = if (avail >= s.data.len) s.data.len else avail - avail % sub_block;
+        while (s.pos < end) {
+            const upto = @min(s.pos - s.pos % sub_block + sub_block, end);
+            s.pos = prefilter.scan(pf, s.data, s.pos, upto, s.bufs.ring, &s.sink, s.stats) orelse {
+                // A detection, the verify budget or the logical state stopped the search.
+                s.searching = false;
+                return;
+            };
+        }
+    }
+
+    /// The passes that need the whole object, after stepping to its end: programs with no
+    /// atom, deferred subsigs, the reference path, YARA regex strings, then the logical
+    /// evaluation and the limits.
+    pub fn finish(s: *Session) !Verdict {
+        if (s.early) |v| return v;
+        s.step(s.data.len);
+        const index = s.index;
+        const data = s.data;
+        const progs = s.progs;
+        const target = s.file.target;
+        const info = s.file.info;
+        const budget = s.budget;
+        const tracker = s.tracker;
+        const state = s.state;
+        const stats = s.stats;
+        const c = &s.c;
+        if (s.part) |pf| search: {
+            if (c.hit) |d| return .{ .infected = d };
+            if (s.sink.stopped or c.overflow) break :search;
+            // Programs with no atom.
+            for (pf.short) |i| {
                 const p = progs.get(i);
-                if (p.header.flags & prog.flag_deferred == 0) continue;
                 if (p.header.target != 0 and p.header.target != target) continue;
-                if (c.settled(p)) continue;
-                if (stats) |s| s.deferred += 1;
-                if (Pending.keyOf(p) != null) {
-                    // The table is cleared on first use: most files touch nothing deferred.
-                    if (!pending_ready) {
-                        pending.clear();
-                        pending_ready = true;
-                    }
-                    if (!pending.fits()) {
-                        if (!pending.run(data, &sink)) break :search;
-                        pending.clear();
-                    }
-                    pending.add(p, @intCast(i));
-                    continue;
+                if (stats) |st| {
+                    st.scans += 1;
+                    if (st.per_prog_scans) |pp| pp[i] +|= 1;
                 }
-                if (stats) |s| {
-                    s.scans += 1;
-                    if (s.per_prog_scans) |pp| pp[i] +|= 1;
-                }
-                switch (searchProgram(&c, p, data, info, budget)) {
+                switch (searchProgram(c, p, data, info, budget)) {
                     .more => {},
                     .detected => return .{ .infected = c.hit.? },
                     .stop => break :search,
                 }
             }
-        }
-        if (pending.n > 0 and !pending.run(data, &sink)) break :search;
-    } else {
-        // The reference path: every program of the target is searched.
-        for (0..progs.count()) |i| {
-            const p = progs.get(i);
-            if (anchored.isAnchored(p)) continue;
-            if (p.header.target != 0 and p.header.target != target) continue;
-            switch (searchProgram(&c, p, data, info, budget)) {
-                .more => {},
-                .detected => return .{ .infected = c.hit.? },
-                .stop => break,
-            }
-        }
-    }
-    if (state) |st| if (index.ldb) |table| if (table.yara) |yara| {
-        // YARA: regex strings are searched here (they have no verify program), and rules whose
-        // condition can hold with no string matched get state so they are evaluated.
-        for (yara.rules) |rule| {
-            if (rule.flags & yara_cond.flag_always != 0) st.ensure(table, c.ctx, rule.ldb) catch {
-                c.overflow = true;
-            };
-            for (yara.ruleStrings(rule), 0..) |str, i| {
-                if (str.kind != yara_cond.kind_regex) continue;
-                const scratch = st.regex_scratch orelse {
-                    st.regex_limited = true;
-                    continue;
-                };
-                const program = index.regexes.?.get(str.regex);
-                var pos: usize = 0;
-                var n: u32 = 0;
-                while (pos <= data.len) {
-                    const m = (program.findFrom(scratch, data, pos) catch {
-                        st.regex_limited = true;
-                        break;
-                    }) orelse break;
-                    if (n == max_regex_matches) {
-                        tracker.note(.yara_matches);
-                        break;
+            // Deferred subsigs of the logical signatures the first pass touched: one of their
+            // cover subsigs matched, so they are searched now, their atoms all in one pass.
+            const st = state orelse break :search;
+            const table = index.ldb orelse break :search;
+            const pending = s.bufs.pending;
+            pending.n = 0;
+            var pending_ready = false;
+            var it = st.liveTouched();
+            while (it.next()) |ldb| {
+                if (ldb >= table.records.len) continue;
+                const rec = table.records[ldb];
+                for (rec.prog_first..rec.prog_first + rec.prog_count) |i| {
+                    const p = progs.get(i);
+                    if (p.header.flags & prog.flag_deferred == 0) continue;
+                    if (p.header.target != 0 and p.header.target != target) continue;
+                    if (c.settled(p)) continue;
+                    if (stats) |x| x.deferred += 1;
+                    if (Pending.keyOf(p) != null) {
+                        // The table is cleared on first use: most files touch nothing deferred.
+                        if (!pending_ready) {
+                            pending.clear();
+                            pending_ready = true;
+                        }
+                        if (!pending.fits()) {
+                            if (!pending.run(data, &s.sink)) break :search;
+                            pending.clear();
+                        }
+                        pending.add(p, @intCast(i));
+                        continue;
                     }
-                    st.touch(table, c.ctx, rule.ldb, @intCast(i), m.start) catch {
-                        c.overflow = true;
-                        break;
-                    };
-                    n += 1;
-                    // Every start position counts, as YARA counts matches.
-                    pos = m.start + 1;
+                    if (stats) |x| {
+                        x.scans += 1;
+                        if (x.per_prog_scans) |pp| pp[i] +|= 1;
+                    }
+                    switch (searchProgram(c, p, data, info, budget)) {
+                        .more => {},
+                        .detected => return .{ .infected = c.hit.? },
+                        .stop => break :search,
+                    }
+                }
+            }
+            if (pending.n > 0 and !pending.run(data, &s.sink)) break :search;
+        } else {
+            // The reference path: every program of the target is searched.
+            for (0..progs.count()) |i| {
+                const p = progs.get(i);
+                if (anchored.isAnchored(p)) continue;
+                if (p.header.target != 0 and p.header.target != target) continue;
+                switch (searchProgram(c, p, data, info, budget)) {
+                    .more => {},
+                    .detected => return .{ .infected = c.hit.? },
+                    .stop => break,
                 }
             }
         }
-    };
-    if (state) |st| if (index.ldb) |table| {
-        // Expressions that hold with no hits are evaluated for every file, as libclamav does.
-        for (table.always) |i| if (index.reports(table.records[i].sig)) st.ensure(table, c.ctx, i) catch {
-            c.overflow = true;
+        if (state) |st| if (index.ldb) |table| if (table.yara) |yara| {
+            // YARA: regex strings are searched here (they have no verify program), and rules whose
+            // condition can hold with no string matched get state so they are evaluated.
+            for (yara.rules) |rule| {
+                if (rule.flags & yara_cond.flag_always != 0) st.ensure(table, c.ctx, rule.ldb) catch {
+                    c.overflow = true;
+                };
+                for (yara.ruleStrings(rule), 0..) |str, i| {
+                    if (str.kind != yara_cond.kind_regex) continue;
+                    const scratch = st.regex_scratch orelse {
+                        st.regex_limited = true;
+                        continue;
+                    };
+                    const program = index.regexes.?.get(str.regex);
+                    var pos: usize = 0;
+                    var n: u32 = 0;
+                    while (pos <= data.len) {
+                        const m = (program.findFrom(scratch, data, pos) catch {
+                            st.regex_limited = true;
+                            break;
+                        }) orelse break;
+                        if (n == max_regex_matches) {
+                            tracker.note(.yara_matches);
+                            break;
+                        }
+                        st.touch(table, c.ctx, rule.ldb, @intCast(i), m.start) catch {
+                            c.overflow = true;
+                            break;
+                        };
+                        n += 1;
+                        // Every start position counts, as YARA counts matches.
+                        pos = m.start + 1;
+                    }
+                }
+            }
         };
-        var out: [1]u32 = undefined;
-        const n = st.finalizeWith(table, data, info, &out);
-        if (st.bc_out_of_bounds) tracker.note(.byte_compare_bounds);
-        if (n == 0 and st.offsets_limited) {
-            tracker.note(.yara_matches);
-            return .{ .limited = .yara_matches };
+        if (state) |st| if (index.ldb) |table| {
+            // Expressions that hold with no hits are evaluated for every file, as libclamav does.
+            for (table.always) |i| if (index.reports(table.records[i].sig)) st.ensure(table, c.ctx, i) catch {
+                c.overflow = true;
+            };
+            var out: [1]u32 = undefined;
+            const n = st.finalizeWith(table, data, info, &out);
+            if (st.bc_out_of_bounds) tracker.note(.byte_compare_bounds);
+            if (n == 0 and st.offsets_limited) {
+                tracker.note(.yara_matches);
+                return .{ .limited = .yara_matches };
+            }
+            if (n == 0 and st.regex_limited) {
+                tracker.note(.regex_steps);
+                return .{ .limited = .regex_steps };
+            }
+            if (n > 0) return .{ .infected = .{ .sig = table.records[out[0]].sig, .start = c.last.start, .end = c.last.end } };
+        };
+        if (c.overflow) {
+            tracker.note(.logical_state);
+            return .{ .limited = .logical_state };
         }
-        if (n == 0 and st.regex_limited) {
-            tracker.note(.regex_steps);
-            return .{ .limited = .regex_steps };
+        if (budget.count_exhausted) {
+            tracker.note(.verify_count);
+            return .{ .limited = .verify_count };
         }
-        if (n > 0) return .{ .infected = .{ .sig = table.records[out[0]].sig, .start = c.last.start, .end = c.last.end } };
-    };
-    if (c.overflow) {
-        tracker.note(.logical_state);
-        return .{ .limited = .logical_state };
+        if (budget.exhausted) {
+            tracker.note(.verify_steps);
+            return .{ .limited = .verify_steps };
+        }
+        return .clean;
     }
-    if (budget.count_exhausted) {
-        tracker.note(.verify_count);
-        return .{ .limited = .verify_count };
-    }
-    if (budget.exhausted) {
-        tracker.note(.verify_steps);
-        return .{ .limited = .verify_steps };
-    }
-    return .clean;
-}
+};
 
 test "compile .ndb signatures and detect them end to end" {
     const gpa = std.testing.allocator;
@@ -1026,4 +1151,208 @@ test "the prefiltered scan allocates nothing: worker memory comes from a countin
         if (round == 0) try std.testing.expect(v == .infected);
     }
     try std.testing.expectEqual(before, counting.allocs);
+}
+
+/// A database for the sub-block tests: `.ndu` rules (never reported, so every candidate is
+/// verified and the scan goes on) whose atoms fall in sampled and in gated filters, one `.ndb`
+/// rule that detects, and one logical rule.
+fn subBlockIndex(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !db.reader.Database {
+    const Compiler = @import("../compile/compiler.zig").Compiler;
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try c.addFile("t.ndu",
+        \\Test.Long-1-0:0:*:13a7c95be2f1408d77e3b1aa
+        \\Test.Mid-2-0:0:*:5be2f1408d77e3
+        \\Test.Four-3-0:0:*:c95be2f1
+        \\Test.Short-4-0:0:*:31a?81ed
+        \\
+    );
+    try c.addFile("t.ndb", "Test.Found-5-0:0:*:5a41565355424c4f434b{4}454e44\n");
+    try c.addFile("t.ldb", "Test.Logical-6-0;Target:0;0&1;6576616c28756e65;5a4c4f47\n");
+    _ = try c.write(io, dir, "sub.zavdb", .{ .db_version = 1 });
+    return db.reader.open(io, dir, "sub.zavdb", .{ .allow_unsigned = true });
+}
+
+/// Random bytes with the `.ndu` atoms packed around every sub-block boundary and scattered
+/// elsewhere, so gated and sampled candidates share stage-one batches.
+fn subBlockData(data: []u8, seed: u64) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    r.bytes(data);
+    const long = "\x13\xa7\xc9\x5b\xe2\xf1\x40\x8d\x77\xe3\xb1\xaa";
+    const short = "\x31\xa5\x81\xed";
+    var b: usize = sub_block;
+    while (b + 512 < data.len) : (b += sub_block) {
+        var at = b - 400;
+        while (at < b + 400) : (at += 20 + r.uintLessThan(usize, 40)) {
+            if (r.boolean()) @memcpy(data[at..][0..long.len], long) else @memcpy(data[at..][0..short.len], short);
+        }
+    }
+    for (0..2000) |_| {
+        const at = r.uintLessThan(usize, data.len - 16);
+        if (r.boolean()) @memcpy(data[at..][0..long.len], long) else @memcpy(data[at..][0..short.len], short);
+    }
+}
+
+test "the body scan's candidate order depends on the bytes alone: the driver and any feed agree" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const database = try subBlockIndex(gpa, io, tmp.dir);
+    defer database.close();
+    const index = try BodyIndex.load(database);
+    try std.testing.expect(index.prefilters[0] != null);
+    const hashscan = @import("hashscan.zig");
+    const names = try hashscan.HashIndex.load(database);
+    var name_buf: [64]u8 = undefined;
+
+    const data = try gpa.alloc(u8, 5 * sub_block + 4321);
+    defer gpa.free(data);
+    subBlockData(data, 41);
+    const worker = try gpa.create(Scratch);
+    defer gpa.destroy(worker);
+    const want_trace = try gpa.alloc(prefilter.Stats.Traced, 1 << 16);
+    defer gpa.free(want_trace);
+    const got_trace = try gpa.alloc(prefilter.Stats.Traced, 1 << 16);
+    defer gpa.free(got_trace);
+    var tracker = limits_mod.Tracker.init(.{});
+    const file: File = .{ .info = .{ .size = data.len } };
+
+    // The seams: every sub-block resumes where stage one stopped, so the session hands the
+    // verifier exactly the candidates of one whole-buffer scan, none tested twice past a
+    // sub-block's end and none skipped. The paths below all share the seam code, so they are
+    // compared with a single `prefilter.scan` over the whole buffer, as multisets. This runs
+    // before the detection is planted, so neither side stops early.
+    {
+        const Record = struct {
+            out: []prefilter.Stats.Traced,
+            n: usize = 0,
+
+            pub fn candidate(r: *@This(), prog_index: u32, anchor_start: usize) bool {
+                if (r.n < r.out.len) r.out[r.n] = .{ .prog = prog_index, .at = anchor_start };
+                r.n += 1;
+                return true;
+            }
+        };
+        const order = struct {
+            fn lessThan(_: void, a: prefilter.Stats.Traced, b: prefilter.Stats.Traced) bool {
+                return a.at < b.at or (a.at == b.at and a.prog < b.prog);
+            }
+        }.lessThan;
+        const ring = try gpa.create([prefilter.ring_len]prefilter.Candidate);
+        defer gpa.destroy(ring);
+        var whole: Record = .{ .out = want_trace };
+        try std.testing.expect(prefilter.scan(index.partitionFor(file.target).?, data, 0, data.len, ring, &whole, null) != null);
+        try std.testing.expect(whole.n > 2 * prefilter.ring_len);
+        try std.testing.expect(whole.n <= want_trace.len);
+        const want_set = want_trace[0..whole.n];
+        std.mem.sort(prefilter.Stats.Traced, want_set, {}, order);
+        // Feed 0 is `scanBufferScratch`; the others drive a session directly.
+        for ([_]usize{ 0, 1, 4096, 65537, data.len }) |feed| {
+            errdefer std.debug.print("seams, feed {d}\n", .{feed});
+            var stats: prefilter.Stats = .{ .trace = got_trace };
+            var budget: vm.Budget = .{};
+            const v = if (feed == 0)
+                try scanBufferScratch(&index, data, file, &budget, &tracker, null, .auto, &stats, worker)
+            else v: {
+                var s: Session = undefined;
+                s.begin(&index, data, file, &budget, &tracker, null, .auto, &stats, worker);
+                var avail: usize = 0;
+                while (avail < data.len) {
+                    avail = @min(avail + feed, data.len);
+                    s.step(avail);
+                }
+                break :v try s.finish();
+            };
+            try std.testing.expect(v == .clean);
+            try std.testing.expectEqual(whole.n, stats.traced);
+            const got_set = got_trace[0..stats.traced];
+            std.mem.sort(prefilter.Stats.Traced, got_set, {}, order);
+            try std.testing.expectEqualSlices(prefilter.Stats.Traced, want_set, got_set);
+        }
+    }
+
+    // The detection sits in the last sub-block, after every planted atom has been verified.
+    @memcpy(data[data.len - 40 ..][0..17], "ZAVSUBLOCK....END");
+
+    var want_stats: prefilter.Stats = .{ .trace = want_trace };
+    var want_budget: vm.Budget = .{};
+    const want = try scanBufferScratch(&index, data, file, &want_budget, &tracker, null, .auto, &want_stats, worker);
+    try std.testing.expectEqualStrings("Test.Found-5-0", try names.meta.?.name(want.infected.sig, &name_buf));
+    // Thousands of candidates, every one recorded.
+    try std.testing.expect(want_stats.traced > 2 * prefilter.ring_len);
+    try std.testing.expect(want_stats.traced <= want_trace.len);
+
+    const Run = struct {
+        verdict: Verdict,
+        stats: prefilter.Stats,
+        budget: vm.Budget,
+    };
+    const check = struct {
+        fn same(w: Verdict, w_stats: prefilter.Stats, w_budget: vm.Budget, got: Run, what: []const u8, feed: usize) !void {
+            errdefer std.debug.print("{s}, feed {d}\n", .{ what, feed });
+            try std.testing.expectEqualDeep(w, got.verdict);
+            try std.testing.expectEqual(w_stats.traced, got.stats.traced);
+            try std.testing.expectEqualSlices(prefilter.Stats.Traced, w_stats.trace.?[0..w_stats.traced], got.stats.trace.?[0..got.stats.traced]);
+            try std.testing.expectEqual(w_budget.verifies, got.budget.verifies);
+            try std.testing.expectEqual(w_budget.used, got.budget.used);
+        }
+    }.same;
+    // A caller stepping as bytes arrive, in feeds of any size.
+    for ([_]usize{ 1, 4096, 65537, data.len }) |feed| {
+        var run: Run = .{ .verdict = .clean, .stats = .{ .trace = got_trace }, .budget = .{} };
+        var s: Session = undefined;
+        s.begin(&index, data, file, &run.budget, &tracker, null, .auto, &run.stats, worker);
+        var avail: usize = 0;
+        while (avail < data.len) {
+            avail = @min(avail + feed, data.len);
+            s.step(avail);
+        }
+        run.verdict = try s.finish();
+        try check(want, want_stats, want_budget, run, "session", feed);
+    }
+    // The stack fallback, with no worker scratch.
+    var run: Run = .{ .verdict = .clean, .stats = .{ .trace = got_trace }, .budget = .{} };
+    run.verdict = try scanBufferScratch(&index, data, file, &run.budget, &tracker, null, .auto, &run.stats, null);
+    try check(want, want_stats, want_budget, run, "fallback", 0);
+}
+
+test "the stack fallback detects past the first sub-block, logical signatures included" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const database = try subBlockIndex(gpa, io, tmp.dir);
+    defer database.close();
+    const index = try BodyIndex.load(database);
+    const hashscan = @import("hashscan.zig");
+    const names = try hashscan.HashIndex.load(database);
+    var name_buf: [64]u8 = undefined;
+    var fba_mem: [2 * 1024 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&fba_mem);
+    var state = try logical.State.init(fba.allocator());
+    const worker = try gpa.create(Scratch);
+    defer gpa.destroy(worker);
+    var tracker = limits_mod.Tracker.init(.{});
+
+    const data = try gpa.alloc(u8, 3 * sub_block + 99);
+    defer gpa.free(data);
+    const Case = struct { at: usize, bytes: []const u8, name: []const u8 };
+    for ([_]Case{
+        .{ .at = 2 * sub_block + 5, .bytes = "ZAVSUBLOCK1234END", .name = "Test.Found-5-0" },
+        // Across a sub-block boundary.
+        .{ .at = sub_block - 6, .bytes = "ZAVSUBLOCK1234END", .name = "Test.Found-5-0" },
+        .{ .at = sub_block + 7, .bytes = "eval(une ZLOG", .name = "Test.Logical-6-0" },
+    }) |case| {
+        var prng = std.Random.DefaultPrng.init(case.at);
+        prng.random().bytes(data);
+        @memcpy(data[case.at..][0..case.bytes.len], case.bytes);
+        for ([_]?*Scratch{ null, worker }) |w| {
+            state.reset();
+            var budget: vm.Budget = .{};
+            const v = try scanBufferScratch(&index, data, .{ .info = .{ .size = data.len } }, &budget, &tracker, &state, .auto, null, w);
+            try std.testing.expectEqualStrings(case.name, try names.meta.?.name(v.infected.sig, &name_buf));
+        }
+    }
 }

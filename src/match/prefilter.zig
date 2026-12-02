@@ -398,29 +398,46 @@ pub const Stats = struct {
     per_prog_exhausted: ?[]u32 = null,
     /// Candidates and probes by filter kind: stride 8, 4, 3, 2, 1 (4-byte grams), 3-gram, 2-gram.
     by_kind: [7]struct { candidates: u64 = 0, probes: u64 = 0, verifies: u64 = 0 } = @splat(.{}),
+    /// When set, the candidates handed to the verifier's sink, in order, up to its length;
+    /// `traced` counts them all. Tests compare candidate orders with it.
+    trace: ?[]Traced = null,
+    traced: usize = 0,
+
+    pub const Traced = struct { prog: u32, at: usize };
+
+    pub fn record(s: *Stats, prog_index: u32, at: usize) void {
+        if (s.trace) |t| if (s.traced < t.len) {
+            t[s.traced] = .{ .prog = prog_index, .at = at };
+        };
+        s.traced += 1;
+    }
 };
 
-/// Run stages one and two over `data`, calling `sink.candidate(prog_index, anchor_start)` for
-/// every surviving candidate; it returns false to stop the scan. `ring` is caller scratch.
-pub fn scan(part: *const Partition, data: []const u8, ring: *[ring_len]Candidate, sink: anytype, stats: ?*Stats) bool {
-    var pos: usize = 0;
-    while (pos < data.len) {
-        const n, const next = stage1(part, data, pos, ring);
+/// Run stages one and two over the positions `start .. end` of `data`, calling
+/// `sink.candidate(prog_index, anchor_start)` for every surviving candidate; it returns false to
+/// stop the scan. Grams and windows read past `end` freely, and positions are indices into
+/// `data`. The ring is drained when it fills and at `end`. Returns where the next range resumes
+/// (`end`, or past it by less than a vector step), or null when the sink stopped the scan.
+/// `ring` is caller scratch. `scan(part, data, 0, data.len, ..)` is the whole buffer.
+pub fn scan(part: *const Partition, data: []const u8, start: usize, end: usize, ring: *[ring_len]Candidate, sink: anytype, stats: ?*Stats) ?usize {
+    var pos = start;
+    while (pos < end) {
+        const n, const next = stage1(part, data, pos, end, ring);
         pos = next;
         if (stats) |s| s.candidates += n;
-        if (!stage2(part, data, ring[0..n], sink, stats)) return false;
+        if (!stage2(part, data, ring[0..n], sink, stats)) return null;
     }
-    return true;
+    return pos;
 }
 
-/// Stage one from `start` until the ring is nearly full or the data ends: the candidates
-/// written and where to resume.
-pub fn stage1(part: *const Partition, data: []const u8, start: usize, ring: *[ring_len]Candidate) struct { usize, usize } {
-    return stage1With(activeKernel().run, part, data, start, ring);
+/// Stage one from `start` until the ring is nearly full or the range `.. end` is done: the
+/// candidates written and where to resume (see `scan`).
+pub fn stage1(part: *const Partition, data: []const u8, start: usize, end: usize, ring: *[ring_len]Candidate) struct { usize, usize } {
+    return stage1With(activeKernel().run, part, data, start, end, ring);
 }
 
 /// Stage one through a given kernel variant (benchmarks and the kernel test pick each one).
-pub fn stage1With(run: kernel.Fn, part: *const Partition, data: []const u8, start: usize, ring: *[ring_len]Candidate) struct { usize, usize } {
+pub fn stage1With(run: kernel.Fn, part: *const Partition, data: []const u8, start: usize, end: usize, ring: *[ring_len]Candidate) struct { usize, usize } {
     var args: kernel.Args = .{
         .blocks = @splat(.{ .ptr = &kernel.no_blocks, .len = 1 }),
         .idx = @splat(0),
@@ -430,6 +447,7 @@ pub fn stage1With(run: kernel.Fn, part: *const Partition, data: []const u8, star
         .data = data.ptr,
         .data_len = data.len,
         .start = start,
+        .end = end,
         .ring = ring,
     };
     for (part.filters[0..part.filter_count], 0..) |f, i| {
@@ -738,7 +756,7 @@ test "every planted atom is found: tiers A to D, nocase, wide, the end of the da
     var c: Collect = .{ .gpa = testing.allocator };
     defer c.got.deinit(testing.allocator);
     var ring: [ring_len]Candidate = undefined;
-    _ = scan(&f.part, &data, &ring, &c, null);
+    _ = scan(&f.part, &data, 0, data.len, &ring, &c, null);
     for (planted.items) |want| {
         // Overwritten by a later plant: no longer there.
         if (!std.mem.eql(u8, data[want.at..][0..want.sample.len], want.sample)) continue;
@@ -774,7 +792,7 @@ test "bounded short-atom variants preserve every masked and alternative match" {
         data[at - 1] = boundary;
         @memcpy(data[at..][0..4], &[_]u8{ 0x31, @intCast(n), 0x81, 0xed });
         c.got.clearRetainingCapacity();
-        _ = scan(&f.part, &data, &ring, &c, null);
+        _ = scan(&f.part, &data, 0, data.len, &ring, &c, null);
         for (0..f.programs.count()) |pi| {
             const program = f.programs.get(pi);
             var reference_budget: vm.Budget = .{};
@@ -837,7 +855,7 @@ fn kernelMatchesReference(sampled: []const u8) !void {
             got.clearRetainingCapacity();
             var pos: usize = 0;
             while (pos < data.len - skip) {
-                const n, const next = stage1With(k.run, &f.part, data[skip..], pos, &ring);
+                const n, const next = stage1With(k.run, &f.part, data[skip..], pos, data.len - skip, &ring);
                 try got.appendSlice(testing.allocator, ring[0..n]);
                 pos = next;
             }
@@ -847,6 +865,83 @@ fn kernelMatchesReference(sampled: []const u8) !void {
                 return err;
             };
         }
+    }
+}
+
+test "stage one over consecutive ranges tests every position once, on every kernel" {
+    // P6.03: ranges end at random absolute positions (64 KiB boundaries and arbitrary ones,
+    // some a byte long), each resumed where the last call said, even past its end. Every
+    // range's candidates lie between its resume points, and together they are the whole
+    // run's: none missing, none twice.
+    const hexes = [_][]const u8{ "13a7c95be2f1408d77e3b1aa", "5be2f1408d77e3", "c95be2f1", "ff25a4{3}0000000000000000", "8185??f?ffff{4}81ad", "4142434445464748494a4b", "000000ff", "73a7c95be2", "31a?81ed", "31(28|29|1a|2b|2e|2f)81ed" };
+    const sets = [_][]const u8{ &.{3}, &.{ 8, 4 }, &.{ 8, 4, 3, 2 } };
+    var prng = std.Random.DefaultPrng.init(23);
+    const r = prng.random();
+    const data = try testing.allocator.alloc(u8, (5 << 16) + 37);
+    defer testing.allocator.free(data);
+    r.bytes(data);
+    for (0..400) |_| {
+        const at = r.uintLessThan(usize, data.len - 300);
+        switch (r.uintLessThan(u8, 3)) {
+            0 => @memset(data[at..][0..256], 0),
+            1 => for (data[at..][0..256]) |*b| {
+                b.* = 'a' + r.uintLessThan(u8, 26);
+            },
+            else => @memcpy(data[at..][0..12], "\x13\xa7\xc9\x5b\xe2\xf1\x40\x8d\x77\xe3\xb1\xaa"),
+        }
+    }
+    const lt = struct {
+        fn less(_: void, a: Candidate, b: Candidate) bool {
+            return @as(u64, @bitCast(a)) < @as(u64, @bitCast(b));
+        }
+    }.less;
+    var want: std.ArrayList(Candidate) = .empty;
+    defer want.deinit(testing.allocator);
+    var got: std.ArrayList(Candidate) = .empty;
+    defer got.deinit(testing.allocator);
+    var ends: std.ArrayList(usize) = .empty;
+    defer ends.deinit(testing.allocator);
+    var ring: [ring_len]Candidate = undefined;
+    for (sets) |set| {
+        var f = try fixtureCosts(&hexes, .{ .sampled = set });
+        defer f.deinit();
+        want.clearRetainingCapacity();
+        try stage1Reference(&f.part, data, &want, testing.allocator);
+        std.mem.sort(Candidate, want.items, {}, lt);
+        var buf: [8]*const Kernel = undefined;
+        for (runnableKernels(&buf)) |k| for (0..6) |round| {
+            // The range ends: every 64 KiB boundary, positions next to them, arbitrary ones,
+            // and runs of one-byte ranges.
+            ends.clearRetainingCapacity();
+            var b: usize = 1 << 16;
+            while (b < data.len) : (b += 1 << 16) try ends.append(testing.allocator, b);
+            for (0..40) |_| {
+                const at = r.uintLessThan(usize, data.len);
+                try ends.append(testing.allocator, at);
+                if (round % 2 == 1) for (0..r.uintLessThan(usize, 64)) |x| try ends.append(testing.allocator, @min(at + x + 1, data.len));
+            }
+            try ends.append(testing.allocator, data.len);
+            std.mem.sort(usize, ends.items, {}, std.sort.asc(usize));
+            got.clearRetainingCapacity();
+            var pos: usize = 0;
+            for (ends.items) |end| {
+                while (pos < end) {
+                    const n, const next = stage1With(k.run, &f.part, data, pos, end, &ring);
+                    try testing.expect(next > pos);
+                    for (ring[0..n]) |c| try testing.expect(c.pos >= pos and c.pos < next);
+                    try got.appendSlice(testing.allocator, ring[0..n]);
+                    pos = next;
+                }
+                // A vector step that starts below the end finishes: past it by less than one.
+                try testing.expect(pos < end + 48);
+            }
+            try testing.expectEqual(data.len, pos);
+            std.mem.sort(Candidate, got.items, {}, lt);
+            testing.expectEqualSlices(u64, @ptrCast(want.items), @ptrCast(got.items)) catch |err| {
+                std.debug.print("variant {s}, strides {any}, round {d}\n", .{ k.name, set, round });
+                return err;
+            };
+        };
     }
 }
 
@@ -876,7 +971,7 @@ test "false-positive rate on random data is within twice the theoretical rate" {
         var tested: u64 = 0;
         var pos: usize = 0;
         while (pos < data.len) {
-            const n, const next = stage1(&f.part, data, pos, &ring);
+            const n, const next = stage1(&f.part, data, pos, data.len, &ring);
             for (ring[0..n]) |c| hits += @intFromBool(c.filter == fi);
             pos = next;
         }

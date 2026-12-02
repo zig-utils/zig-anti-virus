@@ -213,7 +213,7 @@ fn prefilterSection(gpa: std.mem.Allocator, random: std.Random, seed_slot: *?Pre
     };
     for (parts) |maybe| if (maybe) |part| {
         var sink: Sink = .{ .count = seed.programs.count() };
-        _ = zav.match.prefilter.scan(&part, &data, &ring, &sink, null);
+        _ = zav.match.prefilter.scan(&part, &data, 0, data.len, &ring, &sink, null);
     };
 }
 

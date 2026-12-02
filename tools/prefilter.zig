@@ -523,7 +523,7 @@ fn stage2Split(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, co
         };
         var pos: usize = 0;
         while (pos < d.len) {
-            const n, const next = pf.stage1(part, d, pos, &ring);
+            const n, const next = pf.stage1(part, d, pos, d.len, &ring);
             try cands.appendSlice(gpa, ring[0..n]);
             pos = next;
         }
@@ -653,7 +653,7 @@ fn stages(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, corpus:
                 const part = index.partitionFor(targetOf(d)) orelse continue;
                 var pos: usize = 0;
                 while (pos < d.len) {
-                    const n, const next = pf.stage1With(kern.run, part, d, pos, &ring);
+                    const n, const next = pf.stage1With(kern.run, part, d, pos, d.len, &ring);
                     m.cands += n;
                     pos = next;
                 }
@@ -765,7 +765,7 @@ fn probeCorpus(index: *const bodyscan.BodyIndex, datas: []const []u8, kern: *con
         const part = index.partitionFor(targetOf(data)) orelse continue;
         var pos: usize = 0;
         while (pos < data.len) {
-            const n, const next = pf.stage1With(kern.run, part, data, pos, ring);
+            const n, const next = pf.stage1With(kern.run, part, data, pos, data.len, ring);
             pos = next;
             if (stats) |s| s.candidates += n;
             _ = pf.stage2(part, data, ring[0..n], &sink, stats);
@@ -1173,7 +1173,7 @@ fn stage1Corpus(part: *const pf.Partition, datas: []const []u8, ring: *[pf.ring_
     for (datas) |d| {
         var pos: usize = 0;
         while (pos < d.len) {
-            const n, const next = pf.stage1(part, d, pos, ring);
+            const n, const next = pf.stage1(part, d, pos, d.len, ring);
             cands += n;
             pos = next;
         }
@@ -1748,7 +1748,7 @@ fn grams(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, corpus: 
         const part = index.partitionFor(targetOf(d)) orelse continue;
         var pos: usize = 0;
         while (pos < d.len) {
-            const n, const next = pf.stage1(part, d, pos, &ring);
+            const n, const next = pf.stage1(part, d, pos, d.len, &ring);
             pos = next;
             for (ring[0..n]) |c| {
                 if (c.pos + 4 > d.len) continue;
@@ -1811,7 +1811,7 @@ fn kernelDiff(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex, cor
             got.clearRetainingCapacity();
             var pos: usize = 0;
             while (pos < d.len) {
-                const n, const next = pf.stage1With(kern.run, part, d, pos, &ring);
+                const n, const next = pf.stage1With(kern.run, part, d, pos, d.len, &ring);
                 try got.appendSlice(gpa, ring[0..n]);
                 pos = next;
             }
@@ -2046,7 +2046,7 @@ fn worst(gpa: std.mem.Allocator, io: std.Io, index: bodyscan.BodyIndex) !void {
             var pos: usize = 0;
             var n: usize = 0;
             while (pos < data.len) {
-                const got, const next = pf.stage1(part, data, pos, &ring);
+                const got, const next = pf.stage1(part, data, pos, data.len, &ring);
                 n += got;
                 pos = next;
             }
