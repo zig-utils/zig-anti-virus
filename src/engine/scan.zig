@@ -42,6 +42,10 @@
 //!   hit (a logical verdict can rest on any subsig, or on one being absent), and anything found
 //!   in a form, decoded child or other object made from a view that was hit, where the bytes
 //!   cannot be traced back. A body match wholly before the first zero page stands.
+//! - A scan cache (engine/scan_cache.zig) is asked about a root file after the caller's stat
+//!   and before its first byte is read; a hit is clean and `cached`, with nothing read. Only a
+//!   clean result with no event, not environmental, of a file whose closing stat matches its
+//!   opening one in size, modification time and change time, is inserted.
 //!
 //! `init` is the only call that allocates: the worker's 64 MiB scratch reservation, with a
 //! fixed region below every scan for the bodyscan scratch, the logical state, the regex
@@ -74,6 +78,7 @@ const hashidx = @import("../match/hashidx.zig");
 const rt_vm = @import("../rt/vm.zig");
 const fault = @import("../rt/fault.zig");
 const io_small = @import("../rt/io_small.zig");
+const scan_cache = @import("scan_cache.zig");
 
 pub const Engine = layerscan.Engine;
 pub const Result = result_mod.Result;
@@ -589,6 +594,10 @@ pub const Pipeline = struct {
     /// The file `scanFile` was given and its stat then, checked again once the scan ends.
     root_file: ?Io.File = null,
     root_stat: Io.File.Stat = undefined,
+    /// The root's closing stat matched its opening one in size, modification time and change
+    /// time: what the scan cache needs to insert a result. The change time is not compared for
+    /// `file_changed`, which stays as it was without a cache.
+    root_unchanged: bool = false,
     /// The root's mapping while it is mapped, as addresses.
     root_map: ?struct { lo: usize, hi: usize } = null,
     /// Where in the root's file the detection's bytes are, when they are in its mapping.
@@ -651,11 +660,31 @@ pub const Pipeline = struct {
     /// is `limited` by `file_changed`, and so is a scan that would be clean when the file's size
     /// or modification time is not `stat`'s once the scan ends.
     pub fn scanFile(p: *Pipeline, file: Io.File, stat: Io.File.Stat, name: []const u8) Result {
+        return p.scanFileCached(file, stat, name, null);
+    }
+
+    /// `scanFile` through a scan cache. The cache is asked once `stat`, the caller's, is
+    /// known and before the file is read: a hit is a clean result with `flags.cached` and
+    /// nothing read, mapped or fed. A clean result is inserted when nothing kept it from being
+    /// one (`scan_cache.insertable`). A file whose device cannot be found is scanned as if
+    /// there were no cache. Null is `scanFile`, the same result byte for byte.
+    pub fn scanFileCached(p: *Pipeline, file: Io.File, stat: Io.File.Stat, name: []const u8, cache: ?scan_cache.Cache) Result {
         p.beginRoot();
+        const key: ?scan_cache.CacheKey = if (cache != null) p.cacheKey(file, stat) else null;
+        if (cache) |c| if (key) |*k| if (c.probe(c.ctx, k)) return .{ .flags = .{ .cached = true } };
         p.root_file = file;
         p.root_stat = stat;
         p.walker.scan(.{ .file = .{ .file = file, .len = stat.size } }, name) catch {};
-        return p.endRoot(name);
+        const r = p.endRoot(name);
+        if (cache) |c| if (key) |*k| if (scan_cache.insertable(&r, p.root_unchanged)) c.insert(c.ctx, k);
+        return r;
+    }
+
+    /// The scan-cache key of `file` under this pipeline's database and options.
+    fn cacheKey(p: *const Pipeline, file: Io.File, stat: Io.File.Stat) ?scan_cache.CacheKey {
+        const e = p.engine;
+        const opts = scan_cache.options(p.limits, e.body.detect_pua, e.hashes.detect_pua, layerscan.max_depth);
+        return scan_cache.key(file, stat, e.database.header().db_version, opts);
     }
 
     fn beginRoot(p: *Pipeline) void {
@@ -671,6 +700,7 @@ pub const Pipeline = struct {
         p.settled = false;
         p.result = .{};
         p.root_file = null;
+        p.root_unchanged = false;
         p.root_map = null;
         p.root_span = null;
         const e = p.engine;
@@ -727,7 +757,10 @@ pub const Pipeline = struct {
     fn closingStat(p: *Pipeline, file: Io.File) void {
         p.root_file = null;
         const size: u64 = if (p.statAgain(file)) |st| blk: {
-            if (st.size == p.root_stat.size and st.mtime.nanoseconds == p.root_stat.mtime.nanoseconds) return;
+            if (st.size == p.root_stat.size and st.mtime.nanoseconds == p.root_stat.mtime.nanoseconds) {
+                p.root_unchanged = st.ctime.nanoseconds == p.root_stat.ctime.nanoseconds;
+                return;
+            }
             break :blk st.size;
         } else |_| 0;
         p.tracker.note(.file_changed);
