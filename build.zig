@@ -243,20 +243,28 @@ pub fn build(b: *std.Build) void {
     });
     const install_diff = b.addInstallArtifact(diff_exe, .{});
     b.step("diff-tool", "Build zav-diff, the zav side of the differential suite").dependOn(&install_diff.step);
-    const run_diff = b.addRunArtifact(diff_exe);
-    run_diff.addArgs(&.{ "check", "--known" });
-    run_diff.addFileArg(b.path("tests/differential/known.txt"));
-    run_diff.addArg("--tmp");
-    _ = run_diff.addOutputDirectoryArg("zav-diff-tmp");
-    // fixture(NAME) sample terms read the committed format fixtures.
-    run_diff.addArg("--fixtures");
-    run_diff.addDirectoryArg(b.path("src/fmt/fixtures"));
-    run_diff.addDirectoryArg(b.path("tests/differential/cases"));
-    // Case files are read from a directory, which the cache does not hash: always run.
-    run_diff.has_side_effects = true;
-    run_diff.expectExitCode(0);
-    b.step("diff", "Check zav against the recorded libclamav verdicts").dependOn(&run_diff.step);
-    test_step.dependOn(&run_diff.step);
+    // Every case on the layer scan, on the scan pipeline, and on the pipeline in stream-stress
+    // mode (every root file mapped, every stream child spilled and mapped), against the same
+    // known differences: one that comes or goes on any of them fails.
+    const diff_step = b.step("diff", "Check zav against the recorded libclamav verdicts, on both engines");
+    for ([_][]const []const u8{ &.{ "--engine", "layer" }, &.{ "--engine", "pipeline" }, &.{"--stream-stress"} }) |engine| {
+        const run_diff = b.addRunArtifact(diff_exe);
+        run_diff.addArg("check");
+        run_diff.addArgs(engine);
+        run_diff.addArg("--known");
+        run_diff.addFileArg(b.path("tests/differential/known.txt"));
+        run_diff.addArg("--tmp");
+        _ = run_diff.addOutputDirectoryArg("zav-diff-tmp");
+        // fixture(NAME) sample terms read the committed format fixtures.
+        run_diff.addArg("--fixtures");
+        run_diff.addDirectoryArg(b.path("src/fmt/fixtures"));
+        run_diff.addDirectoryArg(b.path("tests/differential/cases"));
+        // Case files are read from a directory, which the cache does not hash: always run.
+        run_diff.has_side_effects = true;
+        run_diff.expectExitCode(0);
+        diff_step.dependOn(&run_diff.step);
+        test_step.dependOn(&run_diff.step);
+    }
     const diff_tests = b.addTest(.{ .root_module = diff_exe.root_module });
     test_step.dependOn(&b.addRunArtifact(diff_tests).step);
 

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """P4.21 gate: zav and clamscan --bytecode=no over a raw-file corpus with the whole databases.
 
-  gate.py --cvd main.cvd --cvd daily.cvd --db DIR... [--zav-diff PATH] SAMPLES_DIR
+  gate.py --cvd main.cvd --cvd daily.cvd --db DIR... [--zav-diff PATH]
+          [--engine layer|pipeline] [--stream-stress] SAMPLES_DIR
 
 clamscan runs with --allmatch; zav-diff scan compiles the extracted database files (DIR...) into
 one database and reports each file's first detection. A file agrees when both are clean or zav's
 detection is among clamscan's. The corpus is realdb.py gate's output (samples built from the
-target-0 body and logical signatures). Exit 0 when every file agrees.
+target-0 body and logical signatures). --engine and --stream-stress pick the zav scan (zav-diff's
+flags of the same names: the layer scan by default, the scan pipeline, or the pipeline with every
+file mapped and every decoded child spilled and mapped). Exit 0 when every file agrees.
 """
 import argparse
 import collections
@@ -27,6 +30,8 @@ def main():
     ap.add_argument("--db", action="append", required=True)
     ap.add_argument("--tmp", default=".zav-diff-tmp")
     ap.add_argument("--show", type=int, default=40)
+    ap.add_argument("--engine", choices=("layer", "pipeline"), default="layer")
+    ap.add_argument("--stream-stress", action="store_true", help="the pipeline, mapping every file and spilled child")
     ap.add_argument("samples")
     args = ap.parse_args()
 
@@ -58,7 +63,23 @@ def main():
             if n == "COPYING" or n.endswith((".info", ".cfg")):
                 continue
             sigs.append(os.path.join(d, n))
-    r = subprocess.run([args.zav_diff, "scan", "--tmp", args.tmp, "--sigs"] + sigs + ["--", args.samples], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if args.stream_stress and args.engine != "pipeline":
+        ap.error("--stream-stress is the pipeline's: pass --engine pipeline")
+    # The layer scan passes no flags, so the command line is the one zav-diff has always taken;
+    # zav-diff's environment defaults are left out, so it is the scan asked for here.
+    engine = ["--stream-stress"] if args.stream_stress else (["--engine", "pipeline"] if args.engine == "pipeline" else [])
+    env = {k: v for k, v in os.environ.items() if k not in ("ZAV_DIFF_ENGINE", "ZAV_DIFF_STREAM_STRESS")}
+    r = subprocess.run([args.zav_diff, "scan"] + engine + ["--tmp", args.tmp, "--sigs"] + sigs + ["--", args.samples], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    # 0 and 1 are clean and found; anything else (3: stream-stress mode was not in effect, or a
+    # crash) leaves the per-file lines unreliable.
+    if r.returncode not in (0, 1):
+        sys.stderr.write(r.stderr.decode("utf-8", "replace"))
+        print("gate.py: zav-diff scan exited %d" % r.returncode)
+        return 1
+    # What stream-stress mode mapped and spilled.
+    for line in r.stderr.decode("utf-8", "replace").splitlines():
+        if line.startswith("zav-diff scan ("):
+            print(line)
     zav = {}
     errors = set()
     for line in r.stdout.decode("utf-8", "replace").splitlines():
@@ -94,8 +115,9 @@ def main():
                 shown += 1
                 print("%s %s: clamscan %s, zav %s" % (kind.upper(), f, sorted(c) or "OK", z or "OK"))
     agree = counts["both clean"] + counts["same detection"]
-    print("gate.py: %d files, %d agree (%d detected by both, %d clean in both); %s" % (
-        len(files), agree, counts["same detection"], counts["both clean"],
+    label = "" if args.engine == "layer" else " (pipeline%s)" % (", stream-stress" if args.stream_stress else "")
+    print("gate.py%s: %d files, %d agree (%d detected by both, %d clean in both); %s" % (
+        label, len(files), agree, counts["same detection"], counts["both clean"],
         ", ".join("%d %s" % (v, k) for k, v in counts.items() if k not in ("both clean", "same detection")) or "no differences"))
     return 0 if agree == len(files) else 1
 

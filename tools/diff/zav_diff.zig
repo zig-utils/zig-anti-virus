@@ -1,6 +1,6 @@
 //! zav-diff: the zav side of the differential suite against libclamav (and yara).
 //!
-//!   zav-diff check [--tmp DIR] [--known FILE] [--fixtures DIR] CASES...
+//!   zav-diff check [ENGINE] [--tmp DIR] [--known FILE] [--fixtures DIR] CASES...
 //!       Compile every signature of every case, scan every sample, and compare the verdicts with
 //!       the expectations recorded from clamscan (`=>` in the case files). Differences listed in
 //!       the known file are reported but do not fail; a listed difference that no longer occurs
@@ -9,10 +9,12 @@
 //!       Write each case's databases and samples for clamscan: DIR/<case>/all.<ext> (every
 //!       signature the case expects ClamAV to load), DIR/<case>/sig<N>.<ext> (one per signature)
 //!       and DIR/<case>/s<N> (samples), plus DIR/<case>/manifest.
-//!   zav-diff scan [--tmp DIR] [--per-sig] --sigs FILE... -- PATH...
+//!   zav-diff scan [ENGINE] [--tmp DIR] [--per-sig] --sigs FILE... -- PATH...
 //!       Scan files with a database compiled from signature files and print clamscan's line
 //!       format. --per-sig compiles every signature line on its own and reports all that match
-//!       (clamscan --allmatch); the default reports the first detection.
+//!       (clamscan --allmatch); the default reports the first detection. A file that cannot be
+//!       read is reported with ERROR and scanned as empty. Exit 1 when anything was found, 3
+//!       when stream-stress mode was not in effect (below), 0 otherwise.
 //!   zav-diff members PATH...
 //!       Report the format walk, object sizes, CRC32 values and notices as JSON lines.
 //!
@@ -25,10 +27,26 @@
 //!   sample 40*"A" x"00 ff" => OK
 //!   sample fixture(archive-stored.zip) => Diff.Cdb      a committed file from src/fmt/fixtures
 //!
-//! Scanning is the engine's layer scan (engine/layerscan.zig), libclamav's per-object semantics:
-//! hashes, file typing with the database's type magics (binary data with an HTML tag is HTML),
-//! the body stage over the raw bytes with the file's target type, HTML only through its
-//! normalised forms (target 3), text also normalised (target 7), and HandlerType re-scans.
+//! Scanning follows libclamav's per-object semantics: hashes, file typing with the database's
+//! type magics (binary data with an HTML tag is HTML), the body stage over the raw bytes with the
+//! file's target type, HTML only through its normalised forms (target 3), text also normalised
+//! (target 7), and HandlerType re-scans. ENGINE picks the scan that applies them:
+//!
+//!   --engine layer      the layer scan (engine/layerscan.zig), the default
+//!   --engine pipeline   the scan pipeline (engine/scan.zig): samples are scanned from memory
+//!                       (`scanSource`), files as files (`scanFile`)
+//!   --stream-stress     the pipeline with nothing held in scratch that can be mapped instead:
+//!                       every sample is written to a file and every root file is mapped, and
+//!                       every stream child (a decoder's output) is spilled to a file and mapped.
+//!                       The run counts both and fails when it was not in effect: a root file
+//!                       read rather than mapped (where files can be mapped guarded), or a
+//!                       stream child decoded into scratch. `check` prints the counts on its
+//!                       summary line, `scan` on stderr.
+//!
+//! ZAV_DIFF_ENGINE (layer or pipeline) and ZAV_DIFF_STREAM_STRESS=1 set the same defaults, so the
+//! checkers that run zav-diff (yara_check.py, vba_check.py) run on either engine unchanged.
+//! Each engine reports one detection per scan; `check` compiles one signature per database, so
+//! that is all of them (clamscan --allmatch).
 const std = @import("std");
 const Io = std.Io;
 const zav = @import("zav");
@@ -399,11 +417,179 @@ fn lessString(_: void, a: []const u8, b: []const u8) bool {
 
 // Scanning ---------------------------------------------------------------------------------------
 
-/// One compiled database, and the per-worker scanner: the engine's layer scan
-/// (engine/layerscan.zig), libclamav's per-object semantics.
+/// One compiled database, and the per-worker scanners: the layer scan
+/// (engine/layerscan.zig) and the scan pipeline (engine/scan.zig).
 pub const Engine = zav.engine.layerscan.Engine;
 pub const Result = zav.engine.layerscan.Result;
 pub const Scanner = zav.engine.layerscan.Scanner;
+pub const Pipeline = zav.engine.scan.Pipeline;
+
+/// Which scan zav-diff runs (see the header).
+pub const Backend = struct {
+    engine: Which = .layer,
+    stream_stress: bool = false,
+
+    pub const Which = enum { layer, pipeline };
+
+    /// How reports name the backend: nothing for the layer scan, the default.
+    pub fn label(b: Backend) []const u8 {
+        if (b.stream_stress) return " (pipeline, stream-stress)";
+        return if (b.engine == .pipeline) " (pipeline)" else "";
+    }
+
+    /// The defaults from ZAV_DIFF_ENGINE and ZAV_DIFF_STREAM_STRESS. Stream-stress mode is the
+    /// pipeline's: with ZAV_DIFF_ENGINE=layer it is refused.
+    fn fromEnv(env: *const std.process.Environ.Map) error{BadEngine}!Backend {
+        var b: Backend = .{};
+        if (env.get("ZAV_DIFF_STREAM_STRESS")) |v| if (v.len > 0 and !std.mem.eql(u8, v, "0")) {
+            b = .{ .engine = .pipeline, .stream_stress = true };
+        };
+        if (env.get("ZAV_DIFF_ENGINE")) |v| if (v.len > 0) {
+            b.engine = std.meta.stringToEnum(Which, v) orelse return error.BadEngine;
+        };
+        if (b.stream_stress and b.engine != .pipeline) return error.BadEngine;
+        return b;
+    }
+
+    /// Take `args[i.*]` (and its value) when it is an engine flag.
+    fn flag(b: *Backend, args: []const []const u8, i: *usize) error{BadEngine}!bool {
+        if (std.mem.eql(u8, args[i.*], "--engine") and i.* + 1 < args.len) {
+            i.* += 1;
+            b.engine = std.meta.stringToEnum(Which, args[i.*]) orelse return error.BadEngine;
+            if (b.engine == .layer) b.stream_stress = false;
+            return true;
+        }
+        if (std.mem.eql(u8, args[i.*], "--stream-stress")) {
+            b.stream_stress = true;
+            b.engine = .pipeline;
+            return true;
+        }
+        return false;
+    }
+};
+
+/// The verdict of a pipeline scan, as the layer scan gives one.
+pub fn verdictOf(r: zav.engine.scan.Result) error{LimitedWithoutLimit}!Result {
+    return switch (r.verdict) {
+        .clean => .clean,
+        .found => .{ .found = r.sig },
+        .limited => .{ .limited = r.limitEvent() orelse return error.LimitedWithoutLimit },
+    };
+}
+
+/// One backend's scanner, over one database at a time.
+const Scans = struct {
+    app: App,
+    backend: Backend,
+    /// Where stream-stress samples are written, and spills go.
+    tmp: Io.Dir,
+    scanner: ?*Scanner = null,
+    /// Built for one database (`use`): its regex scratch is sized for that database.
+    pipeline: ?*Pipeline = null,
+    /// What stream-stress mode mapped and spilled, over the run.
+    stress: Stress = .{},
+
+    fn init(app: App, backend: Backend, tmp: Io.Dir) !Scans {
+        return .{ .app = app, .backend = backend, .tmp = tmp, .scanner = if (backend.engine == .layer) try Scanner.init(app.gpa, app.io) else null };
+    }
+
+    fn deinit(s: *Scans) void {
+        s.release();
+        if (s.scanner) |sc| sc.deinit();
+    }
+
+    /// Scan with `engine` until `release`.
+    fn use(s: *Scans, engine: *const Engine) !void {
+        s.release();
+        if (s.backend.engine != .pipeline) return;
+        const p = try Pipeline.init(s.app.gpa, s.app.io, engine);
+        p.spill_dir = s.tmp;
+        if (s.backend.stream_stress) {
+            p.file_in_memory_max = 0;
+            p.memory_child_max = 0;
+        }
+        s.pipeline = p;
+    }
+
+    fn release(s: *Scans) void {
+        if (s.pipeline) |p| p.deinit();
+        s.pipeline = null;
+    }
+
+    /// Whether samples are scanned from the files `sampleName` names in `tmp`.
+    fn fromFiles(s: *const Scans) bool {
+        return s.backend.stream_stress;
+    }
+
+    /// Sample `n` (0-based): from memory, or in stream-stress mode from the file it was written
+    /// to in `tmp`.
+    fn sample(s: *Scans, engine: *Engine, data: []const u8, n: usize) !Result {
+        if (s.scanner) |sc| return sc.scan(engine, data);
+        var name_buf: [32]u8 = undefined;
+        const name = sampleName(&name_buf, n);
+        if (s.fromFiles()) return s.file(s.tmp, name);
+        return verdictOf(s.pipeline.?.scanSource(.{ .memory = data }, name));
+    }
+
+    /// A file, through the pipeline.
+    fn file(s: *Scans, dir: Io.Dir, path: []const u8) !Result {
+        const f = try dir.openFile(s.app.io, path, .{});
+        defer f.close(s.app.io);
+        const stat = try f.stat(s.app.io);
+        const p = s.pipeline.?;
+        const r = p.scanFile(f, stat, std.fs.path.basename(path));
+        if (s.backend.stream_stress) s.stress.add(stat.size, p);
+        return verdictOf(r);
+    }
+
+    /// A target of `scan`, through the pipeline. One that cannot be opened or stat'ed now (it
+    /// was removed or replaced since `scan` first looked) is reported as the first look reports
+    /// one, and is unreadable from then on: clean, with what earlier databases found dropped.
+    fn target(s: *Scans, dir: Io.Dir, path: []const u8, readable: *bool, found: *std.ArrayList([]const u8)) !Result {
+        return s.file(dir, path) catch |e| switch (e) {
+            error.LimitedWithoutLimit => e,
+            else => {
+                try s.app.out.print("{s}: {t} ERROR\n", .{ path, e });
+                readable.* = false;
+                found.clearRetainingCapacity();
+                return .clean;
+            },
+        };
+    }
+};
+
+/// What stream-stress mode did over a run, to show it was in effect: every root file of a byte
+/// or more mapped, and no stream child decoded into scratch rather than spilled. Where files
+/// cannot be mapped guarded (`fault.supported` false) roots are read, as the pipeline reads them
+/// there, and only the children count.
+const Stress = struct {
+    roots: usize = 0,
+    mapped: usize = 0,
+    spilled: usize = 0,
+    held: usize = 0,
+
+    /// One root of `size` bytes, as the pipeline's counters left it.
+    fn add(t: *Stress, size: u64, p: *const Pipeline) void {
+        if (size > 0) {
+            t.roots += 1;
+            if (p.probe.root_mapped) t.mapped += 1;
+        }
+        t.spilled += p.walker.spills;
+        t.held += p.probe.held;
+    }
+
+    fn inEffect(t: Stress) bool {
+        return t.held == 0 and (t.mapped == t.roots or !zav.rt.fault.supported);
+    }
+
+    pub fn format(t: Stress, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("{d} of {d} root files mapped, {d} stream children spilled, {d} decoded into scratch", .{ t.mapped, t.roots, t.spilled, t.held });
+    }
+};
+
+fn sampleName(buf: []u8, n: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "sample{d}", .{n + 1}) catch unreachable;
+}
 
 // Commands ---------------------------------------------------------------------------------------
 
@@ -413,6 +599,7 @@ const App = struct {
     io: Io,
     out: *Io.Writer,
     err: *Io.Writer,
+    env: *const std.process.Environ.Map,
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -422,7 +609,7 @@ pub fn main(init: std.process.Init) !u8 {
     var err = Io.File.stderr().writerStreaming(init.io, &err_buf);
     defer out.interface.flush() catch {};
     defer err.interface.flush() catch {};
-    const app: App = .{ .gpa = init.gpa, .arena = init.arena.allocator(), .io = init.io, .out = &out.interface, .err = &err.interface };
+    const app: App = .{ .gpa = init.gpa, .arena = init.arena.allocator(), .io = init.io, .out = &out.interface, .err = &err.interface, .env = init.environ_map };
 
     const args = try init.minimal.args.toSlice(app.arena);
     if (args.len < 2) return usage(app);
@@ -443,11 +630,13 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn usage(app: App) !u8 {
     try app.err.writeAll(
-        \\usage: zav-diff check [--tmp DIR] [--known FILE] [--fixtures DIR] CASES...
+        \\usage: zav-diff check [ENGINE] [--tmp DIR] [--known FILE] [--fixtures DIR] CASES...
         \\       zav-diff materialize --out DIR [--fixtures DIR] CASES...
-        \\       zav-diff scan [--tmp DIR] [--per-sig] --sigs FILE... -- PATH...
+        \\       zav-diff scan [ENGINE] [--tmp DIR] [--per-sig] --sigs FILE... -- PATH...
         \\       zav-diff rejects FILE...
         \\       zav-diff members PATH...
+        \\ENGINE: --engine layer|pipeline, --stream-stress (the pipeline; default from
+        \\        ZAV_DIFF_ENGINE and ZAV_DIFF_STREAM_STRESS=1)
         \\
     );
     return 2;
@@ -588,9 +777,12 @@ fn check(app: App, args: []const []const u8) !u8 {
     var known_path: ?[]const u8 = null;
     var fixtures_path: []const u8 = Fixtures.default_fixtures;
     var paths: std.ArrayList([]const u8) = .empty;
+    var backend = Backend.fromEnv(app.env) catch return usage(app);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--tmp") and i + 1 < args.len) {
+        if (backend.flag(args, &i) catch return usage(app)) {
+            continue;
+        } else if (std.mem.eql(u8, args[i], "--tmp") and i + 1 < args.len) {
             i += 1;
             tmp_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--fixtures") and i + 1 < args.len) {
@@ -612,8 +804,8 @@ fn check(app: App, args: []const []const u8) !u8 {
     var tmp = try cwd.openDir(app.io, tmp_path, .{});
     defer tmp.close(app.io);
 
-    const scanner = try Scanner.init(app.gpa, app.io);
-    defer scanner.deinit();
+    var scans = try Scans.init(app, backend, tmp);
+    defer scans.deinit();
 
     var agree: usize = 0;
     var known_hits: usize = 0;
@@ -628,6 +820,10 @@ fn check(app: App, args: []const []const u8) !u8 {
         // Signatures zav refuses as a listed known difference: their matches are left out of
         // the expectations, since the refusal is the difference.
         var excused: std.ArrayList([]const u8) = .empty;
+        if (scans.fromFiles()) for (case.samples.items, 0..) |sample, n| {
+            var name_buf: [32]u8 = undefined;
+            try tmp.writeFile(app.io, .{ .sub_path = sampleName(&name_buf, n), .data = sample.bytes });
+        };
         for (case.sigs.items, 0..) |sig, si| {
             if (sig.isContext() and !sig.rejected) continue;
             const compiled = try compileSig(app, tmp, "sig.zavdb", case, sig);
@@ -669,8 +865,10 @@ fn check(app: App, args: []const []const u8) !u8 {
             // The clamscan runs it is compared with pass --detect-pua=yes (gate.py, clamav.py).
             engine.setDetectPua(true);
             defer engine.close(app.gpa);
-            for (case.samples.items, results, own) |sample, *r, *o| {
-                const name: ?[]const u8 = switch (try scanner.scan(&engine, sample.bytes)) {
+            try scans.use(&engine);
+            defer scans.release();
+            for (case.samples.items, results, own, 0..) |sample, *r, *o, sample_no| {
+                const name: ?[]const u8 = switch (try scans.sample(&engine, sample.bytes, sample_no)) {
                     .clean => null,
                     .found => try app.arena.dupe(u8, sig_name),
                     .limited => |ev| try std.fmt.allocPrint(app.arena, "LIMITED({t})", .{ev}),
@@ -716,7 +914,13 @@ fn check(app: App, args: []const []const u8) !u8 {
         failures += 1;
         try app.out.print("FAIL known difference {s} {d} matches no case or sample\n", .{ k.case, k.sample });
     };
-    try app.out.print("zav-diff: {d} cases, {d} checks: {d} agree, {d} known differences ({d} signatures zav refuses), {d} failures\n", .{ cases.items.len, total, agree, known_hits, refused, failures });
+    if (backend.stream_stress and !scans.stress.inEffect()) {
+        failures += 1;
+        try app.out.print("FAIL stream-stress mode was not in effect: {f}\n", .{scans.stress});
+    }
+    try app.out.print("zav-diff{s}: {d} cases, {d} checks: {d} agree, {d} known differences ({d} signatures zav refuses), {d} failures", .{ backend.label(), cases.items.len, total, agree, known_hits, refused, failures });
+    if (backend.stream_stress) try app.out.print("; {f}", .{scans.stress});
+    try app.out.writeAll("\n");
     return if (failures == 0) 0 else 1;
 }
 
@@ -1188,6 +1392,7 @@ fn scanCmd(app: App, args: []const []const u8) !u8 {
     var i: usize = 0;
     var in_sigs = false;
     var in_targets = false;
+    var backend = Backend.fromEnv(app.env) catch return usage(app);
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (in_targets) {
@@ -1205,6 +1410,8 @@ fn scanCmd(app: App, args: []const []const u8) !u8 {
             std.mem.sort([]const u8, targets.items[first..], {}, lessString);
         } else if (std.mem.eql(u8, a, "--")) {
             in_targets = true;
+        } else if (backend.flag(args, &i) catch return usage(app)) {
+            continue;
         } else if (std.mem.eql(u8, a, "--tmp") and i + 1 < args.len) {
             i += 1;
             tmp_path = args[i];
@@ -1220,8 +1427,8 @@ fn scanCmd(app: App, args: []const []const u8) !u8 {
     try cwd.createDirPath(app.io, tmp_path);
     var tmp = try cwd.openDir(app.io, tmp_path, .{});
     defer tmp.close(app.io);
-    const scanner = try Scanner.init(app.gpa, app.io);
-    defer scanner.deinit();
+    var scans = try Scans.init(app, backend, tmp);
+    defer scans.deinit();
 
     // Every signature as a (file name, line) pair; whole files when not per-sig.
     const Unit = struct { name: []const u8, text: []const u8 };
@@ -1248,11 +1455,26 @@ fn scanCmd(app: App, args: []const []const u8) !u8 {
             try units.append(app.arena, .{ .name = base, .text = line });
         }
     }
+    // The layer scan is given each file's bytes; the pipeline reads (or maps) the file itself.
+    // A file that cannot be read is reported, then scanned as empty: clean.
     const datas = try app.arena.alloc([]const u8, targets.items.len);
-    for (targets.items, datas) |path, *d| d.* = cwd.readFileAlloc(app.io, path, app.arena, .limited(1 << 30)) catch |e| blk: {
-        try app.out.print("{s}: {t} ERROR\n", .{ path, e });
-        break :blk &.{};
-    };
+    const readable = try app.arena.alloc(bool, targets.items.len);
+    for (targets.items, datas, readable) |path, *d, *ok| {
+        d.* = &.{};
+        ok.* = false;
+        const failed: ?anyerror = if (scans.scanner != null) blk: {
+            d.* = cwd.readFileAlloc(app.io, path, app.arena, .limited(1 << 30)) catch |e| break :blk e;
+            break :blk null;
+        } else blk: {
+            const f = cwd.openFile(app.io, path, .{}) catch |e| break :blk e;
+            defer f.close(app.io);
+            _ = f.stat(app.io) catch |e| break :blk e;
+            break :blk null;
+        };
+        if (failed) |e| {
+            try app.out.print("{s}: {t} ERROR\n", .{ path, e });
+        } else ok.* = true;
+    }
     const results = try app.arena.alloc(std.ArrayList([]const u8), targets.items.len);
     for (results) |*r| r.* = .empty;
 
@@ -1272,9 +1494,17 @@ fn scanCmd(app: App, args: []const []const u8) !u8 {
         // The clamscan runs it is compared with pass --detect-pua=yes (gate.py, clamav.py).
         engine.setDetectPua(true);
         defer engine.close(app.gpa);
+        try scans.use(&engine);
+        defer scans.release();
         var name_buf: [512]u8 = undefined;
-        for (datas, results) |data, *r| {
-            switch (try scanner.scan(&engine, data)) {
+        for (targets.items, datas, readable, results) |path, data, *ok, *r| {
+            const verdict: Result = if (scans.scanner) |sc|
+                try sc.scan(&engine, data)
+            else if (ok.*)
+                try scans.target(cwd, path, ok, r)
+            else
+                .clean;
+            switch (verdict) {
                 .clean => {},
                 .found => |sig| {
                     const name = if (engine.hashes.meta) |m| try m.name(sig, &name_buf) else "unknown";
@@ -1284,6 +1514,9 @@ fn scanCmd(app: App, args: []const []const u8) !u8 {
             }
         }
     }
+    // Stream-stress mode that was not in effect is a failing exit of its own (2 is usage).
+    const stressed = !backend.stream_stress or scans.stress.inEffect();
+    if (backend.stream_stress) try app.err.print("zav-diff scan{s}: {f}{s}\n", .{ backend.label(), scans.stress, if (stressed) "" else ": not in effect" });
     var found = false;
     for (targets.items, results) |path, r| {
         if (r.items.len == 0) {
@@ -1299,6 +1532,7 @@ fn scanCmd(app: App, args: []const []const u8) !u8 {
             }
         }
     }
+    if (!stressed) return 3;
     return if (found) 1 else 0;
 }
 
@@ -1336,4 +1570,73 @@ test "fixture sample terms read committed files, NAME.bin first, with an optiona
     try std.testing.expectError(error.BadCase, parseSampleWith(arena, "fixture(exe-y.exe, 99) => OK", "t", 6, &diag, &fx));
     // Without a fixtures directory (parseSample) the term is refused, not read from anywhere.
     try std.testing.expectError(error.BadCase, parseSample(arena, "fixture(archive-x.zip) => OK", "t", 7, &diag));
+}
+
+test "the engine: flags over the environment, and stream-stress only on the pipeline" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(Backend{}, try Backend.fromEnv(&env));
+    try env.put("ZAV_DIFF_STREAM_STRESS", "1");
+    try std.testing.expectEqual(Backend{ .engine = .pipeline, .stream_stress = true }, try Backend.fromEnv(&env));
+    try env.put("ZAV_DIFF_ENGINE", "layer");
+    try std.testing.expectError(error.BadEngine, Backend.fromEnv(&env));
+    try env.put("ZAV_DIFF_STREAM_STRESS", "0");
+    try env.put("ZAV_DIFF_ENGINE", "pipeline");
+    try std.testing.expectEqual(Backend{ .engine = .pipeline }, try Backend.fromEnv(&env));
+    try env.put("ZAV_DIFF_ENGINE", "walk");
+    try std.testing.expectError(error.BadEngine, Backend.fromEnv(&env));
+
+    const args = [_][]const u8{ "--stream-stress", "--engine", "layer", "--engine", "nope", "--tmp" };
+    var b: Backend = .{};
+    var i: usize = 0;
+    try std.testing.expect(try b.flag(&args, &i));
+    try std.testing.expectEqual(Backend{ .engine = .pipeline, .stream_stress = true }, b);
+    i = 1;
+    try std.testing.expect(try b.flag(&args, &i));
+    try std.testing.expectEqual(@as(usize, 2), i);
+    try std.testing.expectEqual(Backend{}, b);
+    i = 3;
+    try std.testing.expectError(error.BadEngine, b.flag(&args, &i));
+    i = 5;
+    try std.testing.expect(!try b.flag(&args, &i));
+}
+
+test "a pipeline result reads as the layer scan's verdict" {
+    const scan_result = zav.engine.scan.Result;
+    try std.testing.expectEqual(Result.clean, try verdictOf(.{}));
+    try std.testing.expectEqual(Result{ .found = 7 }, try verdictOf(.{ .verdict = .found, .sig = 7 }));
+    const limited: scan_result = .{ .verdict = .limited, .limit = @backingInt(zav.engine.limits.Event.verify_steps) };
+    try std.testing.expectEqual(Result{ .limited = .verify_steps }, try verdictOf(limited));
+    try std.testing.expectError(error.LimitedWithoutLimit, verdictOf(.{ .verdict = .limited }));
+}
+
+test "scan: a target gone since the first look is reported and read as clean, and the scan goes on" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var out_buf: [256]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err: Io.Writer = .fixed(&.{});
+    const app: App = .{ .gpa = gpa, .arena = arena_state.allocator(), .io = std.testing.io, .out = &out, .err = &err, .env = &env };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Opening the target fails before the pipeline is reached, so none is built.
+    var scans = try Scans.init(app, .{ .engine = .pipeline }, tmp.dir);
+    defer scans.deinit();
+    var found: std.ArrayList([]const u8) = .empty;
+    try found.append(app.arena, "Found.By.An.Earlier.Database");
+    var readable = true;
+    try std.testing.expectEqual(Result.clean, try scans.target(tmp.dir, "gone", &readable, &found));
+    try std.testing.expect(!readable);
+    try std.testing.expectEqual(@as(usize, 0), found.items.len);
+    try std.testing.expectEqualStrings("gone: FileNotFound ERROR\n", out.buffered());
+}
+
+test "stream-stress mode is in effect only with every root mapped and no child in scratch" {
+    try std.testing.expect((Stress{}).inEffect());
+    try std.testing.expect((Stress{ .roots = 3, .mapped = 3, .spilled = 2 }).inEffect());
+    try std.testing.expect(!(Stress{ .roots = 3, .mapped = 3, .spilled = 1, .held = 1 }).inEffect());
+    try std.testing.expectEqual(!zav.rt.fault.supported, (Stress{ .roots = 3, .mapped = 2 }).inEffect());
 }

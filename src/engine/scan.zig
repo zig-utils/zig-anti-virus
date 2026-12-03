@@ -464,8 +464,9 @@ const Raw = struct {
     }
 };
 
-/// Counters for the single-matcher invariant, per root, read by tests. That no walk of
-/// children begins while a body pass runs is asserted where it begins (`children`).
+/// Counters per root: for the single-matcher invariant, read by tests (that no walk of
+/// children begins while a body pass runs is asserted where it begins, `children`), and for
+/// what the scan mapped and spilled, read by the differential suite's stream-stress mode.
 pub const Probe = struct {
     /// Blocks the walker fed, of any object or derived stream.
     feeds: u64 = 0,
@@ -477,6 +478,11 @@ pub const Probe = struct {
     /// was one of them.
     zeroed_maps: u32 = 0,
     root_zeroed: bool = false,
+    /// Whether the root's own file was mapped guarded, rather than read into scratch.
+    root_mapped: bool = false,
+    /// Stream children of at least one byte decoded into scratch, rather than spilled and
+    /// mapped (spills are the walker's `spills`).
+    held: u32 = 0,
 };
 
 /// Seams for tests, absent from other builds.
@@ -537,6 +543,15 @@ pub const Pipeline = struct {
     /// The block size views are fed to the walker in. Results do not depend on it; tests vary
     /// it to show that.
     feed_block: usize = container.block_len,
+    /// A root file of more bytes than this is mapped rather than read into scratch. Results do
+    /// not depend on it: the differential suite's stream-stress mode sets 0, so every root
+    /// file goes through the guarded mapping (the read `Walker.scan` makes of a file of 1 MiB
+    /// or less is then given back unused).
+    file_in_memory_max: u64 = io_small.file_in_memory_max,
+    /// A stream child of more bytes than this is spilled and mapped rather than decoded into
+    /// scratch (`Walker.Options.memory_child_max`). Results do not depend on it either:
+    /// stream-stress mode sets 0, so every stream child goes through spill-and-map.
+    memory_child_max: u64 = container.memory_child_max,
     scratch: scratch_mod.Scratch,
     /// The end of the fixed region: every scan starts here.
     base: usize = 0,
@@ -680,6 +695,7 @@ pub const Pipeline = struct {
                 .cdb = if (e.cdb != null) &p.hook else null,
                 .derived_streams = false,
                 .scratch_floor = scratch_floor,
+                .memory_child_max = p.memory_child_max,
             },
         };
     }
@@ -840,6 +856,9 @@ pub const Pipeline = struct {
         var mapping: ?rt_vm.Guarded = null;
         defer if (mapping) |m| p.unmap(m);
         var positional = src;
+        // A root file `Walker.scan` read whole, mapped in its place: the read found the end its
+        // stat gave, so it is mapped as a larger root is rather than read again.
+        var read_whole = false;
         if (src == .stream) {
             const st = src.stream;
             const trips = p.meter_trips;
@@ -848,11 +867,20 @@ pub const Pipeline = struct {
             // A decoder that outgrew a limit left the prefix it produced: scanned as it is.
             if (p.meter_trips != trips) frame.truncated = true;
             positional = mat.?.source;
+            if (positional == .memory and positional.memory.len > 0) p.probe.held += 1;
+        } else if (d == 0 and src == .memory and src.memory.len > p.file_in_memory_max) {
+            // The root file `Walker.scan` read whole into scratch, past a lowered
+            // `file_in_memory_max`: given back, and mapped as a larger root is.
+            if (p.root_file) |file| {
+                w.free(src.memory);
+                positional = .{ .file = .{ .file = file, .len = src.memory.len } };
+                read_whole = true;
+            }
         }
         const view: []const u8 = switch (positional) {
             .memory => |m| m,
             // A file range here is the root's own file or a spill the walker wrote.
-            .file => |f| p.fileView(f, &mapping, mat == null) catch |err| switch (err) {
+            .file => |f| p.fileView(f, &mapping, mat == null and !read_whole) catch |err| switch (err) {
                 error.OutOfMemory => {
                     w.limit(.memory);
                     return;
@@ -881,7 +909,10 @@ pub const Pipeline = struct {
             frame.derived = at < @intFromPtr(parent.ptr) or at + view.len > @intFromPtr(parent.ptr) + parent.len;
         }
         if (mapping) |m| {
-            if (d == 0) p.root_map = .{ .lo = @intFromPtr(m.bytes.ptr), .hi = @intFromPtr(m.bytes.ptr) + m.bytes.len };
+            if (d == 0) {
+                p.root_map = .{ .lo = @intFromPtr(m.bytes.ptr), .hi = @intFromPtr(m.bytes.ptr) + m.bytes.len };
+                p.probe.root_mapped = true;
+            }
             if (builtin.is_test) if (p.seams.mapped) |h| h.call(h.ctx, positional.file, d);
         }
         try w.begin(obj);
@@ -3271,6 +3302,65 @@ test "a container record (.cdb) parsed from a spill a cut made partly zero is li
     try testing.expect(r.flags.environmental);
     try testing.expectEqual(@as(u32, 1), p.probe.zeroed_maps);
     try testing.expect(!p.probe.root_zeroed);
+}
+
+test "stream-stress mode maps every root file and spills every stream child, with the same result" {
+    // Only where a file is mapped guarded; elsewhere a small root is read, not mapped.
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const probe = "ZAVSTRESSPROBE";
+    var engine = try testEngine(tmp.dir, "stress.zavdb", false, &.{.{ "t.ndb", std.fmt.comptimePrint("Test.Stress:0:*:{x}\n", .{probe}) }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    p.spill_dir = tmp.dir;
+    const Count = struct {
+        p: *Pipeline,
+        at: [2]u32 = @splat(0),
+        /// Scratch in use once the root is mapped: the read the mapping replaced given back.
+        root_used: ?usize = null,
+        fn call(ctx: *anyopaque, _: Source.FileRange, depth: u8) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            if (depth < c.at.len) c.at[depth] += 1;
+            if (depth == 0) c.root_used = c.p.scratch.used();
+        }
+    };
+    // The probe straddles the end of the first stored block, so only the decoded child has it
+    // whole.
+    var child: [70000]u8 = undefined;
+    binaryFill(&child);
+    @memcpy(child[65535 - 7 ..][0..probe.len], probe);
+    const gz = try gzipStored(gpa, &child);
+    defer gpa.free(gz);
+
+    var plain: Count = .{ .p = p };
+    p.seams.mapped = .{ .ctx = &plain, .call = Count.call };
+    const a = try scanWritten(p, tmp.dir, "stress.bin.gz", gz);
+    try testing.expectEqual([2]u32{ 0, 0 }, plain.at);
+    try testing.expectEqual(result_mod.Verdict.found, a.verdict);
+    try testing.expectEqualStrings("stress.bin.gz/stress.bin", a.pathText());
+    try testing.expectEqual(@as(u32, 0), p.walker.spills);
+    // The counters stream-stress mode is checked by (tools/diff/zav_diff.zig).
+    try testing.expect(!p.probe.root_mapped);
+    try testing.expectEqual(@as(u32, 1), p.probe.held);
+
+    var stressed: Count = .{ .p = p };
+    p.seams.mapped = .{ .ctx = &stressed, .call = Count.call };
+    p.file_in_memory_max = 0;
+    p.memory_child_max = 0;
+    const b = try scanWritten(p, tmp.dir, "stress.bin.gz", gz);
+    try testing.expectEqual([2]u32{ 1, 1 }, stressed.at);
+    try testing.expectEqual(@as(u32, 1), p.walker.spills);
+    try testing.expect(p.probe.root_mapped);
+    try testing.expectEqual(@as(u32, 0), p.probe.held);
+    try testing.expect(std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b)));
+    // The root's read is given back before the mapping takes its place: the scan holds less
+    // scratch than the file's size while the root is scanned from the mapping.
+    try testing.expect(stressed.root_used.? < p.base + gz.len);
 }
 
 test "a root that changes size under the scan, with no fault, is noted by the closing stat" {
