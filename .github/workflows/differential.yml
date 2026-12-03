@@ -37,11 +37,22 @@ jobs:
       - run: zig build diff-tool
       - name: libclamav still gives the recorded verdicts
         run: python3 tools/diff/clamav.py --work "$RUNNER_TEMP/work" tests/differential/cases
+      # On the layer scan, the scan pipeline, and the pipeline in stream-stress mode.
       - name: zav gives them too
         run: zig build diff
+      # Every adversarial case on both engines: the pipeline gives the layer scan's verdict and
+      # raises at least its limit events (a DIFFER line fails the run), under the memory ceiling.
+      - name: The scan pipeline against the layer scan on the adversarial corpus
+        run: zig build adversarial-mem -Doptimize=ReleaseSafe -- --engine all --threads 2
       - name: zav agrees with yara on the YARA rules
         run: |
           python3 tools/diff/yara_check.py --work "$RUNNER_TEMP/ywork" tests/differential/cases
+      # zav-diff takes its engine from the environment when yara_check.py runs it.
+      - name: zav agrees with yara on the YARA rules, on the scan pipeline
+        env:
+          ZAV_DIFF_ENGINE: pipeline
+        run: |
+          python3 tools/diff/yara_check.py --work "$RUNNER_TEMP/ywork-pipeline" tests/differential/cases
       - name: On failure, record what libclamav says
         if: failure()
         run: |
@@ -105,17 +116,34 @@ jobs:
           python3 tools/diff/realdb.py bytecompare --db $db/main --db $db/daily --out "$RUNNER_TEMP/bc.case"
           python3 tools/diff/clamav.py --raw --record --work "$RUNNER_TEMP/rwork" "$RUNNER_TEMP/pcre.case" "$RUNNER_TEMP/bc.case" | tail -1
           ./zig-out/bin/zav-diff check --refusals-known --known tests/differential/known-realdb.txt --tmp "$RUNNER_TEMP/zd" "$RUNNER_TEMP/pcre.case" "$RUNNER_TEMP/bc.case"
+      # The same cases and known differences on the scan pipeline, and in stream-stress mode
+      # (every sample a mapped file, every decoded child spilled and mapped).
+      - name: PCRE and byte-compare subsignatures, on the scan pipeline
+        run: |
+          for engine in "--engine pipeline" "--stream-stress"; do
+            ./zig-out/bin/zav-diff check $engine --refusals-known --known tests/differential/known-realdb.txt --tmp "$RUNNER_TEMP/zd-pipeline" "$RUNNER_TEMP/pcre.case" "$RUNNER_TEMP/bc.case"
+          done
       - name: P4.21 gate, zav and clamscan --bytecode=no over samples built from the signatures
         run: |
           db="$RUNNER_TEMP/db"
           python3 tools/diff/realdb.py gate --db $db/main --db $db/daily --out "$RUNNER_TEMP/gate"
           python3 tools/diff/gate.py --cvd "$HOME/clamav-db/main.cvd" --cvd "$HOME/clamav-db/daily.cvd" --db $db/main --db $db/daily --tmp "$RUNNER_TEMP/gz" --show 120 "$RUNNER_TEMP/gate"
+      - name: P4.21 gate on the scan pipeline, and in stream-stress mode
+        run: |
+          db="$RUNNER_TEMP/db"
+          python3 tools/diff/gate.py --engine pipeline --cvd "$HOME/clamav-db/main.cvd" --cvd "$HOME/clamav-db/daily.cvd" --db $db/main --db $db/daily --tmp "$RUNNER_TEMP/gz-pipeline" --show 120 "$RUNNER_TEMP/gate"
+          python3 tools/diff/gate.py --engine pipeline --stream-stress --cvd "$HOME/clamav-db/main.cvd" --cvd "$HOME/clamav-db/daily.cvd" --db $db/main --db $db/daily --tmp "$RUNNER_TEMP/gz-stress" --show 120 "$RUNNER_TEMP/gate"
       - name: VBA differential checker regression tests
         run: python3 -m unittest discover -s tools/diff -p test_vba_check.py
       - name: VBA source against olevba on generated OLE2 documents (P5.11)
         run: |
           python3 tools/diff/gen_vba.py "$RUNNER_TEMP/vba" --count 400
           python3 tools/diff/vba_check.py --known tests/differential/known-vba.json "$RUNNER_TEMP/vba" src/fmt/fixtures/archive-macro.doc.bin src/fmt/fixtures/archive-macro.docm.bin
+      # zav-diff takes its engine from the environment when vba_check.py runs it.
+      - name: VBA source and macro signatures, on the scan pipeline
+        env:
+          ZAV_DIFF_ENGINE: pipeline
+        run: python3 tools/diff/vba_check.py --known tests/differential/known-vba.json --work "$RUNNER_TEMP/vba-pipeline-work" "$RUNNER_TEMP/vba" src/fmt/fixtures/archive-macro.doc.bin src/fmt/fixtures/archive-macro.docm.bin
       - name: File typing against clamscan --debug on 10,000 system files (P4.13)
         run: |
           db="$RUNNER_TEMP/db"

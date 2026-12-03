@@ -9,6 +9,16 @@
 //!   cases.
 //! - `layer`: the layer scan (engine/layerscan.zig) on the built-in database, positionally
 //!   (it holds every object in memory by design).
+//! - `pipeline`: the scan pipeline (engine/scan.zig) on the same database, from memory, one
+//!   pipeline per worker. Its scratch keeps the fixed region `Pipeline.init` carves, so a
+//!   trim between cases returns only the pages above it.
+//!
+//! With `all`, each case also compares the two scans: the pipeline must give the layer scan's
+//! verdict and raise at least its limit events. It may raise more: it notes as events limits the
+//! layer scan passes over silently, and passes it ran ahead of a decided slot. Events that depend
+//! on timing or on other workers (`scan_time`, `big_window_budget`) are left out, and so is a
+//! verdict either scan reached through one. A case that differs otherwise is printed and fails the
+//! run.
 //!
 //! For each case and mode it prints the slowest thread's wall time, the largest scratch high
 //! water, the budget's peak, whether any thread was refused a window, and the process memory
@@ -20,13 +30,13 @@
 //!
 //! Workers start each case together. `--wait-ms` sets how long a walker waits for a window
 //! token (the walker's default otherwise; 0 refuses at once, which shows the budget exhausted).
-//! The layer scan's own walks wait 1 ms.
+//! The pipeline waits as long; the layer scan's own walks wait 1 ms.
 //!
-//! zig build adversarial-mem -Doptimize=ReleaseSafe -- [--threads N|cores] [--engine walk|layer|all]
-//!     [--wait-ms N] [--only TEXT]
+//! zig build adversarial-mem -Doptimize=ReleaseSafe -- [--threads N|cores]
+//!     [--engine walk|layer|pipeline|all] [--wait-ms N] [--only TEXT]
 //!
-//! Exits 1 when the process peak is over the ceiling: the budget, the nominal 64 MB and each
-//! worker's 64 MiB scratch reservation.
+//! Exits 1 when the process peak is over the ceiling (the budget, the nominal 64 MB and each
+//! worker's 64 MiB scratch reservation), or when the pipeline and the layer scan differ.
 const std = @import("std");
 const builtin = @import("builtin");
 const zav = @import("zav");
@@ -37,13 +47,14 @@ const limits = zav.engine.limits;
 const Scratch = zav.engine.scratch.Scratch;
 const Budget = zav.engine.budget.Budget;
 const layerscan = zav.engine.layerscan;
+const Pipeline = zav.engine.scan.Pipeline;
 
 const mib = 1024 * 1024;
 /// DESIGN section 11: private dirty under nominal load. The gate's ceiling is the big-window
 /// budget plus this figure (P5.01 acceptance).
 const nominal_bytes: u64 = 64 * 1000 * 1000;
 
-const Engine = enum { walk, layer, all };
+const Engine = enum { walk, layer, pipeline, all };
 const Mode = enum { positional, stream };
 
 // ---------------------------------------------------------------------------------------------
@@ -149,6 +160,8 @@ const Worker = struct {
     wait_ms: u32,
     /// Layer engine only.
     scanner: ?*layerscan.Scanner = null,
+    /// Pipeline only.
+    pipeline: ?*Pipeline = null,
     // Per run:
     ms: u64 = 0,
     high_water: usize = 0,
@@ -201,6 +214,26 @@ const Worker = struct {
         w.counter.events.setUnion(s.tracker.raised);
     }
 
+    fn pipe(w: *Worker, case: adversarial.Case, budget: *Budget, gate: *Gate) void {
+        const p = w.pipeline.?;
+        p.budget = budget;
+        p.budget_wait_ms = w.wait_ms;
+        p.scratch.high_water = 0;
+        gate.wait();
+        const start = Io.Clock.awake.now(w.io);
+        const r = p.scanSource(.{ .memory = case.bytes }, case.name);
+        w.ms = elapsedMs(w.io, start);
+        w.high_water = p.scratch.high_water;
+        if (p.scratch.used() != p.base) @panic("adversarial-mem: pipeline scratch not released after a scan");
+        w.verdict = switch (r.verdict) {
+            .clean => .clean,
+            .found => .{ .found = r.sig },
+            .limited => if (r.limitEvent()) |ev| .{ .limited = ev } else @panic("adversarial-mem: limited with no limit"),
+        };
+        w.counter = .{};
+        for (std.enums.values(limits.Event)) |ev| if (r.hasEvent(ev)) w.counter.events.insert(ev);
+    }
+
     /// Return pages to the system, as a worker does after an idle period.
     fn trim(w: *Worker) void {
         w.scratch.trim(zav.engine.scratch.default_keep);
@@ -208,8 +241,27 @@ const Worker = struct {
             s.scratch.trim(zav.engine.scratch.default_keep);
             s.walk_scratch.trim(zav.engine.scratch.default_keep);
         }
+        if (w.pipeline) |p| {
+            // `Scratch.trim` forgets every allocation, the fixed region below `base` included:
+            // trim above it, then hold it again.
+            p.scratch.trim(@max(zav.engine.scratch.default_keep, p.base));
+            p.scratch.fba.end_index = p.base;
+        }
     }
 };
+
+fn fmtVerdict(v: ?layerscan.Result) std.fmt.Alt(?layerscan.Result, formatVerdict) {
+    return .{ .data = v };
+}
+
+fn formatVerdict(v: ?layerscan.Result, w: *Io.Writer) Io.Writer.Error!void {
+    const r = v orelse return w.writeAll("none");
+    switch (r) {
+        .clean => try w.writeAll("clean"),
+        .found => |sig| try w.print("found {d}", .{sig}),
+        .limited => |ev| try w.print("limited {t}", .{ev}),
+    }
+}
 
 fn elapsedMs(io: Io, start: Io.Timestamp) u64 {
     return @intCast(@divTrunc(start.durationTo(Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms));
@@ -220,6 +272,8 @@ fn elapsedMs(io: Io, start: Io.Timestamp) u64 {
 
 const Totals = struct {
     rows: usize = 0,
+    /// Cases where the pipeline and the layer scan differ (with `all`).
+    differ: usize = 0,
     max_ms: u64 = 0,
     max_ms_label: []const u8 = "",
     over_bound: usize = 0,
@@ -243,14 +297,63 @@ const Run = struct {
     database: ?*layerscan.Engine,
     totals: Totals = .{},
     label_buf: std.ArrayList(u8) = .empty,
+    /// The last layer and pipeline rows' outcomes, for `compare`.
+    seen: [2]Outcome = @splat(.{}),
+
+    const Outcome = struct {
+        events: std.EnumSet(limits.Event) = .empty,
+        /// Null when the scan failed (the layer scan returns errors).
+        verdict: ?layerscan.Result = null,
+
+        /// Events that depend on timing or on other workers.
+        const environmental = [_]limits.Event{ .scan_time, .big_window_budget };
+
+        /// How the pipeline's outcome differs from the layer scan's: the layer scan's events it
+        /// lacks, environmental ones aside, and whether the verdicts differ. Verdicts are not
+        /// compared when either was reached through an environmental limit; a scan that failed
+        /// agrees with nothing.
+        fn differ(layer: Outcome, pipe: Outcome) struct { verdict: bool, missing: std.EnumSet(limits.Event) } {
+            var missing = layer.events;
+            for (environmental) |ev| missing.remove(ev);
+            missing.setIntersection(pipe.events.complement());
+            const verdict = verdict: {
+                const l = layer.verdict orelse break :verdict true;
+                const q = pipe.verdict orelse break :verdict true;
+                for ([_]layerscan.Result{ l, q }) |v| {
+                    if (v == .limited and std.mem.indexOfScalar(limits.Event, &environmental, v.limited) != null) break :verdict false;
+                }
+                break :verdict !std.meta.eql(l, q);
+            };
+            return .{ .verdict = verdict, .missing = missing };
+        }
+    };
 
     fn case(r: *Run, c: adversarial.Case) anyerror!void {
         if (r.only.len > 0 and std.mem.indexOf(u8, c.label, r.only) == null) return;
-        if (r.engine != .layer) {
+        if (r.engine == .walk or r.engine == .all) {
             try r.measure(c, .walk, .positional);
             if (!c.positional_only) try r.measure(c, .walk, .stream);
         }
-        if (r.engine != .walk) try r.measure(c, .layer, .positional);
+        if (r.engine == .layer or r.engine == .all) try r.measure(c, .layer, .positional);
+        if (r.engine == .pipeline or r.engine == .all) try r.measure(c, .pipeline, .positional);
+        if (r.engine == .all) try r.compare(c);
+    }
+
+    /// The pipeline gives the layer scan's verdict and raises at least its events, environmental
+    /// ones aside.
+    fn compare(r: *Run, c: adversarial.Case) !void {
+        const layer, const pipe = r.seen;
+        const d = Outcome.differ(layer, pipe);
+        if (d.missing.count() == 0 and !d.verdict) return;
+        r.totals.differ += 1;
+        try r.out.print("DIFFER {s}: layer {f}, pipeline {f}", .{ c.label, fmtVerdict(layer.verdict), fmtVerdict(pipe.verdict) });
+        var it = d.missing.iterator();
+        var first = true;
+        while (it.next()) |ev| {
+            try r.out.print("{s}{t}", .{ if (first) "; pipeline lacks " else ",", ev });
+            first = false;
+        }
+        try r.out.writeAll("\n");
     }
 
     fn measure(r: *Run, c: adversarial.Case, engine: Engine, mode: Mode) !void {
@@ -272,7 +375,9 @@ const Run = struct {
         for (r.workers, threads) |*w, *t| {
             t.* = switch (engine) {
                 .walk => try std.Thread.spawn(.{ .stack_size = 16 * mib }, Worker.walk, .{ w, c, mode, &budget, &gate }),
-                else => try std.Thread.spawn(.{ .stack_size = 16 * mib }, Worker.layer, .{ w, c, r.database.?, &budget, &gate }),
+                .layer => try std.Thread.spawn(.{ .stack_size = 16 * mib }, Worker.layer, .{ w, c, r.database.?, &budget, &gate }),
+                .pipeline => try std.Thread.spawn(.{ .stack_size = 16 * mib }, Worker.pipe, .{ w, c, &budget, &gate }),
+                .all => unreachable,
             };
             spawned += 1;
         }
@@ -309,11 +414,14 @@ const Run = struct {
             first = false;
         }
         if (first) ev.writeAll("-") catch {};
-        if (engine == .layer) if (r.workers[0].verdict) |v| switch (v) {
-            .found => ev.writeAll(" (found)") catch {},
-            .limited => |l| ev.print(" (limited {t})", .{l}) catch {},
-            .clean => {},
-        };
+        if (engine == .layer or engine == .pipeline) {
+            if (r.workers[0].verdict) |v| switch (v) {
+                .found => ev.writeAll(" (found)") catch {},
+                .limited => |l| ev.print(" (limited {t})", .{l}) catch {},
+                .clean => {},
+            };
+            r.seen[@intFromBool(engine == .pipeline)] = .{ .events = events, .verdict = r.workers[0].verdict };
+        }
 
         try r.out.print("| {s} | {t} {t} | {d}{s} | {d:.1} | {d:.1} | {d}/{d} | {d:.1} | {d:.1} | {s} |\n", .{
             c.label,                                    engine,                               mode,
@@ -377,7 +485,7 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             only = args[i];
         } else {
-            std.debug.print("usage: adversarial-mem [--threads N|cores] [--engine walk|layer|all] [--wait-ms N] [--only TEXT]\n", .{});
+            std.debug.print("usage: adversarial-mem [--threads N|cores] [--engine walk|layer|pipeline|all] [--wait-ms N] [--only TEXT]\n", .{});
             return error.InvalidArguments;
         }
     }
@@ -411,11 +519,17 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(workers);
     for (workers) |*w| {
         w.* = .{ .io = io, .spill = spill, .wait_ms = wait_ms, .scratch = try .init(zav.engine.scratch.default_reservation) };
-        if (engine != .walk) w.scanner = try layerscan.Scanner.init(gpa, io);
+        if (engine == .layer or engine == .all) w.scanner = try layerscan.Scanner.init(gpa, io);
+        if (engine == .pipeline or engine == .all) {
+            const p = try Pipeline.init(gpa, io, &database.?);
+            p.spill_dir = spill;
+            w.pipeline = p;
+        }
     }
     defer for (workers) |*w| {
         w.scratch.deinit();
         if (w.scanner) |s| s.deinit();
+        if (w.pipeline) |p| p.deinit();
     };
 
     const os_name = @tagName(builtin.os.tag);
@@ -449,6 +563,7 @@ pub fn main(init: std.process.Init) !void {
     const original = zav.engine.budget.default_capacity + nominal_bytes;
     const ceiling = original + run.workers.len * zav.engine.scratch.default_reservation;
     try out.print("\ncases x modes: {d}; samples: {d}\n", .{ t.rows, sampler.samples.load(.monotonic) });
+    if (engine == .all) try out.print("pipeline against the layer scan: {d} case(s) differ\n", .{t.differ});
     try out.print("slowest: {d} ms ({s}); over the case's declared bound: {d}\n", .{ t.max_ms, t.max_ms_label, t.over_bound });
     try out.print("largest scratch high water (one worker): {d:.1} MiB ({s})\n", .{ @as(f64, @floatFromInt(t.max_scratch)) / mib, t.max_scratch_label });
     try out.print("budget peak: {d:.1} MiB of {d} MiB; rows with a refused window: {d}\n", .{
@@ -479,6 +594,26 @@ pub fn main(init: std.process.Init) !void {
         run.workers.len, zav.engine.scratch.default_reservation / mib, @as(f64, @floatFromInt(ceiling)) / mib, if (worst <= ceiling) "under" else "OVER",
     });
     try out.flush();
-    // Over the ceiling is a failing exit, so a job can gate on it.
-    if (worst > ceiling) std.process.exit(1);
+    // Over the ceiling, or a pipeline that differs from the layer scan, is a failing exit, so a
+    // job can gate on it.
+    if (worst > ceiling or t.differ > 0) std.process.exit(1);
+}
+
+test "the pipeline against the layer scan: a scan that failed differs, an environmental verdict is not compared" {
+    const Outcome = Run.Outcome;
+    const found: Outcome = .{ .verdict = .{ .found = 3 } };
+    try std.testing.expect(!Outcome.differ(found, found).verdict);
+    try std.testing.expect(Outcome.differ(found, .{ .verdict = .clean }).verdict);
+    // The layer scan returned an error: no verdict to agree with.
+    try std.testing.expect(Outcome.differ(.{}, found).verdict);
+    try std.testing.expect(Outcome.differ(found, .{}).verdict);
+    try std.testing.expect(!Outcome.differ(.{ .verdict = .{ .limited = .scan_time } }, found).verdict);
+    // Missing events count, more events do not, and environmental ones are left out.
+    var events: std.EnumSet(limits.Event) = .initMany(&.{ .files, .scan_time });
+    const pipe: Outcome = .{ .verdict = .clean, .events = .initMany(&.{.recursion}) };
+    const d = Outcome.differ(.{ .verdict = .clean, .events = events }, pipe);
+    try std.testing.expect(!d.verdict);
+    try std.testing.expectEqual(std.EnumSet(limits.Event).initOne(.files), d.missing);
+    events.remove(.files);
+    try std.testing.expectEqual(@as(usize, 0), Outcome.differ(.{ .verdict = .clean, .events = events }, pipe).missing.count());
 }

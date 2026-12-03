@@ -394,9 +394,11 @@ pub fn build(b: *std.Build) void {
     });
     const run_adversarial_mem = b.addRunArtifact(adversarial_mem);
     run_adversarial_mem.addPassthruArgs();
-    const adversarial_mem_step = b.step("adversarial-mem", "Process memory on the adversarial corpus (pass --threads N, --engine walk|layer|all after --)");
+    const adversarial_mem_step = b.step("adversarial-mem", "Process memory on the adversarial corpus, and with --engine all the pipeline against the layer scan (pass --threads N, --engine walk|layer|pipeline|all after --)");
     adversarial_mem_step.dependOn(&b.addInstallArtifact(adversarial_mem, .{}).step);
     adversarial_mem_step.dependOn(&run_adversarial_mem.step);
+    // Its comparison of the two scans.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = adversarial_mem.root_module })).step);
 
     // Kernel benchmarks (zig-bench is a lazy dependency, fetched only by this step).
     const bench_step = b.step("bench", "Run kernel benchmarks and write a JSON result file");
