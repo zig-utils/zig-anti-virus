@@ -3,6 +3,7 @@
 //! that needs random access. Positional reads work on everything except streams; containers that
 //! need random access over a stream copy it into memory (small) or a spill file (large) first.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 pub const Source = union(enum) {
@@ -84,6 +85,17 @@ pub const Spill = struct {
     file: Io.File,
     len: u64 = 0,
 
+    /// In test builds, spills created and closed, so a test can see none is left open
+    /// (engine/scan_test.zig). Other builds count nothing.
+    pub const counts = if (builtin.is_test) struct {
+        pub var created: std.atomic.Value(u64) = .init(0);
+        pub var closed: std.atomic.Value(u64) = .init(0);
+
+        pub fn open() u64 {
+            return created.load(.monotonic) -% closed.load(.monotonic);
+        }
+    } else struct {};
+
     pub fn create(io: Io, dir: Io.Dir) !Spill {
         var name_buf: [64]u8 = undefined;
         var nonce: [8]u8 = undefined;
@@ -91,6 +103,7 @@ pub const Spill = struct {
         const name = try std.fmt.bufPrint(&name_buf, ".zav-spill-{x}", .{std.mem.readInt(u64, &nonce, .little)});
         const file = try dir.createFile(io, name, .{ .read = true, .exclusive = true });
         dir.deleteFile(io, name) catch {};
+        if (builtin.is_test) _ = counts.created.fetchAdd(1, .monotonic);
         return .{ .file = file };
     }
 
@@ -104,6 +117,7 @@ pub const Spill = struct {
     }
 
     pub fn close(sp: *Spill, io: Io) void {
+        if (builtin.is_test) _ = counts.closed.fetchAdd(1, .monotonic);
         sp.file.close(io);
     }
 };

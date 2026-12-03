@@ -44,7 +44,9 @@ pub const JavascriptFile = struct {
         j.scripts += 1;
         j.tail_len = 0;
         try j.put("<script>");
-        j.js = .initHtml(.{ .ctx = j, .write = sink });
+        // `js_norm.Normalizer.initHtml`, written in place: the normaliser is about 700 KiB, and
+        // a Debug build copies a returned one through the stack, more than a worker's 256 KiB.
+        j.js = .{ .out = .{ .ctx = j, .write = sink }, .html_output = true };
     }
 
     fn data(ctx: *anyopaque, bytes: []const u8) error{Stop}!void {

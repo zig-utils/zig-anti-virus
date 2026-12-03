@@ -22,6 +22,25 @@ pub const Region = []align(std.heap.page_size_min) u8;
 
 pub const MapError = error{ AccessDenied, MapFailed, OutOfMemory };
 
+/// In test builds, the calls here a warm scan must not make or must undo, counted
+/// (engine/scan_test.zig): reservations and their releases, file mappings, guarded or not,
+/// and their unmaps. Other builds have no counters and count nothing.
+pub const counts = if (builtin.is_test) struct {
+    pub var reserves: std.atomic.Value(u64) = .init(0);
+    pub var releases: std.atomic.Value(u64) = .init(0);
+    pub var maps: std.atomic.Value(u64) = .init(0);
+    pub var unmaps: std.atomic.Value(u64) = .init(0);
+
+    /// File mappings open now, the engine's databases included.
+    pub fn openMaps() u64 {
+        return maps.load(.monotonic) -% unmaps.load(.monotonic);
+    }
+} else struct {};
+
+inline fn tally(comptime name: []const u8) void {
+    if (builtin.is_test) _ = @field(counts, name).fetchAdd(1, .monotonic);
+}
+
 /// Map `len` bytes of an open file, read-only. Pages are shared with the page cache and never
 /// copied: the mapping costs no private memory however large the file is.
 pub fn mapFile(handle: std.Io.File.Handle, len: usize) MapError!Mapping {
@@ -51,16 +70,20 @@ pub fn mapFile(handle: std.Io.File.Handle, len: usize) MapError!Mapping {
             else => return error.MapFailed,
         }
         const ptr: [*]align(std.heap.page_size_min) const u8 = @ptrCast(@alignCast(base.?));
+        tally("maps");
         return ptr[0..len];
     }
-    return posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, handle, 0) catch |e| switch (e) {
+    const m = posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, handle, 0) catch |e| return switch (e) {
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,
         error.OutOfMemory => error.OutOfMemory,
         else => error.MapFailed,
     };
+    tally("maps");
+    return m;
 }
 
 pub fn unmapFile(mapping: Mapping) void {
+    tally("unmaps");
     if (is_windows) {
         _ = windows.ntdll.NtUnmapViewOfSection(windows.current_process, @ptrCast(@constCast(mapping.ptr)));
         return;
@@ -115,6 +138,7 @@ pub fn mapGuarded(handle: std.Io.File.Handle, len: usize) GuardError!Guarded {
     };
     // A scan feeds it front to back: read ahead of it. Only advice, so a refusal changes nothing.
     posix.madvise(@constCast(m.ptr), m.len, posix.MADV.SEQUENTIAL) catch {};
+    tally("maps");
     return .{ .bytes = m, .token = token };
 }
 
@@ -126,6 +150,7 @@ pub fn unmapGuarded(g: Guarded) ?usize {
     }
     const zeroed = fault.unguard(g.token);
     posix.munmap(g.bytes);
+    tally("unmaps");
     return zeroed;
 }
 
@@ -153,14 +178,18 @@ pub fn reserve(len: usize) error{OutOfMemory}!Region {
         if (windows.ntdll.NtAllocateVirtualMemory(windows.current_process, @ptrCast(&base), 0, &size, .{ .COMMIT = true, .RESERVE = true }, .{ .READWRITE = true }) != .SUCCESS)
             return error.OutOfMemory;
         const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(base.?));
+        tally("reserves");
         return ptr[0..len];
     }
     var flags: posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
     if (@hasField(posix.MAP, "NORESERVE")) flags.NORESERVE = true;
-    return posix.mmap(null, len, .{ .READ = true, .WRITE = true }, flags, -1, 0) catch error.OutOfMemory;
+    const region = posix.mmap(null, len, .{ .READ = true, .WRITE = true }, flags, -1, 0) catch return error.OutOfMemory;
+    tally("reserves");
+    return region;
 }
 
 pub fn release(region: Region) void {
+    tally("releases");
     if (is_windows) {
         var base: ?*anyopaque = region.ptr;
         var size: windows.SIZE_T = 0;
@@ -245,6 +274,32 @@ test "a guarded mapping sees the file's bytes, and zeros from where the file was
     try std.testing.expect(std.mem.allEqual(u8, g.bytes[2 * page ..], 0));
     try std.testing.expectEqual(@as(?usize, 2 * page), g.zeroedFrom());
     try std.testing.expectEqual(@as(?usize, 2 * page), unmapGuarded(g));
+}
+
+test "test builds count reservations, mappings and what gives them back" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "counted" });
+    const file = try tmp.dir.openFile(io, "f", .{});
+    defer file.close(io);
+    const reserves = counts.reserves.load(.monotonic);
+    const releases = counts.releases.load(.monotonic);
+    const open = counts.openMaps();
+    const maps = counts.maps.load(.monotonic);
+    const region = try reserve(std.heap.pageSize());
+    try std.testing.expectEqual(reserves + 1, counts.reserves.load(.monotonic));
+    release(region);
+    try std.testing.expectEqual(releases + 1, counts.releases.load(.monotonic));
+    const m = try mapFile(file.handle, 7);
+    try std.testing.expectEqual(open + 1, counts.openMaps());
+    unmapFile(m);
+    if (mapGuarded(file.handle, 7)) |g| {
+        try std.testing.expectEqual(open + 1, counts.openMaps());
+        _ = unmapGuarded(g);
+    } else |err| if (err != error.Unguarded) return err;
+    try std.testing.expectEqual(open, counts.openMaps());
+    try std.testing.expect(counts.maps.load(.monotonic) > maps);
 }
 
 test "a reserved region is zeroed, writable, and usable after a discard" {
