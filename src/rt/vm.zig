@@ -2,6 +2,10 @@
 //! anonymous regions for scratch. One implementation per OS family, so the callers stay free of
 //! `posix.mmap`, which does not exist on Windows.
 //!
+//! Files a scan reads are mapped guarded (`mapGuarded`): such a file can be truncated while it is
+//! read, and rt/fault.zig answers the fault that makes with zero pages instead of letting it end
+//! the process.
+//!
 //! `std.Io.File.MemoryMap` is not used for databases: when mapping fails it falls back to reading
 //! the file into the heap, which would turn a 200 MB database into private memory without saying
 //! so. A failed mapping here is an error.
@@ -9,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const windows = std.os.windows;
+const fault = @import("fault.zig");
 
 const is_windows = builtin.os.tag == .windows;
 
@@ -61,6 +66,80 @@ pub fn unmapFile(mapping: Mapping) void {
         return;
     }
     posix.munmap(mapping);
+}
+
+/// A read-only mapping of a file that may shrink while it is read. Pages the file loses under
+/// it read as zeros (rt/fault.zig), and `zeroedFrom` says from where.
+pub const Guarded = struct {
+    bytes: Mapping,
+    token: fault.Token,
+
+    /// The offset from which the mapping reads zeros the file never held, or null.
+    pub fn zeroedFrom(g: Guarded) ?usize {
+        if (is_windows) return null;
+        return fault.zeroedFrom(g.token);
+    }
+};
+
+pub const GuardError = MapError || error{
+    /// The file cannot be mapped safely here: a Windows file not on a local fixed volume, a
+    /// system with no fault guard, or a thread already holding `fault.max_guards`. Read it.
+    Unguarded,
+};
+
+/// Map `len` bytes of an open file, read-only, guarded on the calling thread until
+/// `unmapGuarded`, which the same thread calls.
+///
+/// The mapping is shared on macOS and private elsewhere (`fault.map_type`): on macOS a private
+/// mapping of a file truncated under it keeps reading the bytes the file lost and never faults,
+/// where a shared one faults as Linux does for either. On Linux it stays private, as unguarded
+/// mappings are, because some filesystems refuse a shared one. Read-only, the two cost the same.
+pub fn mapGuarded(handle: std.Io.File.Handle, len: usize) GuardError!Guarded {
+    if (len == 0) return error.MapFailed;
+    if (is_windows) {
+        // A mapped view keeps a file on a local volume from being truncated; a file on a
+        // network share or removable media can still lose its pages, and Windows raises an
+        // in-page error no handler here answers.
+        if (!localFixed(handle)) return error.Unguarded;
+        return .{ .bytes = try mapFile(handle, len), .token = 0 };
+    }
+    if (!fault.supported) return error.Unguarded;
+    const m = posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = fault.map_type }, handle, 0) catch |e| return switch (e) {
+        error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.MapFailed,
+    };
+    const token = fault.guard(@intFromPtr(m.ptr), len) orelse {
+        posix.munmap(m);
+        return error.Unguarded;
+    };
+    // A scan feeds it front to back: read ahead of it. Only advice, so a refusal changes nothing.
+    posix.madvise(@constCast(m.ptr), m.len, posix.MADV.SEQUENTIAL) catch {};
+    return .{ .bytes = m, .token = token };
+}
+
+/// Release a guarded mapping. Returns `zeroedFrom` as it was at the end.
+pub fn unmapGuarded(g: Guarded) ?usize {
+    if (is_windows) {
+        unmapFile(g.bytes);
+        return null;
+    }
+    const zeroed = fault.unguard(g.token);
+    posix.munmap(g.bytes);
+    return zeroed;
+}
+
+/// Whether a Windows file is on a local fixed disk, as GetDriveType's DRIVE_FIXED: a disk
+/// device that is neither removable nor remote. Asked of the handle, so no path is needed.
+fn localFixed(handle: windows.HANDLE) bool {
+    const DeviceInfo = extern struct { device_type: u32, characteristics: u32 };
+    const file_device_disk = 0x07;
+    const file_removable_media = 0x01;
+    const file_remote_device = 0x10;
+    var iosb: windows.IO_STATUS_BLOCK = undefined;
+    var info: DeviceInfo = undefined;
+    if (windows.ntdll.NtQueryVolumeInformationFile(handle, &iosb, &info, @sizeOf(DeviceInfo), .Device) != .SUCCESS) return false;
+    return info.device_type & 0xffff == file_device_disk and info.characteristics & (file_removable_media | file_remote_device) == 0;
 }
 
 /// Reserve `len` bytes of zeroed, writable memory. Nothing is resident, or counted as private
@@ -144,6 +223,28 @@ test "a file mapping sees the file's bytes" {
     const mapping = try mapFile(file.handle, data.len);
     defer unmapFile(mapping);
     try std.testing.expectEqualSlices(u8, &data, mapping);
+}
+
+test "a guarded mapping sees the file's bytes, and zeros from where the file was cut" {
+    if (!fault.supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const page = std.heap.pageSize();
+    const data = try std.testing.allocator.alloc(u8, 4 * page + 100);
+    defer std.testing.allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 31 | 1);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = data });
+    const file = try tmp.dir.openFile(io, "f", .{ .mode = .read_write });
+    defer file.close(io);
+    const g = try mapGuarded(file.handle, data.len);
+    try std.testing.expectEqualSlices(u8, data, g.bytes);
+    try std.testing.expectEqual(@as(?usize, null), g.zeroedFrom());
+    try file.setLength(io, 2 * page);
+    try std.testing.expectEqualSlices(u8, data[0 .. 2 * page], g.bytes[0 .. 2 * page]);
+    try std.testing.expect(std.mem.allEqual(u8, g.bytes[2 * page ..], 0));
+    try std.testing.expectEqual(@as(?usize, 2 * page), g.zeroedFrom());
+    try std.testing.expectEqual(@as(?usize, 2 * page), unmapGuarded(g));
 }
 
 test "a reserved region is zeroed, writable, and usable after a discard" {

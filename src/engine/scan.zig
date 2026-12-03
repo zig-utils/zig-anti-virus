@@ -6,11 +6,10 @@
 //!   scan deadline count across the whole tree, and objects are scanned to `layerscan.max_depth`.
 //! - Every object becomes one contiguous, read-only view: a memory slice, a subslice of its
 //!   parent, a stream child materialised once (`Walker.materialize`, scratch or a spill file),
-//!   or a file range mapped read-only (`rt/vm.mapFile`; the SIGBUS guard for a file truncated
-//!   under the scan is a later stage). The pipeline installs its own `ParseFn`: per object it
-//!   types the whole view and plans its passes, feeds the view to the walker, finishes the
-//!   passes, then walks its children with `fmt/scan.walk`, so recursion goes through the same
-//!   `Walker.child` the format parsers use.
+//!   or a file range mapped read-only and guarded (`rt/vm.mapGuarded`). The pipeline installs
+//!   its own `ParseFn`: per object it types the whole view and plans its passes, feeds the view
+//!   to the walker, finishes the passes, then walks its children with `fmt/scan.walk`, so
+//!   recursion goes through the same `Walker.child` the format parsers use.
 //! - The raw pass is fused (`Raw`): each block the walker feeds steps the body scan over every
 //!   absolute 64 KiB sub-block it completes, then goes through the whole-file hashers and the
 //!   text and HTML normalisers, so the view is read once for all of them. `Walker.feed` stays
@@ -33,11 +32,22 @@
 //!   file included) past `max_depth`.
 //! - A root file that reads back shorter than its stat, or not at all, is `limited` by
 //!   `file_changed`: its bytes are never mapped past the end the read found.
+//! - A file truncated while it is mapped (the root over 1 MiB, a spilled child or form) reads as
+//!   zeros from the page that faulted (rt/fault.zig) instead of ending the process. The scan
+//!   then notes `file_changed`, as it does when the root's closing stat differs from its
+//!   opening one in size or modification time; either makes the result environmental, and
+//!   a scan that would otherwise be clean is `limited` by `file_changed`. A
+//!   detection that may rest on those zeros is `limited` by `file_changed`: a body match whose
+//!   span reaches the first zero page, a hash or a logical signature over a mapping that was
+//!   hit (a logical verdict can rest on any subsig, or on one being absent), and anything found
+//!   in a form, decoded child or other object made from a view that was hit, where the bytes
+//!   cannot be traced back. A body match wholly before the first zero page stands.
 //!
 //! `init` is the only call that allocates: the worker's 64 MiB scratch reservation, with a
 //! fixed region below every scan for the bodyscan scratch, the logical state, the regex
 //! scratch, the executable header arrays and the HTML normalisers.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const layerscan = @import("layerscan.zig");
 const result_mod = @import("result.zig");
@@ -62,6 +72,7 @@ const logical = @import("../match/logical.zig");
 const regex_pool = @import("../match/regex_pool.zig");
 const hashidx = @import("../match/hashidx.zig");
 const rt_vm = @import("../rt/vm.zig");
+const fault = @import("../rt/fault.zig");
 const io_small = @import("../rt/io_small.zig");
 
 pub const Engine = layerscan.Engine;
@@ -101,6 +112,11 @@ const Frame = struct {
     truncated: bool = false,
     /// Its raw size.
     size: u64 = 0,
+    /// Its view, while its object is scanned.
+    view: []const u8 = &.{},
+    /// Its view is not part of its parent's: decoded, or made from it (a form's data URI, its
+    /// JavaScript file, an extracted script).
+    derived: bool = false,
 };
 
 /// A growable buffer in the worker's scratch: it grows in place while it is the last
@@ -144,7 +160,7 @@ fn Collector(comptime T: type) type {
 
 /// The bytes a form collector holds, as one slice: its scratch buffer, or its spill file
 /// mapped (into `map`, unmapped by the form's owner). Null when the spill cannot be read back.
-fn formBytes(p: *Pipeline, c: *const collect.Collector, map: *?rt_vm.Mapping) ?[]const u8 {
+fn formBytes(p: *Pipeline, c: *const collect.Collector, map: *?rt_vm.Guarded) ?[]const u8 {
     const sp = c.spill orelse return c.buf[0..c.len];
     return p.fileView(sp.source().file, map, false) catch null;
 }
@@ -172,7 +188,7 @@ const Forms = struct {
     /// Why it ended, noted when the forms are used.
     events: std.EnumSet(limits.Event) = .empty,
     /// Spilled outputs mapped for matching: the three forms, then the data URIs.
-    maps: [4]?rt_vm.Mapping = @splat(null),
+    maps: [4]?rt_vm.Guarded = @splat(null),
 
     /// Start normalising `len` bytes of input. `f` stays in place until `deinit`.
     fn start(f: *Forms, p: *Pipeline, len: u64) void {
@@ -252,7 +268,7 @@ const Forms = struct {
     fn deinit(f: *Forms) void {
         for (&f.out) |*c| c.deinit();
         f.durls.deinit();
-        for (f.maps) |m| if (m) |mapping| rt_vm.unmapFile(mapping);
+        for (f.maps) |m| if (m) |mapping| f.p.unmap(mapping);
     }
 };
 
@@ -307,7 +323,7 @@ fn textNormalizer() text_norm.Normalizer {
 const TextForm = struct {
     norm: text_norm.Normalizer,
     out: collect.Collector,
-    map: ?rt_vm.Mapping = null,
+    map: ?rt_vm.Guarded = null,
 
     fn start(t: *TextForm, p: *Pipeline, len: usize) void {
         // The form is never longer than its input.
@@ -339,9 +355,9 @@ const TextForm = struct {
         return null;
     }
 
-    fn deinit(t: *TextForm) void {
+    fn deinit(t: *TextForm, p: *Pipeline) void {
         t.out.deinit();
-        if (t.map) |m| rt_vm.unmapFile(m);
+        if (t.map) |m| p.unmap(m);
     }
 };
 
@@ -443,7 +459,7 @@ const Raw = struct {
             r.matching = false;
             p.endPass();
         }
-        if (r.text_on) r.text.deinit();
+        if (r.text_on) r.text.deinit(p);
         if (r.html_on) r.html.deinit();
     }
 };
@@ -457,7 +473,27 @@ pub const Probe = struct {
     busy_feeds: u64 = 0,
     /// Walks of an object's children.
     walks: u64 = 0,
+    /// Guarded mappings released after a fault made part of them zero, and whether the root's
+    /// was one of them.
+    zeroed_maps: u32 = 0,
+    root_zeroed: bool = false,
 };
+
+/// Seams for tests, absent from other builds.
+const Seams = if (builtin.is_test) struct {
+    /// Called with each object's file range once it is mapped, before it is fed (`depth` 0 is
+    /// the root's own file, deeper ones spills).
+    mapped: ?struct {
+        ctx: *anyopaque,
+        call: *const fn (ctx: *anyopaque, file: Source.FileRange, depth: u8) void,
+    } = null,
+    /// Nothing can be mapped safely, as for a Windows file off local fixed volumes.
+    unguarded: bool = false,
+    /// Scratch has no room to read a file into.
+    no_room: bool = false,
+    /// The root's closing stat fails.
+    stat_fails: bool = false,
+} else struct {};
 
 /// An extracted script fed as a derived stream (an OLE2 VBA module), collected while it is fed
 /// and scanned as a child of its container when it ends.
@@ -532,8 +568,16 @@ pub const Pipeline = struct {
     /// one runs at a time, and never while children are walked (asserted in debug builds).
     busy: bool = false,
     probe: Probe = .{},
+    seams: Seams = .{},
     settled: bool = false,
     result: Result = .{},
+    /// The file `scanFile` was given and its stat then, checked again once the scan ends.
+    root_file: ?Io.File = null,
+    root_stat: Io.File.Stat = undefined,
+    /// The root's mapping while it is mapped, as addresses.
+    root_map: ?struct { lo: usize, hi: usize } = null,
+    /// Where in the root's file the detection's bytes are, when they are in its mapping.
+    root_span: ?struct { lo: u64, hi: u64 } = null,
 
     /// The worker's pipeline over `engine`, which must outlive it. The only allocating call.
     pub fn init(gpa: std.mem.Allocator, io: Io, engine: *const Engine) !*Pipeline {
@@ -584,14 +628,19 @@ pub const Pipeline = struct {
     pub fn scanSource(p: *Pipeline, src: Source, name: []const u8) Result {
         p.beginRoot();
         p.walker.scan(src, name) catch {};
-        return p.endRoot();
+        return p.endRoot(name);
     }
 
     /// Scan an open file of `stat.size` bytes. A file of 1 MiB or less is read once into
     /// scratch; a larger one is mapped read-only. A file that reads back shorter than `stat`
-    /// is `limited` by `file_changed`.
+    /// is `limited` by `file_changed`, and so is a scan that would be clean when the file's size
+    /// or modification time is not `stat`'s once the scan ends.
     pub fn scanFile(p: *Pipeline, file: Io.File, stat: Io.File.Stat, name: []const u8) Result {
-        return p.scanSource(.{ .file = .{ .file = file, .len = stat.size } }, name);
+        p.beginRoot();
+        p.root_file = file;
+        p.root_stat = stat;
+        p.walker.scan(.{ .file = .{ .file = file, .len = stat.size } }, name) catch {};
+        return p.endRoot(name);
     }
 
     fn beginRoot(p: *Pipeline) void {
@@ -606,6 +655,9 @@ pub const Pipeline = struct {
         p.probe = .{};
         p.settled = false;
         p.result = .{};
+        p.root_file = null;
+        p.root_map = null;
+        p.root_span = null;
         const e = p.engine;
         if (e.cdb) |table| p.hook = .{
             .table = table,
@@ -632,13 +684,49 @@ pub const Pipeline = struct {
         };
     }
 
-    fn endRoot(p: *Pipeline) Result {
+    fn endRoot(p: *Pipeline, name: []const u8) Result {
+        if (p.root_file) |file| p.closingStat(file);
         var r = p.result;
         r.events = result_mod.eventBits(p.tracker.raised);
+        // Bytes that changed under the scan cannot vouch for the file (design section 8): a
+        // scan that found nothing in them is limited, not clean.
+        if (r.verdict == .clean and r.hasEvent(.file_changed)) {
+            r.verdict = .limited;
+            r.limit = @backingInt(limits.Event.file_changed);
+            r.object_size = p.frames[0].size;
+            r.object_type = @backingInt(p.frames[0].child_type);
+            r.setPath(name);
+        }
         for ([_]limits.Event{ .scan_time, .big_window_budget, .file_changed }) |ev| {
             if (r.hasEvent(ev)) r.flags.environmental = true;
         }
         return r;
+    }
+
+    /// The root file stat again: a size or modification time other than the opening stat's
+    /// notes `file_changed`. A detection in the root's mapping whose span reaches past a new,
+    /// shorter end is `limited` by it: the tail of the last page past the end reads zero with
+    /// no fault, so no guard saw it. A stat that fails cannot say the file is as it was (an
+    /// NFS file replaced on the server fails with ESTALE): it counts as one cut to nothing.
+    fn closingStat(p: *Pipeline, file: Io.File) void {
+        p.root_file = null;
+        const size: u64 = if (p.statAgain(file)) |st| blk: {
+            if (st.size == p.root_stat.size and st.mtime.nanoseconds == p.root_stat.mtime.nanoseconds) return;
+            break :blk st.size;
+        } else |_| 0;
+        p.tracker.note(.file_changed);
+        const span = p.root_span orelse return;
+        if (p.result.verdict != .found or span.hi <= size) return;
+        const r = &p.result;
+        r.verdict = .limited;
+        r.limit = @backingInt(limits.Event.file_changed);
+        r.kind = .none;
+        r.sig = result_mod.no_sig;
+        r.offset = 0;
+        r.end = 0;
+        r.name = @splat(0);
+        r.name_len = 0;
+        r.flags.name_truncated = false;
     }
 
     /// Record the scan's decision (the first one only) and stop the walk.
@@ -673,11 +761,56 @@ pub const Pipeline = struct {
         end: u64 = 0,
         type: types.ClType,
         stream: result_mod.Stream = .raw,
+        /// The bytes `start` and `end` are offsets in: the view, or the form matched.
+        bytes: []const u8,
     };
 
-    /// A detection in the object being scanned.
+    /// A detection in the object being scanned. One that may rest on zeros a guarded mapping
+    /// put where its file was cut is `limited` by `file_changed` instead.
     fn found(p: *Pipeline, h: Hit) error{Halted} {
+        if (p.zeroedUnder(h)) {
+            p.tracker.note(.file_changed);
+            return p.limited(.file_changed, h.type, h.stream);
+        }
         return p.settle(.{ .verdict = .found, .kind = h.kind, .sig = h.sig, .start = h.start, .end = h.end, .type = h.type, .stream = h.stream, .path = p.walker.path.get(), .depth = p.tracker.depth });
+    }
+
+    /// Whether `h` may rest on zero pages (rt/fault.zig). From the detection outward: its span,
+    /// then the view a form was made from, then for each derived object the view it was made
+    /// from, up to the root. Any of them in a guarded mapping whose first zero page it reaches
+    /// decides. Only a body match rests on its span alone: a hash covers the whole view, and a
+    /// logical signature's span is only the last subsig match it touched, while its verdict
+    /// can rest on any other subsig, or on one being absent, anywhere in the view. On the way,
+    /// the span's place in the root's mapping is recorded for the closing stat.
+    fn zeroedUnder(p: *Pipeline, h: Hit) bool {
+        if (p.settled or h.bytes.len == 0) return false;
+        const base = @intFromPtr(h.bytes.ptr);
+        const whole = h.kind != .body;
+        var lo = base + if (whole) 0 else @as(usize, @intCast(h.start));
+        var hi = base + if (whole) h.bytes.len else @as(usize, @intCast(h.end));
+        var d = p.tracker.depth;
+        var form = h.stream != .raw;
+        while (true) {
+            if (fault.find(lo)) |g| {
+                if (g.first) |first| if (hi > first) return true;
+                if (p.root_map) |m| if (p.root_span == null and lo >= m.lo and hi <= m.hi) {
+                    p.root_span = .{ .lo = lo - m.lo, .hi = hi - m.lo };
+                };
+            }
+            if (form) {
+                form = false;
+            } else {
+                if (d == 0) return false;
+                if (!p.frames[d].derived) {
+                    d -= 1;
+                    continue;
+                }
+                d -= 1;
+            }
+            const v = p.frames[d].view;
+            lo = @intFromPtr(v.ptr);
+            hi = lo + v.len;
+        }
     }
 
     /// A pass of the object being scanned that a limit kept from deciding.
@@ -704,8 +837,8 @@ pub const Pipeline = struct {
         // The view: as given, materialised once, or mapped.
         var mat: ?Walker.Materialized = null;
         defer if (mat) |*m| m.deinit(w.io);
-        var mapping: ?rt_vm.Mapping = null;
-        defer if (mapping) |m| rt_vm.unmapFile(m);
+        var mapping: ?rt_vm.Guarded = null;
+        defer if (mapping) |m| p.unmap(m);
         var positional = src;
         if (src == .stream) {
             const st = src.stream;
@@ -724,6 +857,8 @@ pub const Pipeline = struct {
                     w.limit(.memory);
                     return;
                 },
+                // A root that cannot be mapped safely nor read whole.
+                error.Unmappable => return p.hashOnly(f),
                 // A spill that cannot be read back is reported as `materialize` reports one it
                 // cannot write.
                 error.ReadFailed => if (mat != null) {
@@ -739,6 +874,16 @@ pub const Pipeline = struct {
             .stream => unreachable,
         };
         frame.size = view.len;
+        frame.view = view;
+        if (d > 0) {
+            const parent = p.frames[d - 1].view;
+            const at = @intFromPtr(view.ptr);
+            frame.derived = at < @intFromPtr(parent.ptr) or at + view.len > @intFromPtr(parent.ptr) + parent.len;
+        }
+        if (mapping) |m| {
+            if (d == 0) p.root_map = .{ .lo = @intFromPtr(m.bytes.ptr), .hi = @intFromPtr(m.bytes.ptr) + m.bytes.len };
+            if (builtin.is_test) if (p.seams.mapped) |h| h.call(h.ctx, positional.file, d);
+        }
         try w.begin(obj);
         const plan = p.planObject(obj, view, mode);
         if (!p.fused or plan.kind == .none or plan.kind == .slice) {
@@ -769,21 +914,22 @@ pub const Pipeline = struct {
         }
     }
 
-    /// A positional file range as a view: mapped, or read into scratch when mapping fails. A
-    /// root of `io_small.file_in_memory_max` bytes or less reaches here only when its one read
-    /// in `Walker.scan` came up short or failed: it is read again and never mapped, since a
-    /// mapping at its stat size would fault past the end that read found. A read that fails
-    /// gives its buffer back.
-    fn fileView(p: *Pipeline, f: Source.FileRange, mapping: *?rt_vm.Mapping, root: bool) error{ OutOfMemory, ReadFailed }![]const u8 {
+    /// A positional file range as a view: mapped and guarded, or read into scratch when it
+    /// cannot be mapped. A root of `io_small.file_in_memory_max` bytes or less reaches here only
+    /// when its one read in `Walker.scan` came up short or failed: it is read again and never
+    /// mapped, since a mapping at its stat size would fault past the end that read found. A
+    /// read that fails gives its buffer back. `Unmappable` is a root that cannot be mapped
+    /// safely here and does not fit scratch.
+    fn fileView(p: *Pipeline, f: Source.FileRange, mapping: *?rt_vm.Guarded, root: bool) error{ OutOfMemory, ReadFailed, Unmappable }![]const u8 {
         const end = std.math.cast(usize, f.offset + f.len) orelse return error.OutOfMemory;
         const off: usize = @intCast(f.offset);
         if (!root or f.len > io_small.file_in_memory_max) {
-            if (rt_vm.mapFile(f.file.handle, end)) |m| {
+            const unguarded = if (p.mapGuarded(f.file.handle, end)) |m| {
                 mapping.* = m;
-                return m[off..end];
-            } else |_| {}
+                return m.bytes[off..end];
+            } else |err| err == error.Unguarded;
             // A large read takes no more scratch than a materialised child may.
-            if (!p.walker.scratchRoom(end - off)) return error.OutOfMemory;
+            if (!p.roomFor(end - off)) return if (root and unguarded) error.Unmappable else error.OutOfMemory;
         }
         const a = p.scratch.allocator();
         const buf = try a.alloc(u8, end - off);
@@ -792,6 +938,66 @@ pub const Pipeline = struct {
             return error.ReadFailed;
         };
         return buf;
+    }
+
+    fn mapGuarded(p: *const Pipeline, handle: Io.File.Handle, len: usize) rt_vm.GuardError!rt_vm.Guarded {
+        if (builtin.is_test and p.seams.unguarded) return error.Unguarded;
+        return rt_vm.mapGuarded(handle, len);
+    }
+
+    fn statAgain(p: *const Pipeline, file: Io.File) Io.File.StatError!Io.File.Stat {
+        if (builtin.is_test and p.seams.stat_fails) return error.Unexpected;
+        return file.stat(p.io);
+    }
+
+    fn roomFor(p: *const Pipeline, n: usize) bool {
+        if (builtin.is_test and p.seams.no_room) return false;
+        return p.walker.scratchRoom(n);
+    }
+
+    /// Release a guarded mapping. One a fault made partly zero notes `file_changed`.
+    fn unmap(p: *Pipeline, m: rt_vm.Guarded) void {
+        const root = if (p.root_map) |r| r.lo == @intFromPtr(m.bytes.ptr) else false;
+        if (root) p.root_map = null;
+        if (rt_vm.unmapGuarded(m) == null) return;
+        p.tracker.note(.file_changed);
+        p.probe.zeroed_maps += 1;
+        if (root) p.probe.root_zeroed = true;
+    }
+
+    /// A root that cannot be mapped safely (`rt_vm.mapGuarded`: a Windows file off local fixed
+    /// volumes, a system with no fault guard) and does not fit scratch: only its whole-file
+    /// hashes are looked up, from positional reads a block at a time. Nothing else in it is
+    /// scanned, so unless a hash decides it, it is `limited` by `big_window_budget`.
+    fn hashOnly(p: *Pipeline, f: Source.FileRange) Error!void {
+        const w = &p.walker;
+        p.frames[0].size = f.len;
+        w.limit(.big_window_budget);
+        const e = p.engine;
+        var fh = hashscan.FileHashes.init(&e.hashes, f.len) orelse return p.limited(.big_window_budget, .any, .raw);
+        const a = p.scratch.allocator();
+        const block = a.alloc(u8, container.block_len) catch return p.limited(.big_window_budget, .any, .raw);
+        defer a.free(block);
+        const src: Source = .{ .file = f };
+        var at: u64 = 0;
+        while (at < f.len) {
+            const n = src.readAt(p.io, at, block[0..@intCast(@min(block.len, f.len - at))]) catch 0;
+            if (n == 0) break;
+            fh.update(block[0..n]);
+            at += n;
+        }
+        if (at != f.len) {
+            w.limit(.file_changed);
+            return p.limited(.file_changed, .any, .raw);
+        }
+        switch (fh.finish(&e.hashes)) {
+            // Read, not mapped: no guard to ask.
+            .infected => |sig| return p.settle(.{ .verdict = .found, .kind = .file_hash, .sig = sig, .end = f.len, .type = .any, .path = w.path.get(), .depth = 0 }),
+            .allowed => return,
+            .limited => |ev| p.tracker.note(ev),
+            .clean => {},
+        }
+        return p.limited(.big_window_budget, .any, .raw);
     }
 
     /// The object's passes, decided on its whole view: its type, and whether it is scanned at
@@ -839,7 +1045,7 @@ pub const Pipeline = struct {
         } else null;
         // The hash slot comes first: a body detection the fused loop already found waits.
         if (hashed) |v| switch (v) {
-            .infected => |sig| return p.found(.{ .kind = .file_hash, .sig = sig, .start = 0, .end = view.len, .type = t }),
+            .infected => |sig| return p.found(.{ .kind = .file_hash, .sig = sig, .start = 0, .end = view.len, .type = t, .bytes = view }),
             // An allowlisted file: nothing in it is reported.
             .allowed => return,
             .limited => |ev| p.tracker.note(ev),
@@ -938,7 +1144,7 @@ pub const Pipeline = struct {
     fn rawBody(p: *Pipeline, view: []const u8, target: u8, info: vm.FileInfo, t: types.ClType, handler: *?types.ClType, raw: ?*Raw) Error!void {
         const r = raw orelse return p.body(view, target, info, t, handler, .raw);
         if (!r.matching) return p.body(view, target, info, t, handler, .raw);
-        return p.judge(r.finish(p), t, handler, .raw);
+        return p.judge(r.finish(p), view, t, handler, .raw);
     }
 
     /// Section (.mdb/.msb) and import (.imp) hashes, for a PE whose headers libclamav reads.
@@ -949,7 +1155,7 @@ pub const Pipeline = struct {
         switch (hashscan.scanPe(p.io, &p.engine.hashes, .{ .memory = view }, &info, &block)) {
             .infected => |sig| {
                 const span = p.peHashSpan(view, &info, sig);
-                return p.found(.{ .kind = span.kind, .sig = sig, .start = span.start, .end = span.end, .type = t });
+                return p.found(.{ .kind = span.kind, .sig = sig, .start = span.start, .end = span.end, .type = t, .bytes = view });
             },
             .limited => |ev| p.tracker.note(ev),
             else => {},
@@ -982,7 +1188,7 @@ pub const Pipeline = struct {
         p.beginPass();
         const v = bodyscan.scanBufferScratch(&p.engine.body, data, file, &budget, &p.tracker, &p.state, .auto, null, p.body_scratch);
         p.endPass();
-        return p.judge(v, t, handler, stream);
+        return p.judge(v, data, t, handler, stream);
     }
 
     /// Take the bodyscan scratch and a fresh logical state for one body pass.
@@ -998,8 +1204,8 @@ pub const Pipeline = struct {
         p.busy = false;
     }
 
-    /// What a body pass's verdict means for the scan.
-    fn judge(p: *Pipeline, verdict: anyerror!bodyscan.Verdict, t: types.ClType, handler: *?types.ClType, stream: result_mod.Stream) Error!void {
+    /// What a body pass's verdict over `bytes` means for the scan.
+    fn judge(p: *Pipeline, verdict: anyerror!bodyscan.Verdict, bytes: []const u8, t: types.ClType, handler: *?types.ClType, stream: result_mod.Stream) Error!void {
         // The body stage returns no error today; one would be a limit here, never a clean.
         const v = verdict catch {
             p.tracker.note(.logical_state);
@@ -1014,7 +1220,7 @@ pub const Pipeline = struct {
                     return;
                 }
                 const kind: result_mod.Kind = if (p.isLogical(det.sig)) .logical else .body;
-                return p.found(.{ .kind = kind, .sig = det.sig, .start = det.start, .end = det.end, .type = t, .stream = stream });
+                return p.found(.{ .kind = kind, .sig = det.sig, .start = det.start, .end = det.end, .type = t, .stream = stream, .bytes = bytes });
             },
         }
     }
@@ -1137,7 +1343,12 @@ pub const Pipeline = struct {
         // it was clean, so it is the container's result.
         const outcome = layerscan.cdbOutcome(n.what) orelse return;
         const s: Settle = switch (outcome) {
-            .found => |sig| .{ .verdict = .found, .kind = .container_meta, .sig = sig, .type = frame.child_type, .path = n.path, .depth = d },
+            // The record was parsed from the container's view: if a cut made any of it zero,
+            // the record may be the zeros'.
+            .found => |sig| if (p.zeroedUnder(.{ .kind = .container_meta, .sig = sig, .type = frame.child_type, .bytes = frame.view })) blk: {
+                p.tracker.note(.file_changed);
+                break :blk .{ .verdict = .limited, .limit = .file_changed, .type = frame.child_type, .path = n.path, .depth = d };
+            } else .{ .verdict = .found, .kind = .container_meta, .sig = sig, .type = frame.child_type, .path = n.path, .depth = d },
             .limited => |ev| .{ .verdict = .limited, .limit = ev, .type = frame.child_type, .path = n.path, .depth = d },
             .clean => return,
         };
@@ -2791,4 +3002,530 @@ test "an HTML page or a GIF decided before its forms are used raises nothing the
     fused.feed_block = container.block_len;
     try testing.expect(fused.scanSource(.{ .memory = gif }, "x.gif").hasEvent(.html_normalize));
     try testing.expect(try sameResults(fused, seal, gif, "x.gif", &feeds));
+}
+
+/// A seam that truncates the file an object at `depth` is mapped from, once it is mapped and
+/// before it is fed: a file cut under the scan, at a known point, with no timing involved.
+const CutWhenMapped = struct {
+    depth: u8,
+    len: u64,
+    cuts: u32 = 0,
+
+    fn install(c: *CutWhenMapped, p: *Pipeline) void {
+        p.seams.mapped = .{ .ctx = c, .call = call };
+    }
+
+    fn call(ctx: *anyopaque, f: Source.FileRange, depth: u8) void {
+        const c: *CutWhenMapped = @ptrCast(@alignCast(ctx));
+        if (depth != c.depth) return;
+        f.file.setLength(testing.io, c.len) catch unreachable;
+        c.cuts += 1;
+    }
+};
+
+/// `n` bytes with no zero and no run of text in them, so a match on zeros can only be on zeros
+/// the cut left.
+fn binaryFill(out: []u8) void {
+    for (out, 0..) |*b, i| b.* = @truncate(0x80 | (i *% 7 +% 3));
+}
+
+/// Write `data` as `name` and scan it as a file, opened for writing so the seam can cut it.
+fn scanWritten(p: *Pipeline, dir: Io.Dir, name: []const u8, data: []const u8) !Result {
+    const io = testing.io;
+    try dir.writeFile(io, .{ .sub_path = name, .data = data });
+    const file = try dir.openFile(io, name, .{ .mode = .read_write });
+    defer file.close(io);
+    return p.scanFile(file, try file.stat(io), name);
+}
+
+test "a root file cut while it is mapped reads zeros past the cut: file_changed, environmental, no crash" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const before = "ZAVBEFOREPROBE";
+    const at_cut = "ZAVCUTPROBE";
+    // The second signature needs four zero bytes after its text: the file has none, so only
+    // the zeros a cut leaves can complete it.
+    const ndb = std.fmt.comptimePrint("Test.Cut.Before:0:*:{x}\nTest.Cut.Zeros:0:*:{x}00000000\n", .{ before, at_cut });
+    var engine = try testEngine(tmp.dir, "cut.zavdb", false, &.{.{ "t.ndb", ndb }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+
+    // 2 MiB, cut at 1 MiB: page aligned on every host, and past `file_in_memory_max`, so mapped.
+    const n = 2 * 1024 * 1024;
+    const cut = 1024 * 1024;
+    const data = try gpa.alloc(u8, n);
+    defer gpa.free(data);
+    binaryFill(data);
+    @memcpy(data[4096..][0..before.len], before);
+    @memcpy(data[cut - at_cut.len ..][0..at_cut.len], at_cut);
+
+    // Uncut: the first signature is found, the second cannot match, and nothing is noted.
+    const whole = try scanWritten(p, tmp.dir, "whole.bin", data);
+    try testing.expectEqual(result_mod.Verdict.found, whole.verdict);
+    try testing.expectEqualStrings("Test.Cut.Before", whole.nameText());
+    try testing.expectEqual(@as(u32, 0), whole.events);
+    try testing.expect(!whole.flags.environmental);
+    try testing.expectEqual(@as(u32, 0), p.probe.zeroed_maps);
+
+    var seam: CutWhenMapped = .{ .depth = 0, .len = cut };
+    seam.install(p);
+    defer p.seams.mapped = null;
+    // Cut: the detection before the cut stands, with the change noted.
+    const kept = try scanWritten(p, tmp.dir, "kept.bin", data);
+    try testing.expectEqual(@as(u32, 1), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.found, kept.verdict);
+    try testing.expectEqualStrings("Test.Cut.Before", kept.nameText());
+    try testing.expectEqual(@as(u64, 4096), kept.offset);
+    try testing.expectEqual(@as(u64, n), kept.object_size);
+    try testing.expect(kept.hasEvent(.file_changed));
+    try testing.expect(kept.flags.environmental);
+    try testing.expect(p.probe.root_zeroed);
+    try testing.expectEqual(@as(u32, 1), p.probe.zeroed_maps);
+
+    // Without the first signature, the second matches on the cut's zeros: limited, not found.
+    var cut_engine = try testEngine(tmp.dir, "cut2.zavdb", false, &.{.{ "t.ndb", std.fmt.comptimePrint("Test.Cut.Zeros:0:*:{x}00000000\n", .{at_cut}) }});
+    defer cut_engine.close(gpa);
+    const q = try Pipeline.init(gpa, io, &cut_engine);
+    defer q.deinit();
+    q.limits = .{ .max_scan_time_ms = 0 };
+    try testing.expectEqual(result_mod.Verdict.clean, (try scanWritten(q, tmp.dir, "clean.bin", data)).verdict);
+    seam.install(q);
+    const past = try scanWritten(q, tmp.dir, "past.bin", data);
+    try testing.expectEqual(@as(u32, 2), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.limited, past.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), past.limitEvent());
+    try testing.expectEqual(result_mod.no_sig, past.sig);
+    try testing.expectEqualStrings("", past.nameText());
+    try testing.expectEqualStrings("past.bin", past.pathText());
+    try testing.expect(past.flags.environmental);
+    try testing.expect(q.probe.root_zeroed);
+}
+
+test "a match on the zeros a cut leaves inside its last page, which no fault reports, is limited by the closing stat" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const at_cut = "ZAVCUTPROBE";
+    var engine = try testEngine(tmp.dir, "tail.zavdb", false, &.{.{ "t.ndb", std.fmt.comptimePrint("Test.Cut.Zeros:0:*:{x}00000000\n", .{at_cut}) }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    const n = 2 * 1024 * 1024;
+    // Mid-page: the rest of that page reads zero with no fault, and the first page that faults
+    // is the next one, past the match.
+    const cut = 1024 * 1024 + 100;
+    const data = try gpa.alloc(u8, n);
+    defer gpa.free(data);
+    binaryFill(data);
+    @memcpy(data[cut - at_cut.len ..][0..at_cut.len], at_cut);
+    var seam: CutWhenMapped = .{ .depth = 0, .len = cut };
+    seam.install(p);
+    const r = try scanWritten(p, tmp.dir, "tail.bin", data);
+    try testing.expectEqual(@as(u32, 1), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.limited, r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), r.limitEvent());
+    try testing.expectEqualStrings("", r.nameText());
+    try testing.expectEqual(@as(u64, 0), r.end);
+    try testing.expect(r.flags.environmental);
+    try testing.expect(p.probe.root_zeroed);
+}
+
+test "a whole-file hash over a mapping a cut made partly zero is limited, even when the zeros match" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The file ends in zeros, so the bytes read after the cut are the bytes it had: the digest
+    // still matches, but what was hashed was not the file.
+    const n = 2 * 1024 * 1024;
+    const cut = 1024 * 1024;
+    const data = try gpa.alloc(u8, n);
+    defer gpa.free(data);
+    binaryFill(data[0..cut]);
+    @memset(data[cut..], 0);
+    var md5: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(data, &md5, .{});
+    const hdb = try std.fmt.allocPrint(gpa, "{x}:{d}:Test.Cut.Hash\n", .{ md5, n });
+    defer gpa.free(hdb);
+    var engine = try testEngine(tmp.dir, "hash.zavdb", false, &.{.{ "t.hdb", hdb }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+
+    const whole = try scanWritten(p, tmp.dir, "whole.bin", data);
+    try testing.expectEqual(result_mod.Kind.file_hash, whole.kind);
+    try testing.expectEqualStrings("Test.Cut.Hash", whole.nameText());
+    try testing.expectEqual(@as(u32, 0), whole.events);
+
+    var seam: CutWhenMapped = .{ .depth = 0, .len = cut };
+    seam.install(p);
+    const r = try scanWritten(p, tmp.dir, "cut.bin", data);
+    try testing.expectEqual(@as(u32, 1), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.limited, r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), r.limitEvent());
+    try testing.expect(r.flags.environmental);
+}
+
+test "nested guards: a spilled child cut while the root's mapping is guarded too" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const at_cut = "ZAVCUTPROBE";
+    var engine = try testEngine(tmp.dir, "nest.zavdb", false, &.{.{ "t.ndb", std.fmt.comptimePrint("Test.Cut.Zeros:0:*:{x}00000000\n", .{at_cut}) }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    p.spill_dir = tmp.dir;
+    // A child past `memory_child_max`, so it spills and is mapped, inside a root past
+    // `file_in_memory_max`, so it is mapped too.
+    const n = container.memory_child_max + 1024 * 1024;
+    const cut = 4 * 1024 * 1024;
+    const child = try gpa.alloc(u8, n);
+    defer gpa.free(child);
+    binaryFill(child);
+    @memcpy(child[cut - at_cut.len ..][0..at_cut.len], at_cut);
+    const gz = try gzipStored(gpa, child);
+    defer gpa.free(gz);
+
+    const whole = try scanWritten(p, tmp.dir, "nest.bin.gz", gz);
+    try testing.expectEqual(result_mod.Verdict.clean, whole.verdict);
+    try testing.expectEqual(@as(u32, 0), whole.events);
+
+    var seam: CutWhenMapped = .{ .depth = 1, .len = cut };
+    seam.install(p);
+    const r = try scanWritten(p, tmp.dir, "nest.bin.gz", gz);
+    try testing.expectEqual(@as(u32, 1), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.limited, r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), r.limitEvent());
+    try testing.expectEqualStrings("nest.bin.gz/nest.bin", r.pathText());
+    try testing.expectEqual(@as(u8, 1), r.depth);
+    try testing.expect(r.flags.environmental);
+    // Only the spill's mapping was made zero; the root's, guarded all along, was not.
+    try testing.expectEqual(@as(u32, 1), p.probe.zeroed_maps);
+    try testing.expect(!p.probe.root_zeroed);
+}
+
+test "a container record (.cdb) parsed from a spill a cut made partly zero is limited" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The body signature never matches; it makes the raw pass read every view whole, past the
+    // cut, before the members are walked.
+    var engine = try testEngine(tmp.dir, "meta.zavdb", false, &.{
+        .{ "t.cdb", "Cdb.First:CL_TYPE_POSIX_TAR:*:^first\\.com$:*:*:*:*:*:*\n" },
+        .{ "t.ndb", std.fmt.comptimePrint("Test.Never:0:*:{x}\n", .{"ZAVNEVERPROBE"}) },
+    });
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    p.spill_dir = tmp.dir;
+    // A gzipped tar past `memory_child_max`, so the tar spills and is mapped: a small member
+    // the record names, then a large one.
+    const big = container.memory_child_max + 1024 * 1024;
+    const tar = try gpa.alloc(u8, 4 * 512 + big + 1024);
+    defer gpa.free(tar);
+    @memset(tar, 0);
+    tarHeader(tar[0..512], "first.com", 100);
+    binaryFill(tar[512..612]);
+    tarHeader(tar[1024..1536], "big.bin", big);
+    binaryFill(tar[1536..][0..big]);
+    const gz = try gzipStored(gpa, tar);
+    defer gpa.free(gz);
+
+    const whole = try scanWritten(p, tmp.dir, "meta.tar.gz", gz);
+    try testing.expectEqual(result_mod.Verdict.found, whole.verdict);
+    try testing.expectEqual(result_mod.Kind.container_meta, whole.kind);
+    try testing.expectEqualStrings("Cdb.First", whole.nameText());
+    try testing.expectEqual(@as(u32, 0), whole.events);
+
+    // The spill is cut in the second member's data. The record is before the cut and the root
+    // never changes, but what the walk parsed the record from is no longer what was decoded.
+    var seam: CutWhenMapped = .{ .depth = 1, .len = 4 * 1024 * 1024 };
+    seam.install(p);
+    const r = try scanWritten(p, tmp.dir, "meta.tar.gz", gz);
+    try testing.expectEqual(@as(u32, 1), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.limited, r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), r.limitEvent());
+    try testing.expectEqualStrings("meta.tar.gz/meta.tar/first.com", r.pathText());
+    try testing.expect(r.flags.environmental);
+    try testing.expectEqual(@as(u32, 1), p.probe.zeroed_maps);
+    try testing.expect(!p.probe.root_zeroed);
+}
+
+test "a root that changes size under the scan, with no fault, is noted by the closing stat" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const probe = "ZAVBEFOREPROBE";
+    var engine = try testEngine(tmp.dir, "grow.zavdb", false, &.{.{ "t.ndb", std.fmt.comptimePrint("Test.Grow:0:*:{x}\n", .{probe}) }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    // Grown after it is mapped: nothing faults, and the bytes scanned were the file's.
+    const n = 2 * 1024 * 1024;
+    const data = try gpa.alloc(u8, n);
+    defer gpa.free(data);
+    binaryFill(data);
+    @memcpy(data[100..][0..probe.len], probe);
+    var seam: CutWhenMapped = .{ .depth = 0, .len = n + 4096 };
+    seam.install(p);
+    const r = try scanWritten(p, tmp.dir, "grow.bin", data);
+    try testing.expectEqual(result_mod.Verdict.found, r.verdict);
+    try testing.expect(r.hasEvent(.file_changed));
+    try testing.expect(r.flags.environmental);
+    try testing.expectEqual(@as(u32, 0), p.probe.zeroed_maps);
+}
+
+test "a root that cannot be mapped safely nor read into scratch has only its hashes looked up" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const probe = "ZAVBEFOREPROBE";
+    const n = 2 * 1024 * 1024;
+    const data = try gpa.alloc(u8, n);
+    defer gpa.free(data);
+    binaryFill(data);
+    @memcpy(data[100..][0..probe.len], probe);
+    var md5: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(data, &md5, .{});
+    const hdb = try std.fmt.allocPrint(gpa, "{x}:{d}:Test.Unmapped.Hash\n", .{ md5, n });
+    defer gpa.free(hdb);
+    var engine = try testEngine(tmp.dir, "un.zavdb", false, &.{ .{ "t.hdb", hdb }, .{ "t.ndb", std.fmt.comptimePrint("Test.Unmapped.Body:0:*:{x}\n", .{probe}) } });
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    p.seams.unguarded = true;
+    // Read into scratch instead: scanned whole, the hash slot first.
+    const read = try scanWritten(p, tmp.dir, "a.bin", data);
+    try testing.expectEqual(result_mod.Kind.file_hash, read.kind);
+    try testing.expectEqual(@as(u32, 0), read.events);
+    // No room either: the hash alone decides it, and the budget is noted.
+    p.seams.no_room = true;
+    const hashed = try scanWritten(p, tmp.dir, "a.bin", data);
+    try testing.expectEqual(result_mod.Verdict.found, hashed.verdict);
+    try testing.expectEqualStrings("Test.Unmapped.Hash", hashed.nameText());
+    try testing.expect(hashed.hasEvent(.big_window_budget));
+    try testing.expect(hashed.flags.environmental);
+    // A file no hash names is limited: its body was never scanned.
+    data[0] ^= 1;
+    const unread = try scanWritten(p, tmp.dir, "b.bin", data);
+    try testing.expectEqual(result_mod.Verdict.limited, unread.verdict);
+    try testing.expectEqual(@as(?limits.Event, .big_window_budget), unread.limitEvent());
+    try testing.expectEqual(@as(u64, n), unread.object_size);
+}
+
+test "a logical signature over a mapping a cut made partly zero is limited, though its span is before the cut" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const present = "ZAVPRESENTPROBE";
+    const absent = "ZAVABSENTPROBE";
+    // True when the second subsig is absent: the cut takes it away, and the span the detection
+    // reports is the first subsig's, far before the cut.
+    const ldb = std.fmt.comptimePrint("Test.Cut.Absent;Engine:51-255,Target:0;0&1=0;{x};{x}\n", .{ present, absent });
+    var engine = try testEngine(tmp.dir, "absent.zavdb", false, &.{.{ "t.ldb", ldb }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    const n = 2 * 1024 * 1024;
+    const cut = 1024 * 1024;
+    const data = try gpa.alloc(u8, n);
+    defer gpa.free(data);
+    binaryFill(data);
+    @memcpy(data[100..][0..present.len], present);
+    @memcpy(data[cut + cut / 2 ..][0..absent.len], absent);
+
+    const whole = try scanWritten(p, tmp.dir, "whole.bin", data);
+    try testing.expectEqual(result_mod.Verdict.clean, whole.verdict);
+    try testing.expectEqual(@as(u32, 0), whole.events);
+
+    var seam: CutWhenMapped = .{ .depth = 0, .len = cut };
+    seam.install(p);
+    const r = try scanWritten(p, tmp.dir, "cut.bin", data);
+    try testing.expectEqual(@as(u32, 1), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.limited, r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), r.limitEvent());
+    try testing.expect(r.flags.environmental);
+    try testing.expect(p.probe.root_zeroed);
+}
+
+test "a detection in a mapped root whose closing stat fails is limited, as if the file were cut" {
+    // Only where a file is mapped guarded (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const probe = "ZAVBEFOREPROBE";
+    var engine = try testEngine(tmp.dir, "nostat.zavdb", false, &.{.{ "t.ndb", std.fmt.comptimePrint("Test.NoStat:0:*:{x}\n", .{probe}) }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    const n = 2 * 1024 * 1024;
+    const data = try gpa.alloc(u8, n);
+    defer gpa.free(data);
+    binaryFill(data);
+    @memcpy(data[100..][0..probe.len], probe);
+
+    const kept = try scanWritten(p, tmp.dir, "a.bin", data);
+    try testing.expectEqual(result_mod.Verdict.found, kept.verdict);
+    try testing.expectEqual(@as(u32, 0), kept.events);
+    // Nothing faulted and nothing changed that the scan can see, but nothing says the file
+    // is as it was either: a mid-page cut would look the same.
+    p.seams.stat_fails = true;
+    const r = try scanWritten(p, tmp.dir, "a.bin", data);
+    try testing.expectEqual(result_mod.Verdict.limited, r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), r.limitEvent());
+    try testing.expect(r.flags.environmental);
+    try testing.expectEqual(@as(u32, 0), p.probe.zeroed_maps);
+}
+
+test "a match in a text form made from a mapping a cut made partly zero is limited" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var engine = try testEngine(tmp.dir, "form.zavdb", false, &.{.{ "t.ndb", "Test.Text.Norm:7:*:7a61762070726f6265\n" }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    const line = "lorem ipsum dolor sit amet, plain text\n";
+    const n = 2 * 1024 * 1024;
+    const data = try gpa.alloc(u8, n);
+    defer gpa.free(data);
+    for (data, 0..) |*b, i| b.* = line[i % line.len];
+    const sample = "Hello ZAV \t\r\n PROBE world";
+    @memcpy(data[100..][0..sample.len], sample);
+
+    const whole = try scanWritten(p, tmp.dir, "whole.txt", data);
+    try testing.expectEqual(result_mod.Verdict.found, whole.verdict);
+    try testing.expectEqual(result_mod.Stream.text_norm, whole.stream);
+    try testing.expectEqual(@as(u32, 0), whole.events);
+
+    // The match's offsets are in the form, which is not the mapping: what decides is that the
+    // form was made from a view the cut reached.
+    var seam: CutWhenMapped = .{ .depth = 0, .len = 1024 * 1024 };
+    seam.install(p);
+    const r = try scanWritten(p, tmp.dir, "cut.txt", data);
+    try testing.expectEqual(@as(u32, 1), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.limited, r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), r.limitEvent());
+    try testing.expect(r.flags.environmental);
+    try testing.expect(p.probe.root_zeroed);
+}
+
+test "a match in a child decoded from a mapping a cut made partly zero is limited" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const probe = "ZAVBEFOREPROBE";
+    var engine = try testEngine(tmp.dir, "decoded.zavdb", false, &.{.{ "t.ndb", std.fmt.comptimePrint("Test.Decoded:0:*:{x}\n", .{probe}) }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    // A child under `memory_child_max`, so it is decoded into scratch, not mapped, inside a
+    // root past `file_in_memory_max`, so the root is mapped.
+    const n = 2 * 1024 * 1024;
+    const child = try gpa.alloc(u8, n);
+    defer gpa.free(child);
+    binaryFill(child);
+    // Across the end of the first stored block, so the root holds it only split by the next
+    // block's header: it is found in the child alone.
+    @memcpy(child[65535 - 5 ..][0..probe.len], probe);
+    const gz = try gzipStored(gpa, child);
+    defer gpa.free(gz);
+
+    const whole = try scanWritten(p, tmp.dir, "dec.bin.gz", gz);
+    try testing.expectEqual(result_mod.Verdict.found, whole.verdict);
+    try testing.expectEqual(@as(u8, 1), whole.depth);
+    try testing.expectEqual(@as(u32, 0), whole.events);
+
+    var seam: CutWhenMapped = .{ .depth = 0, .len = 1024 * 1024 };
+    seam.install(p);
+    const r = try scanWritten(p, tmp.dir, "dec.bin.gz", gz);
+    try testing.expectEqual(@as(u32, 1), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.limited, r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), r.limitEvent());
+    try testing.expectEqual(@as(u8, 1), r.depth);
+    try testing.expect(r.flags.environmental);
+    try testing.expect(p.probe.root_zeroed);
+}
+
+test "a spill a cut made partly zero, with nothing found, is limited by file_changed" {
+    // Only where a file is mapped guarded and can be cut while it is (not Windows).
+    if (!fault.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var engine = try testEngine(tmp.dir, "quiet.zavdb", false, &.{.{ "t.ndb", std.fmt.comptimePrint("Test.Never:0:*:{x}\n", .{"ZAVNEVERPROBE"}) }});
+    defer engine.close(gpa);
+    const p = try Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.limits = .{ .max_scan_time_ms = 0 };
+    p.spill_dir = tmp.dir;
+    const n = container.memory_child_max + 1024 * 1024;
+    const child = try gpa.alloc(u8, n);
+    defer gpa.free(child);
+    binaryFill(child);
+    const gz = try gzipStored(gpa, child);
+    defer gpa.free(gz);
+
+    const whole = try scanWritten(p, tmp.dir, "quiet.bin.gz", gz);
+    try testing.expectEqual(result_mod.Verdict.clean, whole.verdict);
+    try testing.expectEqual(@as(u32, 0), whole.events);
+    try testing.expect(!whole.flags.environmental);
+
+    // The root never changes and nothing is found: only releasing the spill's mapping can say
+    // that what was scanned was not what was decoded.
+    var seam: CutWhenMapped = .{ .depth = 1, .len = 4 * 1024 * 1024 };
+    seam.install(p);
+    const r = try scanWritten(p, tmp.dir, "quiet.bin.gz", gz);
+    try testing.expectEqual(@as(u32, 1), seam.cuts);
+    try testing.expectEqual(result_mod.Verdict.limited, r.verdict);
+    try testing.expectEqual(@as(?limits.Event, .file_changed), r.limitEvent());
+    try testing.expectEqualStrings("quiet.bin.gz", r.pathText());
+    try testing.expect(r.hasEvent(.file_changed));
+    try testing.expect(r.flags.environmental);
+    try testing.expectEqual(@as(u32, 1), p.probe.zeroed_maps);
+    try testing.expect(!p.probe.root_zeroed);
 }
