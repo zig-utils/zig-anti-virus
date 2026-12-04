@@ -323,6 +323,24 @@ const StackRun = struct {
     }
 };
 
+/// The stack to ask for so a thread's code has `usable` bytes of it. glibc carves the thread's
+/// static TLS out of the stack it is given and refuses a stack too small to hold it: std keeps a
+/// 256 KiB signal stack in TLS (`std.options.signal_stack_size`), so a 256 KiB request cannot
+/// start a thread at all. There the TLS, and room for glibc's own thread block, is added on top.
+/// musl and Zig's own threads map TLS beside the stack, and macOS allocates it apart.
+fn stackFor(usable: usize) usize {
+    if (builtin.os.tag != .linux or !builtin.link_libc or !builtin.abi.isGnu()) return usable;
+    var tls: usize = 0;
+    std.posix.dl_iterate_phdr(&tls, error{Unused}, struct {
+        fn add(info: *std.posix.dl_phdr_info, _: usize, total: *usize) error{Unused}!void {
+            for (info.phdr[0..info.phnum]) |ph| if (ph.type == .TLS) {
+                total.* += std.mem.alignForward(usize, ph.memsz, @max(ph.@"align", 1));
+            };
+        }
+    }.add) catch unreachable;
+    return usable + tls + 64 * 1024;
+}
+
 test "the deepest nests, large HTML and JavaScript, and mail scan on a 256 KiB stack" {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -342,7 +360,7 @@ test "the deepest nests, large HTML and JavaScript, and mail scan on a 256 KiB s
     main.run();
     if (main.err) |err| return err;
     var small: StackRun = .{ .p = p, .dir = tmp.dir, .objects = set, .out = got };
-    const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, StackRun.run, .{&small});
+    const thread = try std.Thread.spawn(.{ .stack_size = stackFor(256 * 1024) }, StackRun.run, .{&small});
     thread.join();
     if (small.err) |err| return err;
     var found: usize = 0;
