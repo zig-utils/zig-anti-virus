@@ -36,9 +36,11 @@ raw benign-file scans, the EICAR verdict and the measured hash-only memory envel
 5. **The runtime is a work-stealing pool, one worker per physical core.**
    - A bounded injector queue stops socket reads when workers are saturated.
    - Database reloads use epoch-based reclamation, so a reload adds no private memory.
-6. **I/O defaults to pread into a reused per-thread buffer.**
-   - mmap is used only for large random-access members, because munmap in a multithreaded process triggers TLB-shootdown IPIs [K].
-   - On Linux, io_uring batches open/statx/read/close for small files.
+6. **Small files are read whole; big roots are mapped behind a guard.**
+   - A root of 1 MiB or less is read into the worker's scratch in one pread. On Linux, io_uring batches open/statx/read/close for small files.
+   - The scan pipeline (P6.03) maps a larger root read-only as one view, behind a SIGBUS guard (`rt/fault.zig`): a page the file no longer has reads as zeros, and the scan reports `file_changed` instead of a clean verdict it cannot vouch for. A closing `fstat` that differs in size or mtime does the same. A mapping costs no private memory. Each big root costs one munmap and its TLB-shootdown IPIs [K]; E6 measures that against pread.
+   - Windows maps only files on local fixed volumes, where a mapped file cannot be truncated. Others are read into scratch when it has room, and otherwise get a hash-only pass.
+   - Amended 2026-12-02 (maintainer decision on P6.03). It replaces "pread into a reused per-thread buffer, mmap only for large random-access members". The layer scan still reads 256 KiB blocks until the pipeline is the default.
 7. **File extensions:** the compiled database is `.zavdb` and the CVE index is `.zavcve`. ClamAV already uses `.gdb` for phishing signatures, and neither new extension collides with ClamAV's list.
 
 ## 1. Building blocks
@@ -351,8 +353,8 @@ peak) and within one page in the focused test (260 before and 261 at peak).
 
 **I/O:**
 - The positional walker reads files up to 1 MiB into reused scan scratch. Format detection and parsing share that copy.
-- Larger root files are read in 256 KiB blocks, with sequential advice on Linux. The matcher still receives 64 KiB chunks for consistent limit accounting.
-- Large random access uses the positional source. Use mmap only when a parser requires a contiguous view beyond the in-memory cap.
+- The scan pipeline (`engine/scan.zig`) maps a larger root read-only and guarded, with sequential advice, and scans it as one contiguous view; the matcher is still fed 64 KiB blocks for consistent limit accounting. A decoded child over 8 MiB is spilled to an unlinked file and mapped the same way. See decision 6 for the guard and the Windows rule.
+- The layer scan, until the pipeline is the default, reads larger roots in 256 KiB blocks and uses the positional source for large random access.
 - Optional page-cache hygiene for bulk scans.
 - On Linux with io_uring support, batches of up to 64 entries link directory-relative `statx` and direct `openat`, then fixed-file `read` and `close`. `statx` takes the directory descriptor and name. The open completion supplies the allocated slot for the second batch. If setup fails, the worker uses pread and logs the fallback once per process.
 
@@ -395,7 +397,7 @@ Database pages are clean and reclaimable, so RSS and PSS are reported but never 
 | Binary | 0 (clean) |
 | Database mapping | 0 (hot set resident and clean) |
 | Engine and config | under 1 MB |
-| Per worker (read buffer, candidate ring, verify queue, logical table, normaliser buffers) | about 1.5 MB, trimmed when idle |
+| Per worker (candidate ring of 1024 with prefetch 12, verify scratch, logical table, JavaScript and HTML normalisers, executable headers, `.ftm` work arrays), carved below every scan mark | about 2.4 MiB plus regex scratch [E], counted only once touched; trimmed when idle (P6.01) |
 | Thread stacks | 64-128 KB touched each |
 | Connections | 64 KB each, with INSTREAM spilling past 256 KiB |
 | Regex cache | 4 MB cap |
@@ -519,7 +521,7 @@ bench/         corpus manifests, runner, memory sampler, clamd driver, gates
 | Private dirty, idle, 16 workers | 24 MB or less |
 | Private dirty, nominal load | 64 MB or less |
 | Reload peak delta | 2 MB or less |
-| Raw scan, PE partition | at least 1 GB/s per core |
+| Raw scan, PE partition: stages one and two | at least 1 GB/s per core (restated 2026-12-02: the full pipeline is recorded beside it, not held to it, and CI gates it on its ratio to stages one and two) |
 | Mixed corpus | at least 3x clamd, files/s and MB/s, same cores |
 | Small files (16 KB or less) on Linux | at least 40k files/s per core |
 | INSTREAM 1 MB, idle | p99 of 5 ms or less after the last byte |
@@ -598,3 +600,9 @@ Phase 4 outcomes ([P4 gate](experiments/P4-gate.md)) [M]:
 - **E4 met:** 4.4x to 24.3x a stage-one pass.
 - **E13 met for ClamAV PCRE:** 1,222 of 1,222 patterns compile in both, and no subject disagrees.
 - **Raw-file gate:** zav's layer scan agrees with `clamscan --bytecode=no --allmatch` on 36,554 of 36,554 samples built from the target-0 body and logical signatures of main and daily. Agreeing means both are clean, or zav's detection is among clamscan's.
+
+P6.03 outcomes, the scan pipeline ([results](../bench/results/pipeline-apple-m2-pro-2026-12-04.md)) [M]:
+- **Parity:** the pipeline gives the layer scan's verdicts on the raw-file gate (36,554 of 36,554), on the real-database cases (11,080 of 11,084, the 4 known differences), and in stream-stress mode, which maps every root through the guard and spills every stream child.
+- **Stages one and two:** 0.94 / 0.74 GB/s per core on B1 / B2 (Apple M2 Pro), against 1 GB/s.
+- **Full pipeline:** 22.6 / 53.8 MB/s, 41.5x / 13.8x slower than stages one and two, and 12% / 18% faster than the layer scan on the same files. About two thirds of the time is `.ftm` typing (one literal search per body magic over every object), per-object setup and the `.cdb` hook reloading regex programs per zip member; MD5 and SHA-256 are 5.5%. One 4 KiB object takes 143 µs at the median, against a 15 µs line.
+- **Ring and prefetch:** no cell of the matrix gains over 3%, so 1024 / 12 stays.

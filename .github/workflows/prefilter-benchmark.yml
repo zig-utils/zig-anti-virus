@@ -156,9 +156,10 @@ jobs:
           cat "$bench_dir/clamd-raw.txt"
       # P6.03: the full pipeline, the pipeline without whole-file hashing, and stages one and two
       # (the 1 GB/s target applies to these), with the ring and prefetch matrix; Markdown in
-      # pipeline.md. It fails when the full pipeline is more than 10 times slower than stages
-      # one and two on B1 or B2, a provisional line until the first recorded run sets one with a
-      # stated margin. Last, so a failed gate leaves every other measurement taken.
+      # pipeline.md. It fails when the full pipeline is more than 60 times slower than stages
+      # one and two on B1 or B2: the first recorded run measured 41.5x on B1 (bench/results/
+      # pipeline-apple-m2-pro-2026-12-04.md), and 60 leaves about 45% for runner differences.
+      # Last, so a failed gate leaves every other measurement taken.
       - name: Measure the scan pipeline beside stages one and two (P6.03)
         run: |
           set -eu
@@ -168,7 +169,7 @@ jobs:
           core=$(awk '/^Cpus_allowed_list:/ {split($2, ids, /[-,]/); print ids[1]}' /proc/self/status)
           status=0
           taskset -c "$core" ./zig-out/bin/pipeline-bench "$db" "$RUNNER_TEMP/corpus/B1" "$RUNNER_TEMP/corpus/B2" \
-            --partition 1 --rounds 3 --max-ratio 10 \
+            --partition 1 --rounds 3 --max-ratio 60 \
             --cvd "$HOME/clamav-db/main.cvd" --cvd "$HOME/clamav-db/daily.cvd" \
             --commit "$(git rev-parse HEAD)" --out "$bench_dir/pipeline.md" \
             > "$RUNNER_TEMP/pipeline-stdout.txt" 2> "$bench_dir/pipeline-stderr.txt" || status=$?
