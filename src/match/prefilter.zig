@@ -514,7 +514,7 @@ pub fn runnableKernels(out: *[8]*const Kernel) []*const Kernel {
 }
 
 /// Candidates between a slot prefetch and its probe.
-const prefetch_ahead = 12;
+pub const prefetch_ahead = 12;
 
 inline fn prefetchSlots(part: *const Partition, data: []const u8, c: Candidate) void {
     const f = part.filters[c.filter];
@@ -537,10 +537,16 @@ inline fn prefetchSlots(part: *const Partition, data: []const u8, c: Candidate) 
 
 /// Stage two over a batch of candidates.
 pub fn stage2(part: *const Partition, data: []const u8, cands: []const Candidate, sink: anytype, stats: ?*Stats) bool {
+    return stage2Ahead(prefetch_ahead, part, data, cands, sink, stats);
+}
+
+/// `stage2` with the slots of the candidate `ahead` places on prefetched (0: none). Only the
+/// timing depends on `ahead`; the pipeline bench sweeps it (bench/pipeline.zig).
+pub fn stage2Ahead(comptime ahead: usize, part: *const Partition, data: []const u8, cands: []const Candidate, sink: anytype, stats: ?*Stats) bool {
     for (cands, 0..) |c, ci| {
         // The slots a later candidate will probe, requested now: probes are independent, but a
         // probe's found-or-not branch mispredicts often enough to stall the loads behind it.
-        if (ci + prefetch_ahead < cands.len) prefetchSlots(part, data, cands[ci + prefetch_ahead]);
+        if (ahead > 0 and ci + ahead < cands.len) prefetchSlots(part, data, cands[ci + ahead]);
         const f = part.filters[c.filter];
         const pos: usize = c.pos;
         const kind: usize = switch (f.q) {
@@ -767,6 +773,74 @@ test "every planted atom is found: tiers A to D, nocase, wide, the end of the da
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "stage two hands the verifier the same candidates in the same order at every prefetch distance" {
+    var f = try fixture(&.{ "13a7c95be2f1408d77e3b1aa", "5be2f1408d77e3", "c95be2f1", "8185??f?ffff{4}81ad" });
+    defer f.deinit();
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    var data: [1 << 16]u8 = undefined;
+    r.bytes(&data);
+    // Plants, the last one at the very end, so a batch's last candidate is often a match.
+    var planted: std.ArrayList(struct { prog: usize, at: usize, sample: []const u8, anchor_start: usize }) = .empty;
+    defer planted.deinit(testing.allocator);
+    var sample_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer sample_arena.deinit();
+    for (0..f.programs.count()) |pi| {
+        const sample, const part_start = try sampleOf(sample_arena.allocator(), f.programs.get(pi), r);
+        for (0..64) |_| {
+            const at = r.uintLessThan(usize, data.len - sample.len);
+            @memcpy(data[at..][0..sample.len], sample);
+            try planted.append(testing.allocator, .{ .prog = pi, .at = at, .sample = sample, .anchor_start = at + part_start });
+        }
+    }
+    const last = f.programs.get(0);
+    const end_sample, const end_part = try sampleOf(sample_arena.allocator(), last, r);
+    @memcpy(data[data.len - end_sample.len ..], end_sample);
+    try planted.append(testing.allocator, .{ .prog = 0, .at = data.len - end_sample.len, .sample = end_sample, .anchor_start = data.len - end_sample.len + end_part });
+
+    // The oracle feeds stage two one candidate at a time: every candidate is a whole batch, the
+    // first and the last of it, with nothing to prefetch, so batch bounds and prefetch play no part.
+    var ring: [ring_len]Candidate = undefined;
+    var want: Collect = .{ .gpa = testing.allocator };
+    defer want.got.deinit(testing.allocator);
+    var pos: usize = 0;
+    while (pos < data.len) {
+        const n, const next = stage1(&f.part, &data, pos, data.len, &ring);
+        pos = next;
+        for (ring[0..n]) |*c| try testing.expect(stage2(&f.part, &data, c[0..1], &want, null));
+    }
+    try testing.expect(want.got.items.len >= 64);
+    for (planted.items) |p| {
+        // Overwritten by a later plant: no longer there.
+        if (!std.mem.eql(u8, data[p.at..][0..p.sample.len], p.sample)) continue;
+        var found = false;
+        for (want.got.items) |g| found = found or (g[0] == p.prog and g[1] == p.anchor_start);
+        try testing.expect(found);
+    }
+
+    var got: Collect = .{ .gpa = testing.allocator };
+    defer got.got.deinit(testing.allocator);
+    inline for (.{ 0, 1, 8, prefetch_ahead, 64, ring_len }) |ahead| {
+        got.got.clearRetainingCapacity();
+        pos = 0;
+        while (pos < data.len) {
+            const n, const next = stage1(&f.part, &data, pos, data.len, &ring);
+            pos = next;
+            try testing.expect(stage2Ahead(ahead, &f.part, &data, ring[0..n], &got, null));
+        }
+        try testing.expectEqualSlices([2]usize, want.got.items, got.got.items);
+    }
+    // And production's entry point, batched.
+    got.got.clearRetainingCapacity();
+    pos = 0;
+    while (pos < data.len) {
+        const n, const next = stage1(&f.part, &data, pos, data.len, &ring);
+        pos = next;
+        try testing.expect(stage2(&f.part, &data, ring[0..n], &got, null));
+    }
+    try testing.expectEqualSlices([2]usize, want.got.items, got.got.items);
 }
 
 test "the kernel and the scalar reference return the same candidates" {

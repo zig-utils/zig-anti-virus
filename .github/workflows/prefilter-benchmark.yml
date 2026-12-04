@@ -1,5 +1,12 @@
 name: Prefilter benchmark
 
+# E2 (docs/experiments/E2-prefilter.md) and the scan pipeline's throughput (P6.03,
+# bench/pipeline.zig) on the full main + daily database and the B1, B2 and S1 corpora, against a
+# single-thread clamd. Dispatch only. Every step is POSIX sh under `set -eu` (some runners
+# ignore `shell: bash`), and a measurement's output goes to a file before it is shown, so a
+# failing tool fails its step. The pipeline is gated on a ratio to stages one and two on the
+# same runner, as E4 is, never on an absolute MB/s line: the runners differ several times over.
+
 on:
   workflow_dispatch:
 
@@ -14,7 +21,7 @@ jobs:
   native:
     name: E2 (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -23,7 +30,7 @@ jobs:
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     defaults:
       run:
-        shell: bash
+        shell: sh
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
@@ -37,6 +44,7 @@ jobs:
           restore-keys: clamav-db-
       - name: Prepare ClamAV inputs
         run: |
+          set -eu
           test "$(uname -m)" = '${{ matrix.arch }}'
           python3 -m venv "$RUNNER_TEMP/cvd-tools"
           "$RUNNER_TEMP/cvd-tools/bin/pip" install --quiet cvdupdate
@@ -45,47 +53,63 @@ jobs:
           "$cvd" config set --dbdir "$HOME/clamav-db"
           "$cvd" update
           mkdir -p "$RUNNER_TEMP/e2"
-          {
-            git rev-parse HEAD
-            zig version
-            uname -sr
-            lscpu
-            sha256sum "$HOME/clamav-db/main.cvd" "$HOME/clamav-db/daily.cvd" | sed 's|  .*/|  |'
-            for input in main daily; do
-              head -c 512 "$HOME/clamav-db/$input.cvd" | cut -d: -f1-6
-              printf '\n'
-            done
-          } | tee "$RUNNER_TEMP/e2/inputs.txt"
+          inputs="$RUNNER_TEMP/e2/inputs.txt"
+          git rev-parse HEAD > "$inputs"
+          zig version >> "$inputs"
+          uname -sr >> "$inputs"
+          lscpu >> "$inputs"
+          for input in main daily; do
+            digest=$(sha256sum "$HOME/clamav-db/$input.cvd" | cut -d' ' -f1)
+            printf '%s  %s.cvd\n' "$digest" "$input" >> "$inputs"
+          done
+          for input in main daily; do
+            head -c 512 "$HOME/clamav-db/$input.cvd" | cut -d: -f1-6 >> "$inputs"
+            printf '\n' >> "$inputs"
+          done
+          cat "$inputs"
       - name: Verify and materialize the B1, B2 and S1 manifests
-        run: bun bench/fetch.ts B1 B2 S1 --out "$RUNNER_TEMP/corpus"
+        run: |
+          set -eu
+          bun bench/fetch.ts B1 B2 S1 --out "$RUNNER_TEMP/corpus"
       - name: Build the full atom set and measure the PE partition
         run: |
+          set -eu
           bench_dir="$RUNNER_TEMP/e2"
           db="$RUNNER_TEMP/e2.zavdb"
-          zig build prefilter -Doptimize=ReleaseFast -- compile "$db" "$HOME/clamav-db/main.cvd" "$HOME/clamav-db/daily.cvd" 2>&1 | tee "$bench_dir/compile.txt"
+          zig build prefilter -Doptimize=ReleaseFast -- compile "$db" "$HOME/clamav-db/main.cvd" "$HOME/clamav-db/daily.cvd" > "$bench_dir/compile.txt" 2>&1 || { cat "$bench_dir/compile.txt"; exit 1; }
+          cat "$bench_dir/compile.txt"
           core=$(awk '/^Cpus_allowed_list:/ {split($2, ids, /[-,]/); print ids[1]}' /proc/self/status)
-          printf 'Pinned CPU %s\n' "$core" | tee -a "$bench_dir/inputs.txt"
+          printf 'Pinned CPU %s\n' "$core" >> "$bench_dir/inputs.txt"
+          printf 'Pinned CPU %s\n' "$core"
           for corpus in B1 B2; do
-            taskset -c "$core" ./zig-out/bin/prefilter stages "$db" "$RUNNER_TEMP/corpus/$corpus" --partition 1 --rounds 5 2>&1 | tee "$bench_dir/$corpus.txt"
+            taskset -c "$core" ./zig-out/bin/prefilter stages "$db" "$RUNNER_TEMP/corpus/$corpus" --partition 1 --rounds 5 > "$bench_dir/$corpus.txt" 2>&1 || { cat "$bench_dir/$corpus.txt"; exit 1; }
+            cat "$bench_dir/$corpus.txt"
           done
           # The whole body scan (anchored index, prefilter, verify VM, deferred pass, logical
           # evaluation), files typed by magic, best of three scans per file.
           for corpus in B1 B2 S1; do
-            taskset -c "$core" ./zig-out/bin/prefilter scan "$db" "$RUNNER_TEMP/corpus/$corpus" --rounds 3 2>&1 | grep -v '^LIMITED\|^FOUND' | tee "$bench_dir/$corpus-scan.txt"
+            raw="$RUNNER_TEMP/$corpus-scan.raw"
+            taskset -c "$core" ./zig-out/bin/prefilter scan "$db" "$RUNNER_TEMP/corpus/$corpus" --rounds 3 > "$raw" 2>&1 || { cat "$raw"; exit 1; }
+            grep -v -e '^LIMITED' -e '^FOUND' "$raw" > "$bench_dir/$corpus-scan.txt" || true
+            cat "$bench_dir/$corpus-scan.txt"
           done
       # tools/diff/install_clamav.sh: apt where the runner allows sudo, otherwise unpacked into
-      # $RUNNER_TEMP, so the job also runs on the self-hosted ReviewOS runner.
+      # $RUNNER_TEMP, so the job also runs on a self-hosted runner without sudo.
       - name: Install ClamAV ${{ env.CLAMAV_VERSION }}
-        run: sh tools/diff/install_clamav.sh "$CLAMAV_VERSION"
+        run: |
+          set -eu
+          sh tools/diff/install_clamav.sh "$CLAMAV_VERSION"
       - name: Measure clamd raw scans on the same corpora
         run: |
+          set -eu
           bench_dir="$RUNNER_TEMP/e2"
           core=$(awk '/^Cpus_allowed_list:/ {split($2, ids, /[-,]/); print ids[1]}' /proc/self/status)
           clamd="$CLAMD"
           certs="$CLAMAV_CERTS"
           test -x "$clamd" && test -d "$certs"
           mkdir -p "$RUNNER_TEMP/e2-clamd-db"
-          ln -s "$HOME/clamav-db/"{main,daily}.cvd "$RUNNER_TEMP/e2-clamd-db/"
+          ln -s "$HOME/clamav-db/main.cvd" "$RUNNER_TEMP/e2-clamd-db/"
+          ln -s "$HOME/clamav-db/daily.cvd" "$RUNNER_TEMP/e2-clamd-db/"
           socket="$RUNNER_TEMP/e2-clamd.sock"
           config="$RUNNER_TEMP/e2-clamd.conf"
           cat > "$config" <<EOF
@@ -117,16 +141,40 @@ jobs:
           taskset -c "$core" "$clamd" --config-file "$config" > "$RUNNER_TEMP/e2-clamd.log" 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
-          for attempt in {1..120}; do
+          attempt=0
+          while [ "$attempt" -lt 120 ]; do
             if test -S "$socket"; then break; fi
             kill -0 "$pid" 2>/dev/null || break
             sleep 1
+            attempt=$((attempt + 1))
           done
           if ! test -S "$socket"; then
             tail -40 "$RUNNER_TEMP/e2-clamd.log"
             exit 1
           fi
-          python3 bench/e2/clamd_raw.py --socket "$socket" "$RUNNER_TEMP/corpus/B1" "$RUNNER_TEMP/corpus/B2" | tee "$bench_dir/clamd-raw.txt"
+          python3 bench/e2/clamd_raw.py --socket "$socket" "$RUNNER_TEMP/corpus/B1" "$RUNNER_TEMP/corpus/B2" > "$bench_dir/clamd-raw.txt" 2>&1 || { cat "$bench_dir/clamd-raw.txt"; exit 1; }
+          cat "$bench_dir/clamd-raw.txt"
+      # P6.03: the full pipeline, the pipeline without whole-file hashing, and stages one and two
+      # (the 1 GB/s target applies to these), with the ring and prefetch matrix; Markdown in
+      # pipeline.md. It fails when the full pipeline is more than 10 times slower than stages
+      # one and two on B1 or B2, a provisional line until the first recorded run sets one with a
+      # stated margin. Last, so a failed gate leaves every other measurement taken.
+      - name: Measure the scan pipeline beside stages one and two (P6.03)
+        run: |
+          set -eu
+          bench_dir="$RUNNER_TEMP/e2"
+          db="$RUNNER_TEMP/e2.zavdb"
+          zig build pipeline-bench -Doptimize=ReleaseFast -- --help > "$RUNNER_TEMP/pipeline-build.txt" 2>&1 || { cat "$RUNNER_TEMP/pipeline-build.txt"; exit 1; }
+          core=$(awk '/^Cpus_allowed_list:/ {split($2, ids, /[-,]/); print ids[1]}' /proc/self/status)
+          status=0
+          taskset -c "$core" ./zig-out/bin/pipeline-bench "$db" "$RUNNER_TEMP/corpus/B1" "$RUNNER_TEMP/corpus/B2" \
+            --partition 1 --rounds 3 --max-ratio 10 \
+            --cvd "$HOME/clamav-db/main.cvd" --cvd "$HOME/clamav-db/daily.cvd" \
+            --commit "$(git rev-parse HEAD)" --out "$bench_dir/pipeline.md" \
+            > "$RUNNER_TEMP/pipeline-stdout.txt" 2> "$bench_dir/pipeline-stderr.txt" || status=$?
+          if [ -f "$bench_dir/pipeline.md" ]; then cat "$bench_dir/pipeline.md"; else cat "$RUNNER_TEMP/pipeline-stdout.txt"; fi
+          tail -20 "$bench_dir/pipeline-stderr.txt"
+          exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

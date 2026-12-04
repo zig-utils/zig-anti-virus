@@ -380,6 +380,35 @@ pub fn build(b: *std.Build) void {
     io_check_step.dependOn(&b.addInstallArtifact(io_check, .{}).step);
     io_check_step.dependOn(&run_io_check.step);
 
+    // P6.03: the scan pipeline's throughput beside stages one and two, on a compiled database and
+    // the benign corpora, with the ring and prefetch matrix (bench/pipeline.zig). Installed with
+    // the step, so zig-out/bin/pipeline-bench can be rerun and pinned to a core.
+    // The engine is built optimised, whatever -Doptimize says, as for the kernel benchmarks.
+    const pipeline_bench = b.addExecutable(.{
+        .name = "pipeline-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/pipeline.zig"),
+            .target = target,
+            .optimize = .fast,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zav", .module = fastEngine(b, target) }},
+        }),
+    });
+    const run_pipeline_bench = b.addRunArtifact(pipeline_bench);
+    run_pipeline_bench.addPassthruArgs();
+    const pipeline_bench_step = b.step("pipeline-bench", "Scan pipeline throughput per core against stages one and two (pass db and corpus dirs after --; --help lists the options)");
+    pipeline_bench_step.dependOn(&b.addInstallArtifact(pipeline_bench, .{}).step);
+    pipeline_bench_step.dependOn(&run_pipeline_bench.step);
+    // Its ratio gate and its ring and prefetch batching, against the test build of the engine, so
+    // `zig build test` compiles the bench and adds no optimised engine build.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("bench/pipeline.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "zav", .module = zav }},
+    }) })).step);
+
     // P5.20: process memory and wall time on the adversarial corpus with default limits, N
     // workers sharing one big-window budget (docs/experiments/P5-adversarial-memory.md).
     const adversarial_mem = b.addExecutable(.{
@@ -404,15 +433,7 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench", "Run kernel benchmarks and write a JSON result file");
     if (b.lazyDependency("bench", .{ .target = target, .optimize = .fast })) |bench_dep| {
         // The engine itself is built optimised for benchmarks, whatever -Doptimize says.
-        const zav_fast = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = .fast,
-        });
-        addHashVariants(b, zav_fast, target, .fast);
-        zav_fast.addImport("xml", b.dependency("xml", .{ .target = target, .optimize = .fast }).module("xml"));
-        zav_fast.addImport("regex", b.dependency("regex", .{ .target = target, .optimize = .fast }).module("regex"));
-        zav_fast.addImport("mime", b.dependency("mime", .{ .target = target, .optimize = .fast }).module("mime"));
+        const zav_fast = fastEngine(b, target);
         const bench_exe = b.addExecutable(.{
             .name = "bench",
             .root_module = b.createModule(.{
@@ -429,6 +450,20 @@ pub fn build(b: *std.Build) void {
         run_bench.addPassthruArgs();
         bench_step.dependOn(&run_bench.step);
     }
+}
+
+/// The engine module built ReleaseFast, for the benchmarks, whatever -Doptimize says.
+fn fastEngine(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const zav_fast = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .fast,
+    });
+    addHashVariants(b, zav_fast, target, .fast);
+    zav_fast.addImport("xml", b.dependency("xml", .{ .target = target, .optimize = .fast }).module("xml"));
+    zav_fast.addImport("regex", b.dependency("regex", .{ .target = target, .optimize = .fast }).module("regex"));
+    zav_fast.addImport("mime", b.dependency("mime", .{ .target = target, .optimize = .fast }).module("mime"));
+    return zav_fast;
 }
 
 /// The public key, as 64 lowercase hex digits, of the test seed made of 32 `byte`s.

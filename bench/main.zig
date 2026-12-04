@@ -1,5 +1,9 @@
 //! `zig build bench -- <results.json>`: kernel micro-benchmarks with zig-bench. The end-to-end
-//! harness against clamd (corpora, memory sampling) lands with P6.15.
+//! harness against clamd (corpora, memory sampling) lands with P6.15; the scan pipeline's
+//! corpus throughput is `zig build pipeline-bench` (bench/pipeline.zig).
+//!
+//! `zig build bench -- <results.json> pipeline [db.zavdb]` times only one 4 KiB object end to
+//! end through a warm scan pipeline, on the built-in signatures or on a compiled database.
 const std = @import("std");
 const bench = @import("bench");
 const zav = @import("zav");
@@ -148,6 +152,21 @@ pub fn main(init: std.process.Init) !void {
     // `zig build bench -- <out.json> e7 [filter]`: only the decoder experiment
     // (docs/experiments/E7), optionally only the corpus files whose name contains `filter`.
     if (args.len > 2 and std.mem.eql(u8, args[2], "e7")) return decoderBenchmarks(init.io, init.gpa, if (args.len > 3) args[3] else "");
+    if (args.len > 2 and std.mem.eql(u8, args[2], "pipeline")) {
+        var suite = bench.BenchmarkSuite.init(init.gpa, init.io);
+        defer suite.deinit();
+        try std.Io.Dir.cwd().createDirPath(init.io, "zig-out/bench-data");
+        dir_global = try std.Io.Dir.cwd().openDir(init.io, "zig-out/bench-data", .{});
+        defer dir_global.close(init.io);
+        const engine = try pipelineBenchmark(init.io, init.gpa, &suite, if (args.len > 3) args[3] else null);
+        defer {
+            pipeline_warm.deinit();
+            engine.close(init.gpa);
+            init.gpa.destroy(engine);
+        }
+        suite.setBaseline(out_path);
+        return suite.run();
+    }
     if (args.len > 2 and std.mem.eql(u8, args[2], "deque")) {
         var suite = bench.BenchmarkSuite.init(init.gpa, init.io);
         defer suite.deinit();
@@ -210,6 +229,12 @@ pub fn main(init: std.process.Init) !void {
     try suite.add("logical state, 16 touched, 100k-signature table", logicalFile(1));
     try normaliserBenchmarks(init.io, init.gpa, &suite);
     try prefilterBenchmarks(init.io, init.gpa, &suite);
+    const pipeline_engine = try pipelineBenchmark(init.io, init.gpa, &suite, null);
+    defer {
+        pipeline_warm.deinit();
+        pipeline_engine.close(init.gpa);
+        init.gpa.destroy(pipeline_engine);
+    }
     try decoderBenchmarks(init.io, init.gpa, "");
     suite.setBaseline(out_path);
     try suite.run();
@@ -329,6 +354,74 @@ fn privateDirtyKiB(io: std.Io) ?u64 {
         return std.fmt.parseInt(u64, parts.next() orelse return null, 10) catch null;
     }
     return null;
+}
+
+// The scan pipeline per object (P6.03, the 15 us line of docs/DESIGN.md section 11): one 4 KiB
+// object end to end through a warm pipeline, typing, hashing, the body scan and the result.
+
+var pipeline_warm: *zav.engine.scan.Pipeline = undefined;
+var pipeline_object: [4096]u8 = undefined;
+const per_object_line_ns: f64 = 15_000;
+
+fn pipelineObject() void {
+    const r = pipeline_warm.scanSource(.{ .memory = &pipeline_object }, "object");
+    sink +%= @backingInt(r.verdict) +% r.events;
+}
+
+/// A warm pipeline over the built-in signatures (compiled into `dir_global`) or over `db_path`,
+/// its median and p99 per object printed, and the case added to `suite`. The caller closes the
+/// engine and deinits `pipeline_warm`.
+fn pipelineBenchmark(io: std.Io, gpa: std.mem.Allocator, suite: *bench.BenchmarkSuite, db_path: ?[]const u8) !*zav.engine.layerscan.Engine {
+    const engine = try gpa.create(zav.engine.layerscan.Engine);
+    errdefer gpa.destroy(engine);
+    if (db_path) |path| {
+        engine.* = try .open(gpa, io, std.Io.Dir.cwd(), path, .{ .allow_unsigned = true });
+    } else {
+        var c = zav.compile.compiler.Compiler.init(gpa);
+        defer c.deinit();
+        try c.addBuiltin();
+        _ = try c.write(io, dir_global, "pipeline.zavdb", .{ .db_version = 1 });
+        engine.* = try .open(gpa, io, dir_global, "pipeline.zavdb", .{ .allow_unsigned = true });
+    }
+    errdefer engine.close(gpa);
+    pipeline_warm = try .init(gpa, io, engine);
+    pipeline_warm.spill_dir = dir_global;
+    var prng = std.Random.DefaultPrng.init(0x4b1b);
+    prng.random().bytes(&pipeline_object);
+    // Warm: the fixed region, the regex scratch and the caches.
+    for (0..1000) |_| pipelineObject();
+    const n = 20_000;
+    const times = try gpa.alloc(u64, n);
+    defer gpa.free(times);
+    for (times) |*t| {
+        const start = std.Io.Clock.awake.now(io);
+        pipelineObject();
+        t.* = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+    }
+    std.mem.sort(u64, times, {}, std.sort.asc(u64));
+    const median: f64 = @floatFromInt(times[n / 2]);
+    const p99: f64 = @floatFromInt(times[n * 99 / 100]);
+    if (db_path) |p| {
+        std.debug.print("pipeline: one 4 KiB object end to end, warm, {s}: median {d:.2} us, p99 {d:.2} us over {d} objects; the per-object line is {d:.0} us, {s}\n", .{
+            std.fs.path.basename(p),
+            median / 1e3,
+            p99 / 1e3,
+            n,
+            per_object_line_ns / 1e3,
+            if (p99 <= per_object_line_ns) "met at p99" else if (median <= per_object_line_ns) "met at the median, missed at p99" else "missed",
+        });
+    } else {
+        // The built-in rules are whole-file hashes only: no body prefilter, FTM, logical or YARA
+        // tables, so none of the per-object costs the line is about run. No verdict against it.
+        std.debug.print("pipeline: one 4 KiB object end to end, warm, built-in signatures (hash rules only): median {d:.2} us, p99 {d:.2} us over {d} objects; not the {d:.0} us measurement, which is `zig build bench -- <out.json> pipeline <main+daily .zavdb>`\n", .{
+            median / 1e3,
+            p99 / 1e3,
+            n,
+            per_object_line_ns / 1e3,
+        });
+    }
+    try suite.add("pipeline, one 4 KiB object end to end (warm)", pipelineObject);
+    return engine;
 }
 
 // Normalisers (P5.07, P5.08): MB/s over 1 MiB of generated markup and text.
