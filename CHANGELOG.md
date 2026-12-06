@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.0 - 2026-12-06
+
+- feat(update): add ClamAV CVD/cdiff updater, low-priority compile, atomic swap, and zav update CLI (a62d24c)
+- feat(host): reuse persisted scan cache with isolated host verdict bits (6fa49b5)
+- test(cache): add E10 scan-cache fault injection suite and speedup results (c3d348c)
+- feat(cli,diff): default zav scan, zav-diff, and gate to the scan pipeline (aee2755)
+
 ## v0.3.0 - 2026-12-06
 
 - perf(cli): configure std_options.signal_stack_size in zav and zavd (605b31c)
