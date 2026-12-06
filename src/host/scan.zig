@@ -11,6 +11,7 @@ const suppress = @import("suppress.zig");
 const host_mod = @import("host.zig");
 const pkgs = @import("linux/packages.zig");
 const cache_mod = @import("cache.zig");
+const engine_cache = @import("../engine/cache.zig");
 const procfs = @import("linux/procfs.zig");
 const baseline_mod = @import("baseline.zig");
 
@@ -108,11 +109,14 @@ pub const Scan = struct {
     pkgdb_tried: bool = false,
     /// Digests of files already hashed, by inode, ctime, mtime and size.
     file_cache: cache_mod.Cache,
+    /// Shared persisted engine seqlock scan cache (`scan-cache.zavc`) for host-check verdicts.
+    scan_cache_store: ?engine_cache.ScanCache = null,
     procs: ?std.ArrayList(procfs.Process) = null,
     /// Drift state from the last accepted scan (empty and disabled without a state directory).
     baseline: baseline_mod.Baseline,
 
     pub const cache_file = "file-cache.zavc";
+    pub const engine_cache_file = "scan-cache.zavc";
 
     pub fn init(gpa: std.mem.Allocator, h: Host, options: Options) Scan {
         var s: Scan = .{
@@ -127,6 +131,9 @@ pub const Scan = struct {
         if (options.state_dir) |d| {
             s.file_cache.load(h.io, d, cache_file) catch {};
             s.baseline.load(h.io, d) catch {};
+            if (engine_cache.ScanCache.open(h.io, d, engine_cache_file, .{})) |sc| {
+                s.scan_cache_store = sc;
+            } else |_| {}
         }
         return s;
     }
@@ -135,6 +142,7 @@ pub const Scan = struct {
         if (s.pkgdb) |*db| db.deinit();
         if (s.procs) |*p| p.deinit(s.gpa);
         s.file_cache.deinit();
+        if (s.scan_cache_store) |*sc| sc.close();
         s.baseline.deinit();
         s.findings.deinit(s.gpa);
         s.suppressed.deinit(s.gpa);
@@ -242,6 +250,7 @@ pub const Scan = struct {
 
     /// Run the selected checks from `registry`, then finalize the report.
     pub fn runChecks(s: *Scan, registry: []const Check) !void {
+        if (s.scan_cache_store) |*sc| s.file_cache.attachEngineCache(sc);
         for (registry) |c| {
             if (!s.selected(c)) continue;
             if (s.options.suppressions) |cfg| if (cfg.disables(c.id)) |e| {

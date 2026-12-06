@@ -7,6 +7,8 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const Host = @import("host.zig").Host;
+const engine_cache = @import("../engine/cache.zig");
+const scan_cache = @import("../engine/scan_cache.zig");
 
 pub const Algo = enum(u8) { md5 = 1, sha1 = 2, sha256 = 3, sha384 = 4, sha512 = 5 };
 
@@ -35,12 +37,48 @@ const Key = struct { dev: u64, ino: u64, algo: u8 };
 pub const Cache = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, Record) = .empty,
+    /// Optional shared persisted engine seqlock cache (`scan-cache.zavc`) for host-check verdicts
+    /// stored under separate `flag_host_check_clean` / `flag_host_integrity_ok` bits.
+    engine_cache: ?*engine_cache.ScanCache = null,
     hits: u64 = 0,
     misses: u64 = 0,
+    bytes_read: u64 = 0,
+    bytes_skipped: u64 = 0,
     dirty: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) Cache {
         return .{ .gpa = gpa };
+    }
+
+    pub fn attachEngineCache(c: *Cache, sc: *engine_cache.ScanCache) void {
+        c.engine_cache = sc;
+    }
+
+    pub fn hostCacheKey(st: sys.Stat, check_tag: u64) scan_cache.CacheKey {
+        return .{
+            .dev = st.dev,
+            .ino = st.ino,
+            .size = st.size,
+            .mtime_ns = clampNs(st.mtime_ns),
+            .ctime_ns = clampNs(st.ctime_ns),
+            .db_version = 0,
+            .options = check_tag,
+        };
+    }
+
+    /// Ask the shared persisted engine cache whether `st` was previously checked clean under
+    /// `check_tag` (with separate host-check verdict bits, never colliding with malware verdicts).
+    pub fn isHostClean(c: *const Cache, st: sys.Stat, check_tag: u64) bool {
+        const sc = c.engine_cache orelse return false;
+        const key = hostCacheKey(st, check_tag);
+        return sc.probeHost(&key, engine_cache.flag_host_check_clean);
+    }
+
+    /// Record a host-check clean result for `st` into the shared persisted engine cache.
+    pub fn markHostClean(c: *Cache, st: sys.Stat, check_tag: u64) void {
+        const sc = c.engine_cache orelse return;
+        const key = hostCacheKey(st, check_tag);
+        sc.insertHost(&key, engine_cache.flag_host_check_clean);
     }
 
     pub fn deinit(c: *Cache) void {
@@ -134,6 +172,7 @@ pub fn digestLen(algo: Algo) usize {
 pub fn digestFile(h: Host, path: []const u8, algo: Algo, cache: ?*Cache, out: *[64]u8) !struct { digest: []const u8, cached: bool, stat: sys.Stat } {
     const st = try h.stat(path, true);
     if (cache) |c| if (c.lookup(st, algo)) |d| {
+        c.bytes_skipped +|= st.size;
         @memcpy(out[0..d.len], d);
         return .{ .digest = out[0..d.len], .cached = true, .stat = st };
     };
@@ -141,6 +180,7 @@ pub fn digestFile(h: Host, path: []const u8, algo: Algo, cache: ?*Cache, out: *[
     defer file.close(h.io);
     var read_buf: [64 * 1024]u8 = undefined;
     var reader = file.reader(h.io, &read_buf);
+    var total_read: u64 = 0;
     const len = digestLen(algo);
     switch (algo) {
         inline else => |a| {
@@ -158,12 +198,20 @@ pub fn digestFile(h: Host, path: []const u8, algo: Algo, cache: ?*Cache, out: *[
                     error.ReadFailed => return reader.err.?,
                 };
                 hasher.update(chunk);
+                total_read += chunk.len;
                 reader.interface.toss(chunk.len);
             }
             hasher.final(out[0..H.digest_length]);
         },
     }
-    if (cache) |c| try c.store(st, algo, out[0..len]);
+    if (cache) |c| {
+        c.bytes_read +|= total_read;
+        try c.store(st, algo, out[0..len]);
+        if (c.engine_cache) |sc| {
+            const key = Cache.hostCacheKey(st, @backingInt(algo));
+            sc.insertHost(&key, engine_cache.flag_host_check_clean | engine_cache.flag_host_integrity_ok);
+        }
+    }
     return .{ .digest = out[0..len], .cached = false, .stat = st };
 }
 
@@ -207,4 +255,88 @@ test "cache hits only while size, mtime and ctime are unchanged, and survives a 
     defer bad.deinit();
     try bad.loadBytes(bytes.items[0 .. bytes.items.len - 1]);
     try std.testing.expectEqual(@as(u32, 0), bad.map.count());
+}
+
+test "host_cache P7.10: shared engine scan cache isolates host vs malware verdict bits and cuts repeat read bytes >= 95%" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Fixture = @import("host.zig").Fixture;
+
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    var state = std.testing.tmpDir(.{});
+    defer state.cleanup();
+
+    // Create 16 files of 4 KiB each (64 KiB total).
+    var body: [4096]u8 = @splat('H');
+    var paths: [16][32]u8 = undefined;
+    var path_lens: [16]usize = undefined;
+    for (0..16) |i| {
+        const p = std.fmt.bufPrint(&paths[i], "/usr/bin/host_bin_{d:0>2}", .{i}) catch unreachable;
+        path_lens[i] = p.len;
+        body[0] = @intCast('A' + i);
+        try fx.file(p, &body);
+    }
+
+    const h = fx.host(.linux);
+
+    // Virtual clock 60s in the future so freshly created fixture files pass the 2s racy rule.
+    var future_now: i64 = engine_cache.wallClockNs() + 60 * std.time.ns_per_s;
+    const Clock = struct {
+        fn now(ctx: ?*anyopaque) i64 {
+            return @as(*const i64, @ptrCast(@alignCast(ctx.?))).*;
+        }
+    };
+    var sc = try engine_cache.ScanCache.open(io, state.dir, "scan-cache.zavc", .{
+        .bucket_count = 64,
+        .now_ns_fn = Clock.now,
+        .now_ns_ctx = &future_now,
+    });
+    defer sc.close();
+
+    // Run 1: cold deep host scan reads all 64 KiB and populates both file_cache and scan-cache.zavc.
+    var first_read: u64 = 0;
+    {
+        var c1 = Cache.init(gpa);
+        defer c1.deinit();
+        c1.attachEngineCache(&sc);
+        var out: [64]u8 = undefined;
+        for (0..16) |i| {
+            const p = paths[i][0..path_lens[i]];
+            const r = try digestFile(h, p, .sha256, &c1, &out);
+            try std.testing.expect(!r.cached);
+            c1.markHostClean(r.stat, 0x7001);
+        }
+        first_read = c1.bytes_read;
+        try std.testing.expectEqual(@as(u64, 16 * 4096), first_read);
+        try c1.save(io, state.dir, "file-cache.zavc");
+
+        // Verify verdict bit isolation: host-clean entry must NOT satisfy malware probe()!
+        const st0 = try h.stat(paths[0][0..path_lens[0]], true);
+        const host_key = Cache.hostCacheKey(st0, 0x7001);
+        try std.testing.expect(sc.probeHost(&host_key, engine_cache.flag_host_check_clean));
+        try std.testing.expect(!sc.probe(&host_key));
+        // Inserting malware-clean for the same key preserves both verdict bits.
+        sc.insert(&host_key);
+        try std.testing.expect(sc.probe(&host_key));
+        try std.testing.expect(sc.probeHost(&host_key, engine_cache.flag_host_check_clean));
+    }
+
+    // Run 2: reload persisted cache and repeat deep host scan -> 0 bytes read (100% reduction >= 95%).
+    {
+        var c2 = Cache.init(gpa);
+        defer c2.deinit();
+        try c2.load(io, state.dir, "file-cache.zavc");
+        c2.attachEngineCache(&sc);
+        var out: [64]u8 = undefined;
+        for (0..16) |i| {
+            const p = paths[i][0..path_lens[i]];
+            const r = try digestFile(h, p, .sha256, &c2, &out);
+            try std.testing.expect(r.cached);
+            try std.testing.expect(c2.isHostClean(r.stat, 0x7001));
+        }
+        try std.testing.expectEqual(@as(u64, 0), c2.bytes_read);
+        try std.testing.expectEqual(first_read, c2.bytes_skipped);
+        try std.testing.expect(c2.bytes_read * 20 <= first_read); // <= 5% (95%+ reduction)
+    }
 }

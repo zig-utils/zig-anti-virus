@@ -33,6 +33,12 @@ pub const magic_bytes = [8]u8{ 'Z', 'A', 'V', 'C', '0', '0', '0', '1' };
 pub const format_version: u32 = 1;
 pub const verdict_clean: u8 = 0;
 pub const sync_every_writes: u32 = 256;
+/// Verdict bit: file scanned clean against the malware engine (`Pipeline`).
+pub const flag_malware_clean: u8 = 1 << 0;
+/// Verdict bit: file scanned clean by host-protection checks (`src/host/`).
+pub const flag_host_check_clean: u8 = 1 << 1;
+/// Verdict bit: file integrity/package digest verified by host checks.
+pub const flag_host_integrity_ok: u8 = 1 << 2;
 
 pub const Header = extern struct {
     magic: [8]u8 = magic_bytes,
@@ -272,7 +278,7 @@ pub const ScanCache = struct {
                 _ = self.stats.torn_reads.fetchAdd(1, .monotonic);
                 continue;
             }
-            if (copy.verdict == verdict_clean and copy.ino == key.ino and copy.fingerprint == fp) {
+            if (copy.verdict == verdict_clean and (copy.flags & flag_malware_clean) != 0 and copy.ino == key.ino and copy.fingerprint == fp) {
                 if (copy.db_version == want_ver) {
                     _ = self.stats.hits.fetchAdd(1, .monotonic);
                     return .exact_hit;
@@ -360,9 +366,47 @@ pub const ScanCache = struct {
         }
     }
 
-    /// Insert a CLEAN verdict under `key`, enforcing the 2-second racy-timestamp rule and
-    /// seqlock write ordering.
+    /// Lock-free seqlock probe for host-check verdicts carrying all bits in `required_flags`
+    /// (isolated from malware-scan verdicts via separate `Entry.flags` bits).
+    pub fn probeHost(self: *ScanCache, key: *const scan_cache.CacheKey, required_flags: u8) bool {
+        if (required_flags == 0) return false;
+        _ = self.stats.probes.fetchAdd(1, .monotonic);
+        const fp = fingerprintOf(key);
+        const want_ver: u32 = @truncate(key.db_version);
+        const b = &self.buckets()[self.bucketIndex(key.dev, key.ino)];
+
+        for (&b.entries) |*slot| {
+            const s1 = @atomicLoad(u32, &slot.seq, .acquire);
+            if (s1 == 0 or (s1 & 1) != 0) continue;
+            const copy = readEntrySnapshot(slot);
+            const s2 = @atomicLoad(u32, &slot.seq, .seq_cst);
+            if (s1 != s2 or copy.crc != copy.computeCrc()) continue;
+            if (copy.verdict == verdict_clean and
+                (copy.flags & required_flags) == required_flags and
+                copy.ino == key.ino and
+                copy.fingerprint == fp and
+                copy.db_version == want_ver)
+            {
+                _ = self.stats.hits.fetchAdd(1, .monotonic);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Insert a host-check clean verdict with separate verdict bits (`host_flags`), preserving
+    /// any existing malware-clean bit on the same unchanged file entry.
+    pub fn insertHost(self: *ScanCache, key: *const scan_cache.CacheKey, host_flags: u8) void {
+        self.insertWithFlags(key, host_flags);
+    }
+
+    /// Insert a CLEAN malware-scan verdict under `key`, enforcing the 2-second racy-timestamp rule
+    /// and seqlock write ordering.
     pub fn insert(self: *ScanCache, key: *const scan_cache.CacheKey) void {
+        self.insertWithFlags(key, flag_malware_clean);
+    }
+
+    fn insertWithFlags(self: *ScanCache, key: *const scan_cache.CacheKey, new_flags: u8) void {
         const now = self.nowNs();
         if (isRacyTimestamp(key.mtime_ns, key.ctime_ns, now)) {
             _ = self.stats.racy_skips.fetchAdd(1, .monotonic);
@@ -375,9 +419,11 @@ pub const ScanCache = struct {
 
         const b = &self.buckets()[b_idx];
         const fp = fingerprintOf(key);
+        const ver32: u32 = @truncate(key.db_version);
 
         // Prefer updating an existing slot for the same inode, else an empty/torn slot, else round-robin eviction.
         var target_way: ?usize = null;
+        var merged_flags: u8 = new_flags;
         for (&b.entries, 0..) |*slot, w| {
             const seq = @atomicLoad(u32, &slot.seq, .acquire);
             if (seq == 0 or (seq & 1) != 0) {
@@ -386,6 +432,9 @@ pub const ScanCache = struct {
             }
             if (slot.ino == key.ino) {
                 target_way = w;
+                if (slot.fingerprint == fp and slot.db_version == ver32 and slot.verdict == verdict_clean and slot.crc == slot.computeCrc()) {
+                    merged_flags |= slot.flags;
+                }
                 break;
             }
         }
@@ -397,9 +446,9 @@ pub const ScanCache = struct {
             .crc = 0,
             .ino = key.ino,
             .fingerprint = fp,
-            .db_version = @truncate(key.db_version),
+            .db_version = ver32,
             .verdict = verdict_clean,
-            .flags = 0,
+            .flags = merged_flags,
         };
         new_entry.crc = new_entry.computeCrc();
 
