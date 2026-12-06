@@ -558,6 +558,8 @@ pub const Pipeline = struct {
     /// stream-stress mode sets 0, so every stream child goes through spill-and-map.
     memory_child_max: u64 = container.memory_child_max,
     scratch: scratch_mod.Scratch,
+    /// End of the engine-independent fixed region (before engine-dependent regex scratch).
+    fixed_base: usize = 0,
     /// The end of the fixed region: every scan starts here.
     base: usize = 0,
     body_scratch: *bodyscan.Scratch,
@@ -625,10 +627,6 @@ pub const Pipeline = struct {
         const a = p.scratch.allocator();
         p.body_scratch = try a.create(bodyscan.Scratch);
         p.state = try .init(a);
-        if (engine.body.regexes) |pool| {
-            const mem = try a.alignedAlloc(u8, .@"8", pool.scratchBytes(256));
-            p.regex = try regex_pool.Scratch.initBuffer(mem, pool, 256);
-        }
         p.exe = .{
             .pe_sections = try a.alloc(pe.Section, pe.max_sections),
             .elf_segments = try a.alloc(elf.Segment, elf.max_headers),
@@ -639,8 +637,24 @@ pub const Pipeline = struct {
         };
         p.html = try a.create(html_norm.Normalizer);
         p.js = try a.create(layerscan.JavascriptFile);
-        p.base = p.scratch.mark();
+        p.fixed_base = p.scratch.mark();
+        try p.rebindEngine(engine);
         return p;
+    }
+
+    /// Rebind this pipeline to a newly reloaded database engine in place, reusing the existing
+    /// scratch reservation with zero heap allocations. Must be called between scans.
+    pub fn rebindEngine(p: *Pipeline, engine: *const Engine) !void {
+        std.debug.assert(!p.busy);
+        p.scratch.release(p.fixed_base);
+        p.engine = engine;
+        p.regex = null;
+        if (engine.body.regexes) |pool| {
+            const a = p.scratch.allocator();
+            const mem = try a.alignedAlloc(u8, .@"8", pool.scratchBytes(256));
+            p.regex = try regex_pool.Scratch.initBuffer(mem, pool, 256);
+        }
+        p.base = p.scratch.mark();
     }
 
     pub fn deinit(p: *Pipeline) void {

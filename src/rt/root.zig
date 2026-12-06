@@ -3,6 +3,7 @@
 
 pub const deque = @import("deque.zig");
 pub const directory = @import("directory.zig");
+pub const epoch = @import("epoch.zig");
 pub const fault = @import("fault.zig");
 pub const io_small = @import("io_small.zig");
 pub const ioloop = @import("ioloop.zig");
@@ -14,6 +15,7 @@ pub const walk = @import("walk.zig");
 test {
     _ = deque;
     _ = directory;
+    _ = epoch;
     _ = fault;
     _ = io_small;
     _ = @import("ioloop_test.zig");

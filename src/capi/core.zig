@@ -250,6 +250,7 @@ pub const EngineHandle = struct {
     refs: std.atomic.Value(usize) = .init(1),
     lock: Io.Mutex = .init,
     active: *Snapshot,
+    active_id: std.atomic.Value(u64),
     limits: limits_mod.Limits,
     allow_unsigned: bool,
     detect_pua: bool,
@@ -288,6 +289,7 @@ pub const EngineHandle = struct {
             .gpa = gpa,
             .io = io,
             .active = snap,
+            .active_id = .init(snap.id),
             .limits = lim,
             .allow_unsigned = allow_unsigned,
             .detect_pua = detect_pua,
@@ -309,6 +311,10 @@ pub const EngineHandle = struct {
         }
     }
 
+    pub fn currentSnapshotId(e: *const EngineHandle) u64 {
+        return e.active_id.load(.acquire);
+    }
+
     pub fn acquireSnapshot(e: *EngineHandle) *Snapshot {
         e.lock.lockUncancelable(e.io);
         defer e.lock.unlock(e.io);
@@ -325,6 +331,7 @@ pub const EngineHandle = struct {
         e.lock.lockUncancelable(e.io);
         const old = e.active;
         e.active = next;
+        e.active_id.store(next.id, .release);
         e.lock.unlock(e.io);
         old.release();
     }
@@ -334,8 +341,10 @@ pub const EngineHandle = struct {
 pub const ScratchHandle = struct {
     gpa: std.mem.Allocator,
     engine: *EngineHandle,
+    /// Coarse snapshot reference held for the lifetime of this scratch (only swapped after a
+    /// reload, never acquired/released per scan).
+    snap: *Snapshot,
     pipeline: *scan_mod.Pipeline,
-    pipeline_snap_id: u64,
     /// Arena holding NUL-terminated signature names and container paths until the next scan call.
     strings: std.ArrayList(u8) = .empty,
     /// Reusable buffer for non-seekable fds and streaming scans.
@@ -346,7 +355,7 @@ pub const ScratchHandle = struct {
 
     pub fn init(gpa: std.mem.Allocator, engine: *EngineHandle) !*ScratchHandle {
         const snap = engine.acquireSnapshot();
-        defer snap.release();
+        errdefer snap.release();
         const pipeline = try scan_mod.Pipeline.init(gpa, engine.io, &snap.engine);
         errdefer pipeline.deinit();
         pipeline.limits = engine.limits;
@@ -356,8 +365,8 @@ pub const ScratchHandle = struct {
         s.* = .{
             .gpa = gpa,
             .engine = engine,
+            .snap = snap,
             .pipeline = pipeline,
-            .pipeline_snap_id = snap.id,
         };
         return s;
     }
@@ -367,22 +376,22 @@ pub const ScratchHandle = struct {
         s.strings.deinit(gpa);
         s.io_buf.deinit(gpa);
         s.pipeline.deinit();
+        s.snap.release();
         s.engine.release();
         gpa.destroy(s);
     }
 
-    fn ensurePipeline(s: *ScratchHandle, snap: *const Snapshot, flags: u32) !*scan_mod.Pipeline {
-        const target_engine = snap.view(flags);
-        if (s.pipeline_snap_id != snap.id) {
-            const next = try scan_mod.Pipeline.init(s.gpa, s.engine.io, target_engine);
-            next.limits = s.engine.limits;
-            s.pipeline.deinit();
-            s.pipeline = next;
-            s.pipeline_snap_id = snap.id;
+    fn ensurePipeline(s: *ScratchHandle, flags: u32) !*scan_mod.Pipeline {
+        if (s.engine.currentSnapshotId() != s.snap.id) {
+            const next = s.engine.acquireSnapshot();
+            errdefer next.release();
+            try s.pipeline.rebindEngine(next.view(flags));
+            s.snap.release();
+            s.snap = next;
         } else {
-            s.pipeline.engine = target_engine;
-            s.pipeline.limits = s.engine.limits;
+            s.pipeline.engine = s.snap.view(flags);
         }
+        s.pipeline.limits = s.engine.limits;
         return s.pipeline;
     }
 
@@ -453,11 +462,8 @@ pub const ScratchHandle = struct {
         const caller_size = out_raw.size;
         if (caller_size < @offsetOf(Result, "verdict") + @sizeOf(u32)) return .invalid_argument;
 
-        const snap = s.engine.acquireSnapshot();
-        defer snap.release();
-
         s.resetStrings();
-        const p = s.ensurePipeline(snap, flags) catch |err| return switch (err) {
+        const p = s.ensurePipeline(flags) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .internal_error,
         };
@@ -480,15 +486,12 @@ pub const ScratchHandle = struct {
         out_count.* = 0;
         if (cap > 0 and stride < @offsetOf(Result, "verdict") + @sizeOf(u32)) return .invalid_argument;
 
-        const snap = s.engine.acquireSnapshot();
-        defer snap.release();
-
         s.resetStrings();
-        const p = s.ensurePipeline(snap, flags) catch |err| return switch (err) {
+        const p = s.ensurePipeline(flags) catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             else => .internal_error,
         };
-        const eng = snap.view(flags);
+        const eng = s.snap.view(flags);
 
         if (data.len > p.limits.max_file_size) {
             if (cap > 0) {
@@ -591,10 +594,8 @@ pub const ScratchHandle = struct {
         };
         if (stat.kind == .directory) return .io_error;
         if (stat.kind == .file) {
-            const snap = s.engine.acquireSnapshot();
-            defer snap.release();
             s.resetStrings();
-            const p = s.ensurePipeline(snap, flags) catch |err| return switch (err) {
+            const p = s.ensurePipeline(flags) catch |err| return switch (err) {
                 error.OutOfMemory => .out_of_memory,
                 else => .internal_error,
             };
