@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.0 - 2026-12-06
+
+- feat(daemon): implement complete clamd wire protocol and zavd server (b2d3780)
+- feat(engine): raise max_depth from 8 to 17 with differential and stack evidence (67e552b)
+- perf(engine): replace per-object CompactMemo clear in beginWith with O(1) generation counter (8a7687a)
+- perf(match): cache loaded regex programs in worker scratch across container members (debade7)
+- fix(cdb): treat unmatched closing parenthesis as literal in POSIX ERE (d6f31b1)
+- feat(rt): add epoch-based database reload and reclamation (2225e85)
+
 ## v0.1.1 - 2026-12-06
 
 - fix(match): use ArrayList.initBuffer on trigger spill for Zig 0.17+ compatibility (77b601e)
