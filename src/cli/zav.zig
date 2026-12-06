@@ -149,6 +149,18 @@ fn buildCommands(gpa: std.mem.Allocator) !*Command {
     _ = cve_compile.setActionWithCode(cveCompileAction);
     _ = try cve.addCommand(cve_compile);
     _ = try root.addCommand(cve);
+
+    const update = try Command.init(gpa, "update", "Fetch ClamAV CVDs/feeds, compile out-of-process at low priority, swap atomically, and reload zavd");
+    _ = try update.addOption(Option.init("dir", "dir", "Directory for downloaded CVDs and update state (default .)", .string));
+    _ = try update.addOption(Option.init("db", "db", "Target compiled .zavdb path (default zav.zavdb)", .string));
+    _ = try update.addOption(Option.init("mirror", "mirror", "ClamAV mirror base URL", .string));
+    _ = try update.addOption(Option.init("reload-socket", "reload-socket", "zavd Unix socket path to send RELOAD after atomic swap", .string));
+    _ = try update.addOption(Option.init("guardian-url", "guardian-url", "Optional Guardian rule pack URL", .string));
+    _ = try update.addOption(Option.init("malwarebazaar-key", "malwarebazaar-key", "Optional MalwareBazaar API key (off by default; free terms limit use to not-for-profit purposes)", .string));
+    _ = try update.addOption(Option.init("allow-unverified", "allow-unverified", "Accept unverified CVDs (testing only)", .bool));
+    _ = try update.addOption(Option.init("dry-run", "dry-run", "Report planned fetches and actions without modifying files", .bool));
+    _ = update.setActionWithCode(updateAction);
+    _ = try root.addCommand(update);
     return root;
 }
 
@@ -466,6 +478,71 @@ fn report(ctx: *Command.ParseContext, path: []const u8, status: []const u8, deta
         // clamscan's line format, so existing tooling can parse it.
         if (std.mem.eql(u8, status, "FOUND")) try app.out.print("{s}: {s} FOUND\n", .{ path, d }) else try app.out.print("{s}: {s} ({s})\n", .{ path, status, d });
     } else try app.out.print("{s}: {s}\n", .{ path, status });
+}
+
+fn updateAction(ctx: *Command.ParseContext) !u8 {
+    const dir_path = ctx.getOption("dir") orelse ".";
+    const db_path = ctx.getOption("db") orelse "zav.zavdb";
+    const mirror = ctx.getOption("mirror") orelse zav.update.updater.default_mirror;
+    const dry_run = flag(ctx, "dry-run");
+
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(app.io, dir_path) catch {};
+    var state_dir = cwd.openDir(app.io, dir_path, .{ .iterate = true }) catch |err| {
+        try app.err.print("zav update: cannot open {s}: {t}\n", .{ dir_path, err });
+        return 2;
+    };
+    defer state_dir.close(app.io);
+
+    var http_tx = zav.update.updater.HttpTransport.init(app.gpa, app.io);
+    defer http_tx.deinit();
+
+    const summary = zav.update.updater.runUpdate(
+        app.gpa,
+        app.io,
+        state_dir,
+        .{
+            .mirror_url = mirror,
+            .state_dir_path = dir_path,
+            .db_path = db_path,
+            .reload_socket = ctx.getOption("reload-socket"),
+            .guardian_url = ctx.getOption("guardian-url"),
+            .malwarebazaar_key = ctx.getOption("malwarebazaar-key"),
+            .allow_unverified = flag(ctx, "allow-unverified"),
+            .dry_run = dry_run,
+        },
+        http_tx.transport(),
+        null,
+    ) catch |err| {
+        try app.err.print("zav update: {t}\n", .{err});
+        return 2;
+    };
+
+    if (ctx.wantsJson()) {
+        try ctx.writeJson(.{
+            .dry_run = dry_run,
+            .main = @tagName(summary.main_status),
+            .daily = @tagName(summary.daily_status),
+            .bytecode_ignored = summary.bytecode_ignored,
+            .guardian = @tagName(summary.guardian_status),
+            .malwarebazaar = @tagName(summary.malwarebazaar_status),
+            .compiled = summary.compiled,
+            .reloaded = summary.reloaded,
+            .cooldown_remaining_s = summary.cooldown_remaining_s,
+        });
+    } else {
+        try app.out.print(
+            "zav update ({s}): main={t} daily={t} bytecode=ignored compiled={s} reloaded={s}\n",
+            .{
+                if (dry_run) "dry-run" else "live",
+                summary.main_status,
+                summary.daily_status,
+                if (summary.compiled) "yes" else "no",
+                if (summary.reloaded) "yes" else "no",
+            },
+        );
+    }
+    return 0;
 }
 
 // Host checks and audits -----------------------------------------------------------------------
