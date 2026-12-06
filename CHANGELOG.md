@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.1 - 2026-12-06
+
+- fix(match): use ArrayList.initBuffer on trigger spill for Zig 0.17+ compatibility (77b601e)
+
 ## v0.1.0 - 2026-12-06
 
 - chore: set engine version to 0.1.0 and derive version_v1 test expectation (b8a2cac)
