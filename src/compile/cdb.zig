@@ -188,6 +188,7 @@ pub fn construct(pattern: []const u8) enum { none, backreference, lookaround, at
 ///   where another ended (`[a-c-e]`);
 /// - `{` starts a bound only before a digit, and the bound must close (`x{1` is refused);
 ///   otherwise `{` and `}` are literal characters (`x}?`, `a{,2}`);
+/// - a `)` with no open `(` group is a literal character (`a)`, `)`, `(a))b`, `(a)b)`);
 /// - what POSIX does not have, or libclamav refuses, does not compile: `(?` groups
 ///   (lookaround, inline options), a quantifier after another (`a*?`, `a**`, `a{2}+`) or with
 ///   nothing to repeat (`^*x`, `(*a)`, `a|*b`), and an empty alternative (`a|`, `(|a)`, `a||b`).
@@ -195,6 +196,7 @@ pub fn posixPattern(arena: std.mem.Allocator, pattern: []const u8) error{ RegexS
     var out: std.ArrayList(u8) = .empty;
     // The token before the one being read: `empty` at the start of the pattern or a group.
     var prev: enum { empty, bar, anchor, atom, quantifier } = .empty;
+    var open_groups: usize = 0;
     var i: usize = 0;
     while (i < pattern.len) : (i += 1) {
         const c = pattern[i];
@@ -219,13 +221,21 @@ pub fn posixPattern(arena: std.mem.Allocator, pattern: []const u8) error{ RegexS
             },
             '(' => {
                 if (next == '?') return error.RegexSyntax;
+                open_groups += 1;
                 try out.append(arena, c);
                 prev = .empty;
             },
             ')' => {
-                if (prev == .bar) return error.RegexSyntax;
-                try out.append(arena, c);
-                prev = .atom;
+                if (open_groups == 0) {
+                    // POSIX ERE: an unmatched ')' outside a bracket expression is a literal.
+                    try out.appendSlice(arena, "\\)");
+                    prev = .atom;
+                } else {
+                    if (prev == .bar) return error.RegexSyntax;
+                    open_groups -= 1;
+                    try out.append(arena, c);
+                    prev = .atom;
+                }
             },
             '|' => {
                 if (prev == .empty or prev == .bar) return error.RegexSyntax;
@@ -563,6 +573,12 @@ test "filename regexes are POSIX extended: escaped letters and digits are litera
         // An empty group, and an alternative that is only an anchor, are fine.
         .{ "^()a$", "^()a$" },
         .{ "^|xa", "^|xa" },
+        // Unmatched closing parentheses are literals in POSIX ERE.
+        .{ "a)", "a\\)" },
+        .{ ")", "\\)" },
+        .{ "(a))b", "(a)\\)b" },
+        .{ "(a)b)", "(a)b\\)" },
+        .{ "a|)", "a|\\)" },
     }) |t| try testing.expectEqualStrings(t[1], try posixPattern(arena, t[0]));
     // Refused by libclamav 1.5.4 (black-box: "Can't compile regular expression").
     for ([_][]const u8{
@@ -586,6 +602,9 @@ test "filename regexes are POSIX extended: escaped letters and digits are litera
         .{ "^a[[=a=]]$", "aa", true },      .{ "^a[[.].]]b", "a]b", true }, .{ "a[[.hyphen.]]b", "a-b", true },
         .{ "a{,2}", "a{,2}", true },        .{ "a{,2}", "aa", false },      .{ "^x}?\\.txt$", "x.txt", true },
         .{ "^x}?\\.txt$", "x}.txt", true }, .{ "x}+", "x}}.txt", true },    .{ "x}+", "x.txt", false },
+        .{ "a)", "a)", true },              .{ "a)", "a", false },          .{ ")", "x)y", true },
+        .{ "(a))b", "a)b", true },          .{ "(a))b", "ab", false },      .{ "(a)b)", "ab)", true },
+        .{ "(a)b)", "ab", false },          .{ "a|)", ")", true },          .{ "a|)", "a", true },
     }) |t| {
         // Word anchors need lookaround, so some of these are backtracking programs: run them
         // as the matcher does, from a REGEX_POOL.
