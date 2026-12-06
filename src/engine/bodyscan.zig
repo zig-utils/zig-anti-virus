@@ -238,13 +238,17 @@ const Sink = struct {
     /// of compact entries, copied into `working` around each verify; longer ones in a few
     /// full memos.
     compact: []CompactMemo,
+    compact_gen: []u32,
     working: *vm.Memo,
     memos: []vm.Memo,
     memo_progs: []u32,
+    memo_gens: []u32,
+    gen: u32,
 
     fn bigMemo(s: *Sink, prog_index: u32, part_count: usize) *vm.Memo {
         const i = prog_index % s.memos.len;
-        if (s.memo_progs[i] != prog_index) {
+        if (s.memo_gens[i] != s.gen or s.memo_progs[i] != prog_index) {
+            s.memo_gens[i] = s.gen;
             s.memo_progs[i] = prog_index;
             s.memos[i].prepare(part_count);
         }
@@ -273,8 +277,10 @@ const Sink = struct {
         if (parts == 1) {
             memo.prepare(1);
         } else if (parts <= CompactMemo.parts and s.compact.len > 0) {
-            const e = &s.compact[prog_index % s.compact.len];
-            if (e.prog != prog_index) {
+            const slot = prog_index % s.compact.len;
+            const e = &s.compact[slot];
+            if (s.compact_gen[slot] != s.gen or e.prog != prog_index) {
+                s.compact_gen[slot] = s.gen;
                 e.prog = prog_index;
                 memo.prepare(parts);
             } else e.load(memo, parts);
@@ -510,29 +516,65 @@ const CompactMemo = struct {
 pub const Scratch = struct {
     pub const compact_slots = 1024;
     pub const memo_slots = 8;
+    const init_cookie: u64 = 0x5a41_5653_4352_4154;
 
+    init_magic: u64 = 0,
+    gen: u32 = 0,
     ring: [prefilter.ring_len]prefilter.Candidate,
     pending: Pending,
+    compact_gen: [compact_slots]u32,
+    memo_gens: [memo_slots]u32,
     compact: [compact_slots]CompactMemo,
     working: vm.Memo,
     memos: [memo_slots]vm.Memo,
     memo_progs: [memo_slots]u32,
 
+    /// Initialise the small generation tables in place without faulting the 397 KiB `compact` array.
+    pub fn initInPlace(sc: *Scratch) void {
+        sc.init_magic = init_cookie;
+        sc.gen = 0;
+        @memset(&sc.compact_gen, 0);
+        @memset(&sc.memo_gens, 0);
+    }
+
     fn buffers(sc: *Scratch) Buffers {
-        return .{ .ring = &sc.ring, .pending = &sc.pending, .compact = &sc.compact, .working = &sc.working, .memos = &sc.memos, .memo_progs = &sc.memo_progs };
+        if (sc.init_magic != init_cookie) sc.initInPlace();
+        return .{
+            .ring = &sc.ring,
+            .pending = &sc.pending,
+            .compact = &sc.compact,
+            .compact_gen = &sc.compact_gen,
+            .working = &sc.working,
+            .memos = &sc.memos,
+            .memo_progs = &sc.memo_progs,
+            .memo_gens = &sc.memo_gens,
+            .gen = &sc.gen,
+        };
     }
 };
 
 /// The stack fallback when the caller has no `Scratch` (about 150 KiB).
 const SmallScratch = struct {
+    gen: u32 = 0,
     ring: [prefilter.ring_len]prefilter.Candidate,
     pending: Pending,
     working: vm.Memo,
     memos: [2]vm.Memo,
     memo_progs: [2]u32,
+    memo_gens: [2]u32 = .{ 0, 0 },
 
     fn buffers(sc: *SmallScratch) Buffers {
-        return .{ .ring = &sc.ring, .pending = &sc.pending, .compact = &.{}, .working = &sc.working, .memos = &sc.memos, .memo_progs = &sc.memo_progs };
+        return .{
+            .ring = &sc.ring,
+            .pending = &sc.pending,
+            .compact = &.{},
+            .compact_gen = &.{},
+            .working = &sc.working,
+            .memos = &sc.memos,
+            .memo_progs = &sc.memo_progs,
+            .memo_gens = &sc.memo_gens,
+            .gen = &sc.gen,
+        };
     }
 };
 
@@ -541,9 +583,24 @@ const Buffers = struct {
     ring: *[prefilter.ring_len]prefilter.Candidate,
     pending: *Pending,
     compact: []CompactMemo,
+    compact_gen: []u32,
     working: *vm.Memo,
     memos: []vm.Memo,
     memo_progs: []u32,
+    memo_gens: []u32,
+    gen: *u32,
+
+    /// Advance the session generation in O(1), clearing the compact/memo generation arrays only
+    /// on 32-bit wrap-around (~4 billion objects).
+    inline fn nextGen(bufs: Buffers) u32 {
+        bufs.gen.* +%= 1;
+        if (bufs.gen.* == 0) {
+            @memset(bufs.compact_gen, 0);
+            @memset(bufs.memo_gens, 0);
+            bufs.gen.* = 1;
+        }
+        return bufs.gen.*;
+    }
 };
 
 /// `scanBuffer` with the search mode chosen, worker scratch, and prefilter counters for
@@ -569,6 +626,8 @@ pub fn scanBufferScratch(index: *const BodyIndex, data: []const u8, file: File, 
 /// The stack fallback: its own frame, never inlined into `scanBufferScratch`.
 noinline fn scanSmall(index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, mode: Mode, stats: ?*prefilter.Stats) !Verdict {
     var small: SmallScratch = undefined;
+    small.gen = 0;
+    small.memo_gens = .{ 0, 0 };
     return scanWith(index, data, file, budget, tracker, state, mode, stats, small.buffers());
 }
 
@@ -682,9 +741,23 @@ pub const Session = struct {
         }
         s.part = if (mode == .auto) index.partitionFor(target) else null;
         if (s.part == null) return;
-        @memset(bufs.memo_progs, std.math.maxInt(u32));
-        for (bufs.compact) |*e| e.prog = std.math.maxInt(u32);
-        s.sink = .{ .c = &s.c, .data = data, .info = file.info, .budget = budget, .target = target, .stats = stats, .compact = bufs.compact, .working = bufs.working, .memos = bufs.memos, .memo_progs = bufs.memo_progs, .verify_cap = budget.verifyCap(data.len) };
+        const gen = bufs.nextGen();
+        s.sink = .{
+            .c = &s.c,
+            .data = data,
+            .info = file.info,
+            .budget = budget,
+            .target = target,
+            .stats = stats,
+            .compact = bufs.compact,
+            .compact_gen = bufs.compact_gen,
+            .working = bufs.working,
+            .memos = bufs.memos,
+            .memo_progs = bufs.memo_progs,
+            .memo_gens = bufs.memo_gens,
+            .gen = gen,
+            .verify_cap = budget.verifyCap(data.len),
+        };
         s.searching = true;
     }
 
@@ -1430,4 +1503,32 @@ test "the stack fallback detects past the first sub-block, logical signatures in
             try std.testing.expectEqualStrings(case.name, try names.meta.?.name(v.infected.sig, &name_buf));
         }
     }
+}
+
+test "scratch generation counter invalidates slots in O(1) and wraps cleanly at u32 max" {
+    const gpa = std.testing.allocator;
+    const sc = try gpa.create(Scratch);
+    defer gpa.destroy(sc);
+    sc.initInPlace();
+
+    const bufs = sc.buffers();
+    const g1 = bufs.nextGen();
+    try std.testing.expectEqual(@as(u32, 1), g1);
+    bufs.compact_gen[7] = g1;
+    bufs.memo_gens[2] = g1;
+
+    // Next session advances generation without clearing the 1024 compact slots.
+    const g2 = bufs.nextGen();
+    try std.testing.expectEqual(@as(u32, 2), g2);
+    try std.testing.expect(bufs.compact_gen[7] != g2);
+    try std.testing.expect(bufs.memo_gens[2] != g2);
+
+    // At u32 wrap-around, stale entries at generation 1 are cleared before reusing 1.
+    bufs.gen.* = std.math.maxInt(u32);
+    bufs.compact_gen[7] = 1;
+    bufs.memo_gens[2] = 1;
+    const g_wrap = bufs.nextGen();
+    try std.testing.expectEqual(@as(u32, 1), g_wrap);
+    try std.testing.expectEqual(@as(u32, 0), bufs.compact_gen[7]);
+    try std.testing.expectEqual(@as(u32, 0), bufs.memo_gens[2]);
 }

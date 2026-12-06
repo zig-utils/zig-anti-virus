@@ -626,6 +626,7 @@ pub const Pipeline = struct {
         errdefer p.scratch.deinit();
         const a = p.scratch.allocator();
         p.body_scratch = try a.create(bodyscan.Scratch);
+        p.body_scratch.initInPlace();
         p.state = try .init(a);
         p.exe = .{
             .pe_sections = try a.alloc(pe.Section, pe.max_sections),
