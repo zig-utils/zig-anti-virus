@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1 - 2026-12-06
+
+- feat(daemon): implement native multiplexed zavp/1 protocol and Zig client (d29edfb)
+- feat(daemon): add clamd.conf parser, native zavd TOML config, and env overlays (69b1e0a)
+
 ## v0.2.0 - 2026-12-06
 
 - feat(daemon): implement complete clamd wire protocol and zavd server (b2d3780)
