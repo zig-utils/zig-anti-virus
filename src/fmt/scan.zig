@@ -245,7 +245,7 @@ fn retype(w: *Walker, obj: *Object, head: []const u8, f: Format) Format {
     if (f != .binary and f != .text) return f;
     const magics = w.options.types orelse return f;
     var budget: vm.Budget = .{};
-    const c = ftm.classify(magics.*, head, .{ .file_size = std.math.maxInt(u64) }, &budget);
+    const c = ftm.classify(magics, head, .{ .file_size = std.math.maxInt(u64) }, &budget);
     return switch (c.type) {
         .html => .html,
         .mail => .mail,

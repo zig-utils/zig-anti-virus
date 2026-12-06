@@ -100,7 +100,7 @@ pub const Engine = struct {
 
     /// Whether one of this database's HTML magics occurs anywhere in `data`.
     pub fn htmlIn(e: *const Engine, data: []const u8) bool {
-        const f = e.types orelse return false;
+        const f = if (e.types) |*t| t else return false;
         var budget: vm.Budget = .{};
         return ftm.hasBodyMagic(f, data, .html, &budget);
     }
@@ -113,7 +113,7 @@ pub const Engine = struct {
 
     /// `classify` with the caller's verify budget, so the caller can see it run out.
     pub fn classifyWith(e: *const Engine, data: []const u8, budget: *vm.Budget) ?ftm.Classification {
-        const f = e.types orelse return null;
+        const f = if (e.types) |*t| t else return null;
         return ftm.classify(f, data, .{}, budget);
     }
 

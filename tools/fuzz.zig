@@ -831,7 +831,7 @@ fn ftmClassify(random: std.Random) void {
     const alphabet = "MZPK\x03\x04ABNS<hm HB\x00\x01";
     for (&head) |*b| b.* = if (random.uintLessThan(u8, 4) == 0) random.int(u8) else alphabet[random.uintLessThan(usize, alphabet.len)];
     var budget: zav.match.verify_vm.Budget = .{ .per_verify = 1000, .per_file = 20_000 };
-    const c = zav.fmt.ftm.classify(f, head[0..random.uintAtMost(usize, head.len)], .{ .partitions = random.uintLessThan(u8, 4) == 0 }, &budget);
+    const c = zav.fmt.ftm.classify(&f, head[0..random.uintAtMost(usize, head.len)], .{ .partitions = random.uintLessThan(u8, 4) == 0 }, &budget);
     for (c.embedded()) |t| if (t.offset > head.len) @panic("fuzz: ftm trigger outside the head");
 }
 
