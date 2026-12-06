@@ -30,7 +30,7 @@ def main():
     ap.add_argument("--db", action="append", required=True)
     ap.add_argument("--tmp", default=".zav-diff-tmp")
     ap.add_argument("--show", type=int, default=40)
-    ap.add_argument("--engine", choices=("layer", "pipeline"), default="layer")
+    ap.add_argument("--engine", choices=("layer", "pipeline"), default="pipeline")
     ap.add_argument("--stream-stress", action="store_true", help="the pipeline, mapping every file and spilled child")
     ap.add_argument("samples")
     args = ap.parse_args()
@@ -65,9 +65,8 @@ def main():
             sigs.append(os.path.join(d, n))
     if args.stream_stress and args.engine != "pipeline":
         ap.error("--stream-stress is the pipeline's: pass --engine pipeline")
-    # The layer scan passes no flags, so the command line is the one zav-diff has always taken;
-    # zav-diff's environment defaults are left out, so it is the scan asked for here.
-    engine = ["--stream-stress"] if args.stream_stress else (["--engine", "pipeline"] if args.engine == "pipeline" else [])
+    # The scan pipeline is the default; pass --engine layer only when explicitly requested.
+    engine = ["--stream-stress"] if args.stream_stress else (["--engine", "layer"] if args.engine == "layer" else [])
     env = {k: v for k, v in os.environ.items() if k not in ("ZAV_DIFF_ENGINE", "ZAV_DIFF_STREAM_STRESS")}
     r = subprocess.run([args.zav_diff, "scan"] + engine + ["--tmp", args.tmp, "--sigs"] + sigs + ["--", args.samples], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     # 0 and 1 are clean and found; anything else (3: stream-stress mode was not in effect, or a

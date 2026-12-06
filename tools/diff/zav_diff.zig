@@ -32,8 +32,8 @@
 //! file's target type, HTML only through its normalised forms (target 3), text also normalised
 //! (target 7), and HandlerType re-scans. ENGINE picks the scan that applies them:
 //!
-//!   --engine layer      the layer scan (engine/layerscan.zig), the default
-//!   --engine pipeline   the scan pipeline (engine/scan.zig): samples are scanned from memory
+//!   --engine pipeline   the scan pipeline (engine/scan.zig), the default: samples are scanned from memory
+//!   --engine layer      the layer scan (engine/layerscan.zig), kept as a differential oracle
 //!                       (`scanSource`), files as files (`scanFile`)
 //!   --stream-stress     the pipeline with nothing held in scratch that can be mapped instead:
 //!                       every sample is written to a file and every root file is mapped, and
@@ -426,15 +426,15 @@ pub const Pipeline = zav.engine.scan.Pipeline;
 
 /// Which scan zav-diff runs (see the header).
 pub const Backend = struct {
-    engine: Which = .layer,
+    engine: Which = .pipeline,
     stream_stress: bool = false,
 
     pub const Which = enum { layer, pipeline };
 
-    /// How reports name the backend: nothing for the layer scan, the default.
+    /// How reports name the backend: nothing for the scan pipeline, the default.
     pub fn label(b: Backend) []const u8 {
         if (b.stream_stress) return " (pipeline, stream-stress)";
-        return if (b.engine == .pipeline) " (pipeline)" else "";
+        return if (b.engine == .layer) " (layer)" else "";
     }
 
     /// The defaults from ZAV_DIFF_ENGINE and ZAV_DIFF_STREAM_STRESS. Stream-stress mode is the
@@ -1594,7 +1594,7 @@ test "the engine: flags over the environment, and stream-stress only on the pipe
     i = 1;
     try std.testing.expect(try b.flag(&args, &i));
     try std.testing.expectEqual(@as(usize, 2), i);
-    try std.testing.expectEqual(Backend{}, b);
+    try std.testing.expectEqual(Backend{ .engine = .layer }, b);
     i = 3;
     try std.testing.expectError(error.BadEngine, b.flag(&args, &i));
     i = 5;

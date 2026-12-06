@@ -360,10 +360,7 @@ fn coverageAction(ctx: *Command.ParseContext) !u8 {
 
 const FileScan = struct {
     ctx: *Command.ParseContext,
-    index: zav.engine.hashscan.HashIndex,
-    block: []u8,
-    tracker: zav.engine.limits.Tracker = .init(.{}),
-    name_buf: [512]u8 = undefined,
+    pipeline: *zav.engine.scan.Pipeline,
     directory: []const u8 = "",
     found: bool = false,
     failed: bool = false,
@@ -373,22 +370,33 @@ const FileScan = struct {
         try app.out.print("{s}: {t} ERROR\n", .{ path, err });
     }
 
-    fn scanSource(scan: *FileScan, path: []const u8, source: zav.engine.source.Source) !void {
-        scan.tracker.reset();
-        const verdict = zav.engine.hashscan.scanSource(app.io, &scan.index, source, &scan.tracker, scan.block) catch |err|
-            return scan.readError(path, err);
-        switch (verdict) {
-            .clean, .allowed => try report(scan.ctx, path, "OK", null),
-            .infected => |sig| {
+    fn reportResult(scan: *FileScan, path: []const u8, res: *const zav.engine.result.Result) !void {
+        switch (res.verdict) {
+            .clean => try report(scan.ctx, path, "OK", null),
+            .found => {
                 scan.found = true;
-                const name = if (scan.index.meta) |m| try m.name(sig, &scan.name_buf) else "unknown";
+                const name = if (res.nameText().len > 0) res.nameText() else "unknown";
                 try report(scan.ctx, path, "FOUND", name);
             },
-            .limited => |event| {
+            .limited => {
                 var event_buf: [64]u8 = undefined;
-                try report(scan.ctx, path, "LIMITED", try std.fmt.bufPrint(&event_buf, "{t}", .{event}));
+                const detail = if (res.limitEvent()) |ev|
+                    try std.fmt.bufPrint(&event_buf, "{t}", .{ev})
+                else
+                    "limited";
+                try report(scan.ctx, path, "LIMITED", detail);
             },
         }
+    }
+
+    fn scanFile(scan: *FileScan, path: []const u8, file: std.Io.File, stat: std.Io.File.Stat) !void {
+        const res = scan.pipeline.scanFile(file, stat, path);
+        try scan.reportResult(path, &res);
+    }
+
+    fn scanSource(scan: *FileScan, path: []const u8, source: zav.engine.source.Source) !void {
+        const res = scan.pipeline.scanSource(source, path);
+        try scan.reportResult(path, &res);
     }
 
     fn visit(ptr: *anyopaque, relative: []const u8, source: zav.engine.source.Source, _: ?zav.rt.directory.Volume) !void {
@@ -402,16 +410,23 @@ const FileScan = struct {
 
 fn scanAction(ctx: *Command.ParseContext) !u8 {
     const db_path = ctx.getOption("db") orelse "zav.zavdb";
-    const database = openDb(ctx, db_path) catch return 2;
-    defer database.close();
-    const index = zav.engine.hashscan.HashIndex.load(database) catch |e| {
-        try app.err.print("zav: {s}: {t}\n", .{ db_path, e });
+    var engine = zav.engine.scan.Engine.open(
+        app.gpa,
+        app.io,
+        std.Io.Dir.cwd(),
+        db_path,
+        .{ .allow_unsigned = allowUnsigned(ctx) },
+    ) catch |e| {
+        try app.err.print("zav: cannot open {s}: {t}\n", .{ db_path, e });
         return 2;
     };
-    var scratch = try zav.engine.scratch.Scratch.init(zav.engine.scratch.default_reservation);
-    defer scratch.deinit();
-    var scan: FileScan = .{ .ctx = ctx, .index = index, .block = try scratch.allocator().alloc(u8, 256 * 1024) };
-    scan.index.detect_pua = flag(ctx, "detect-pua");
+    defer engine.close(app.gpa);
+    engine.setDetectPua(flag(ctx, "detect-pua"));
+
+    const pipeline = try zav.engine.scan.Pipeline.init(app.gpa, app.io, &engine);
+    defer pipeline.deinit();
+
+    var scan: FileScan = .{ .ctx = ctx, .pipeline = pipeline };
     var reader: ?zav.rt.scan_io.Reader = null;
     defer if (reader) |*worker| worker.deinit();
 
@@ -437,10 +452,7 @@ fn scanAction(ctx: *Command.ParseContext) !u8 {
             scan.directory = path;
             reader.?.walk(dir, .{ .context = &scan, .file = FileScan.visit }) catch |err| try scan.readError(path, err);
         } else {
-            const mark = scratch.mark();
-            defer scratch.release(mark);
-            const source: zav.engine.source.Source = .{ .file = .{ .file = file, .len = stat.size } };
-            try scan.scanSource(path, zav.rt.io_small.prepare(app.io, scratch.allocator(), source));
+            try scan.scanFile(path, file, stat);
         }
     }
     if (scan.failed) return 2;
