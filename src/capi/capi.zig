@@ -236,7 +236,9 @@ export fn zav_watch_stop(watcher: ?*Watcher) void {
 
 test "abi version and version_v1" {
     try std.testing.expectEqual(@as(u32, 1), zav_abi_version());
-    try std.testing.expectEqual(@as(u32, 0), zav_version_v1());
+    const v = zav.version;
+    const expected: u32 = @intCast(v.major * 10_000 + v.minor * 100 + v.patch);
+    try std.testing.expectEqual(expected, zav_version_v1());
 }
 
 test "capi engine, scratch, buffer/fd/path/stream/all scans, reload and async queue" {
