@@ -542,7 +542,7 @@ fn writeEntryPayload(slot: *Entry, src: *const Entry) void {
     }
 }
 
-fn wallClockNs() i64 {
+pub fn wallClockNs() i64 {
     if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
         var ts: c.timespec = undefined;
         if (c.clock_gettime(c.CLOCK.REALTIME, &ts) == 0) {

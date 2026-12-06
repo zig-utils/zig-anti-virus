@@ -474,6 +474,31 @@ pub fn build(b: *std.Build) void {
         run_bench.addPassthruArgs();
         bench_step.dependOn(&run_bench.step);
     }
+
+    // E10: scan-cache fault injection (run in CI tests) and warm/delta rescan benchmark.
+    {
+        const e10_test = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("bench/e10_cache.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zav", .module = zav }},
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(e10_test).step);
+
+        const e10_exe = b.addExecutable(.{
+            .name = "e10-cache",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("bench/e10_cache.zig"),
+                .target = target,
+                .optimize = .fast,
+                .imports = &.{.{ .name = "zav", .module = fastEngine(b, target) }},
+            }),
+        });
+        const e10_step = b.step("e10-cache", "Run E10 scan-cache fault injection and warm/delta rescan benchmark");
+        e10_step.dependOn(&b.addRunArtifact(e10_exe).step);
+    }
 }
 
 /// The engine module built ReleaseFast, for the benchmarks, whatever -Doptimize says.
