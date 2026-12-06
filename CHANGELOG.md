@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.0 - 2026-12-06
+
+- perf(cli): configure std_options.signal_stack_size in zav and zavd (605b31c)
+- feat(cache): add delta database compiler and delta rescan chain (c4e2625)
+- perf(ftm): type body magics in a single pass via L1 2-byte bitmap and SIMD filter (c620136)
+- feat(daemon): add incremental INSTREAM scanning with 256 KiB inline buffer and spill (4bb82d7)
+- feat(engine): add persisted mmap scan cache with seqlock entries and racy-timestamp rule (7011c1c)
+
 ## v0.2.1 - 2026-12-06
 
 - feat(daemon): implement native multiplexed zavp/1 protocol and Zig client (d29edfb)
