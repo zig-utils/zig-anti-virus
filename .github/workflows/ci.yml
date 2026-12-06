@@ -48,6 +48,7 @@ jobs:
         run: zig test src/rt/pool.zig -O ReleaseSafe -fsanitize-thread -lc
       - run: zig build fuzz -Dfuzz-iterations=20000
       - run: zig build lib -Doptimize=fast
+      - run: bun test ts
       - run: ./zig-out/bin/zav --version && ./zig-out/bin/zavd --version
         shell: bash
 
