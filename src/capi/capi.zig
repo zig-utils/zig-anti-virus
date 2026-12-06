@@ -16,6 +16,18 @@ pub const Engine = core.EngineHandle;
 pub const Scratch = core.ScratchHandle;
 pub const Stream = core.StreamHandle;
 pub const Queue = core.QueueHandle;
+pub const Watcher = zav.watch.fsevents.Watcher;
+
+pub const WatchOpts = extern struct {
+    size: u32 = @sizeOf(WatchOpts),
+    scan_flags: u32 = 0,
+    latency_ms: u32 = 0,
+    debounce_ms: u32 = 0,
+    paths: ?[*]const [*:0]const u8 = null,
+    path_count: u32 = 0,
+    exclude_count: u32 = 0,
+    excludes: ?[*]const [*:0]const u8 = null,
+};
 
 export fn zav_abi_version() u32 {
     return 1;
@@ -179,6 +191,47 @@ export fn zav_poll(queue: ?*Queue, out: ?[*]Completion, cap: u32) u32 {
 
 export fn zav_queue_free(queue: ?*Queue) void {
     if (queue) |q| q.deinit();
+}
+
+export fn zav_watch_start(queue: ?*Queue, raw_opts: ?*const WatchOpts, out: ?*?*Watcher) c_int {
+    const dst = out orelse return @backingInt(Status.invalid_argument);
+    dst.* = null;
+    const q = queue orelse return @backingInt(Status.invalid_argument);
+    const r = raw_opts orelse return @backingInt(Status.invalid_argument);
+    const opts = core.readSizedStruct(WatchOpts, r) orelse return @backingInt(Status.invalid_argument);
+    if (opts.path_count == 0 or opts.paths == null) return @backingInt(Status.invalid_argument);
+    if (opts.exclude_count > 0 and opts.excludes == null) return @backingInt(Status.invalid_argument);
+
+    const gpa = q.gpa;
+    const paths = gpa.alloc([]const u8, opts.path_count) catch return @backingInt(Status.out_of_memory);
+    defer gpa.free(paths);
+    for (paths, 0..) |*slot, i| {
+        slot.* = std.mem.span(opts.paths.?[i]);
+    }
+    const excludes = gpa.alloc([]const u8, opts.exclude_count) catch return @backingInt(Status.out_of_memory);
+    defer gpa.free(excludes);
+    for (excludes, 0..) |*slot, i| {
+        slot.* = std.mem.span(opts.excludes.?[i]);
+    }
+
+    const watcher = Watcher.start(gpa, q.io, q, .{
+        .paths = paths,
+        .excludes = excludes,
+        .scan_flags = opts.scan_flags,
+        .latency_ms = if (opts.latency_ms == 0) 50 else opts.latency_ms,
+        .debounce_ms = if (opts.debounce_ms == 0) 200 else opts.debounce_ms,
+    }) catch |err| return @backingInt(switch (err) {
+        error.UnsupportedPlatform => Status.unsupported,
+        error.InvalidArgument => Status.invalid_argument,
+        error.OutOfMemory => Status.out_of_memory,
+        else => Status.internal_error,
+    });
+    dst.* = watcher;
+    return @backingInt(Status.ok);
+}
+
+export fn zav_watch_stop(watcher: ?*Watcher) void {
+    if (watcher) |w| w.stop();
 }
 
 test "abi version and version_v1" {

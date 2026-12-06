@@ -797,6 +797,8 @@ const PendingJob = struct {
     user_data: u64 = 0,
     data: ?[*]const u8 = null,
     len: usize = 0,
+    /// When true (watcher-originated path scans), include the watched file path in Completion.container_path.
+    report_path: bool = false,
     /// Inline path copy for small paths; heap copy only if > inline_path_cap.
     inline_path: [512]u8 = undefined,
     heap_path: ?[]u8 = null,
@@ -1005,6 +1007,7 @@ pub const QueueHandle = struct {
             .kind = .path,
             .flags = flags,
             .user_data = user_data,
+            .report_path = true,
         };
         if (path.len <= pj.inline_path.len) {
             @memcpy(pj.inline_path[0..path.len], path);
@@ -1105,7 +1108,20 @@ pub const QueueHandle = struct {
                     comp.signature[take] = 0;
                     comp.signature_len = @intCast(take);
                 }
-                if (res.container_path) |path_ptr| {
+                if (pj.report_path) {
+                    const src_path = pj.pathSlice();
+                    if (res.container_path) |member_ptr| {
+                        const member = member_ptr[0..res.container_path_len];
+                        const written = std.fmt.bufPrint(comp.container_path[0 .. completion_name_max - 1], "{s}/{s}", .{ src_path, member }) catch comp.container_path[0 .. completion_name_max - 1];
+                        comp.container_path[written.len] = 0;
+                        comp.container_path_len = @intCast(written.len);
+                    } else {
+                        const take = @min(src_path.len, completion_name_max - 1);
+                        @memcpy(comp.container_path[0..take], src_path[0..take]);
+                        comp.container_path[take] = 0;
+                        comp.container_path_len = @intCast(take);
+                    }
+                } else if (res.container_path) |path_ptr| {
                     const take = @min(res.container_path_len, completion_name_max - 1);
                     @memcpy(comp.container_path[0..take], path_ptr[0..take]);
                     comp.container_path[take] = 0;

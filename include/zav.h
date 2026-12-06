@@ -27,6 +27,7 @@ typedef struct zav_engine zav_engine;
 typedef struct zav_scratch zav_scratch;
 typedef struct zav_stream zav_stream;
 typedef struct zav_queue zav_queue;
+typedef struct zav_watcher zav_watcher;
 
 /* Return status codes for all C ABI calls that return int. */
 typedef enum zav_status {
@@ -190,6 +191,22 @@ int zav_stream_end(zav_stream *stream, zav_result *out);
 void zav_stream_abort(zav_stream *stream);
 
 /*
+ * Real-time filesystem watcher options (macOS FSEvents). Set `size = sizeof(zav_watch_opts)`.
+ * Changed files are queued onto the target `zav_queue` and reported through `zav_poll` with the
+ * watched file path in `zav_completion.container_path`.
+ */
+typedef struct zav_watch_opts {
+  uint32_t size;
+  uint32_t scan_flags;
+  uint32_t latency_ms;
+  uint32_t debounce_ms;
+  const char *const *paths;
+  uint32_t path_count;
+  uint32_t exclude_count;
+  const char *const *excludes;
+} zav_watch_opts;
+
+/*
  * Asynchronous completion queue backed by a worker pool.
  * `threads == 0` picks the default hardware worker count.
  * On POSIX, `*notify_fd` receives a non-blocking fd that becomes readable when completions are
@@ -199,6 +216,10 @@ int zav_queue_new(zav_engine *engine, uint32_t threads, zav_queue **out, int *no
 int zav_submit(zav_queue *queue, const zav_job *jobs, uint32_t n);
 uint32_t zav_poll(zav_queue *queue, zav_completion *out, uint32_t cap);
 void zav_queue_free(zav_queue *queue);
+
+/* Real-time filesystem watching (macOS FSEvents). Returns ZAV_UNSUPPORTED on other platforms. */
+int zav_watch_start(zav_queue *queue, const zav_watch_opts *opts, zav_watcher **out);
+void zav_watch_stop(zav_watcher *watcher);
 
 #ifdef __cplusplus
 }
