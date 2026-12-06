@@ -80,7 +80,31 @@ pub fn build(b: *std.Build) void {
     c_smoke.root_module.addCSourceFile(.{ .file = b.path("tests/c/smoke.c"), .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror" } });
     c_smoke.root_module.addIncludePath(b.path("include"));
     c_smoke.root_module.linkLibrary(static_lib);
-    test_step.dependOn(&b.addRunArtifact(c_smoke).step);
+    const run_c_smoke = b.addRunArtifact(c_smoke);
+    if (zav_exe) |exe| {
+        const capi_files = b.addWriteFiles();
+        const ndb = capi_files.add("capi.ndb", "Test.Alpha:0:*:616c70686162657461\nTest.Beta:0:*:6265746167616d6d61\n");
+        const hdu = capi_files.add("capi.hdu", "9fae63efadf315eb302e089c73387a8b:16:Test.Pua.Hash-4-0\n");
+        const eicar_file = capi_files.add("eicar.bin", "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
+        const compile_capi = b.addRunArtifact(exe);
+        compile_capi.addArgs(&.{ "compile", "-o" });
+        const capi_db = compile_capi.addOutputFileArg("capi.zavdb");
+        compile_capi.addFileArg(ndb);
+        compile_capi.addFileArg(hdu);
+        compile_capi.expectExitCode(0);
+        run_c_smoke.addFileArg(capi_db);
+        run_c_smoke.addFileArg(eicar_file);
+    }
+    test_step.dependOn(&run_c_smoke.step);
+
+    const cpp_smoke = b.addExecutable(.{
+        .name = "cpp-smoke",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .link_libcpp = true }),
+    });
+    cpp_smoke.root_module.addCSourceFile(.{ .file = b.path("tests/c/smoke_cpp.cpp"), .flags = &.{ "-std=c++17", "-Wall", "-Wextra", "-Werror" } });
+    cpp_smoke.root_module.addIncludePath(b.path("include"));
+    cpp_smoke.root_module.linkLibrary(static_lib);
+    test_step.dependOn(&b.addRunArtifact(cpp_smoke).step);
 
     // CLI: PUA signatures (a .hdu rule here) are reported only with --detect-pua, as clamscan
     // reports them only with --detect-pua=yes; the database is the same either way.
@@ -477,6 +501,7 @@ fn capiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
         .root_source_file = b.path("src/capi/capi.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{.{ .name = "zav", .module = zav }},
     });
 }

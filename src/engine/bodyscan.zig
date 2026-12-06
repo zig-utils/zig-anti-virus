@@ -114,22 +114,44 @@ pub const Verdict = union(enum) {
     limited: limits_mod.Event,
 };
 
+pub const AllVerdict = struct {
+    count: usize = 0,
+    limited: ?limits_mod.Event = null,
+};
+
 const Collector = struct {
     index: *const BodyIndex,
     programs: prog.Programs,
     state: ?*logical.State,
     ctx: lt.FileContext,
     hit: ?Detection = null,
+    /// When non-empty, collect unique detections into this slice instead of stopping on the first.
+    all: []Detection = &.{},
+    all_count: usize = 0,
     last: vm.Match = .{ .start = 0, .end = 0 },
     /// The logical state's spill arena filled up: reported as a limit.
     overflow: bool = false,
+
+    fn record(c: *Collector, d: Detection) bool {
+        if (c.all.len == 0) {
+            c.hit = d;
+            return false;
+        }
+        for (c.all[0..c.all_count]) |prev| {
+            if (prev.sig == d.sig) return true;
+        }
+        if (c.all_count < c.all.len) {
+            c.all[c.all_count] = d;
+            c.all_count += 1;
+        }
+        return c.all_count < c.all.len;
+    }
 
     fn take(c: *Collector, h: anchored.Hit) bool {
         const p = c.programs.get(h.prog);
         if (p.header.flags & prog.flag_ldb == 0) {
             if (!c.index.reports(p.header.sig)) return true;
-            c.hit = .{ .sig = p.header.sig, .start = h.match.start, .end = h.match.end };
-            return false;
+            return c.record(.{ .sig = p.header.sig, .start = h.match.start, .end = h.match.end });
         }
         c.touch(p, h.match) catch {
             c.overflow = true;
@@ -187,8 +209,8 @@ fn searchProgram(c: *Collector, p: prog.Program, data: []const u8, info: vm.File
         const hit = m orelse return .more;
         if (!is_ldb) {
             if (!c.index.reports(p.header.sig)) return .more;
-            c.hit = .{ .sig = p.header.sig, .start = hit.start, .end = hit.end };
-            return .detected;
+            if (!c.record(.{ .sig = p.header.sig, .start = hit.start, .end = hit.end })) return .detected;
+            return .more;
         }
         c.touch(p, hit) catch {
             c.overflow = true;
@@ -274,8 +296,7 @@ const Sink = struct {
         const hit = got orelse return true;
         if (!is_ldb) {
             if (!s.c.index.reports(p.header.sig)) return true;
-            s.c.hit = .{ .sig = p.header.sig, .start = hit.start, .end = hit.end };
-            return false;
+            return s.c.record(.{ .sig = p.header.sig, .start = hit.start, .end = hit.end });
         }
         s.c.touch(p, hit) catch {
             s.c.overflow = true;
@@ -551,6 +572,29 @@ noinline fn scanSmall(index: *const BodyIndex, data: []const u8, file: File, bud
     return scanWith(index, data, file, budget, tracker, state, mode, stats, small.buffers());
 }
 
+/// Scan `data` and collect up to `out.len` unique matching detections without stopping at the first.
+pub fn scanBufferAll(index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, worker: *Scratch, out: []Detection) !AllVerdict {
+    if (out.len == 0) {
+        const v = try scanWith(index, data, file, budget, tracker, state, .auto, null, worker.buffers());
+        return switch (v) {
+            .clean, .infected => .{},
+            .limited => |ev| .{ .limited = ev },
+        };
+    }
+    var s: Session = undefined;
+    s.beginWithAll(index, data, file, budget, tracker, state, .auto, null, worker.buffers(), out);
+    var end: usize = sub_block;
+    while (end < data.len and s.searching) : (end += sub_block) s.step(end);
+    const v = try s.finish();
+    return .{
+        .count = s.c.all_count,
+        .limited = if (s.c.all_count == 0) switch (v) {
+            .limited => |ev| ev,
+            else => null,
+        } else null,
+    };
+}
+
 fn scanWith(index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, mode: Mode, stats: ?*prefilter.Stats, bufs: Buffers) !Verdict {
     var s: Session = undefined;
     s.beginWith(index, data, file, budget, tracker, state, mode, stats, bufs);
@@ -594,6 +638,10 @@ pub const Session = struct {
     }
 
     fn beginWith(s: *Session, index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, mode: Mode, stats: ?*prefilter.Stats, bufs: Buffers) void {
+        s.beginWithAll(index, data, file, budget, tracker, state, mode, stats, bufs, &.{});
+    }
+
+    fn beginWithAll(s: *Session, index: *const BodyIndex, data: []const u8, file: File, budget: *vm.Budget, tracker: *limits_mod.Tracker, state: ?*logical.State, mode: Mode, stats: ?*prefilter.Stats, bufs: Buffers, all_out: []Detection) void {
         const progs = index.programs orelse prog.Programs.empty;
         s.* = .{
             .index = index,
@@ -604,7 +652,7 @@ pub const Session = struct {
             .state = state,
             .stats = stats,
             .progs = progs,
-            .c = .{ .index = index, .programs = progs, .state = state, .ctx = file.context() },
+            .c = .{ .index = index, .programs = progs, .state = state, .ctx = file.context(), .all = all_out },
             .part = null,
             .sink = undefined,
             .bufs = bufs,
@@ -624,6 +672,10 @@ pub const Session = struct {
             anchored.scan(a, progs, data, file.info, budget, &s.c, Collector.take) catch break;
             if (s.c.hit) |d| {
                 s.early = .{ .infected = d };
+                return;
+            }
+            if (s.c.all.len > 0 and s.c.all_count == s.c.all.len) {
+                s.early = .clean;
                 return;
             }
             if (s.c.overflow) break;
@@ -682,7 +734,10 @@ pub const Session = struct {
                 }
                 switch (searchProgram(c, p, data, info, budget)) {
                     .more => {},
-                    .detected => return .{ .infected = c.hit.? },
+                    .detected => {
+                        if (c.hit) |d| return .{ .infected = d };
+                        break :search;
+                    },
                     .stop => break :search,
                 }
             }
@@ -736,7 +791,10 @@ pub const Session = struct {
                 if (p.header.target != 0 and p.header.target != target) continue;
                 switch (searchProgram(c, p, data, info, budget)) {
                     .more => {},
-                    .detected => return .{ .infected = c.hit.? },
+                    .detected => {
+                        if (c.hit) |d| return .{ .infected = d };
+                        break;
+                    },
                     .stop => break,
                 }
             }
@@ -782,18 +840,35 @@ pub const Session = struct {
             for (table.always) |i| if (index.reports(table.records[i].sig)) st.ensure(table, c.ctx, i) catch {
                 c.overflow = true;
             };
-            var out: [1]u32 = undefined;
-            const n = st.finalizeWith(table, data, info, &out);
-            if (st.bc_out_of_bounds) tracker.note(.byte_compare_bounds);
-            if (n == 0 and st.offsets_limited) {
-                tracker.note(.yara_matches);
-                return .{ .limited = .yara_matches };
+            if (c.all.len == 0) {
+                var out: [1]u32 = undefined;
+                const n = st.finalizeWith(table, data, info, &out);
+                if (st.bc_out_of_bounds) tracker.note(.byte_compare_bounds);
+                if (n == 0 and st.offsets_limited) {
+                    tracker.note(.yara_matches);
+                    return .{ .limited = .yara_matches };
+                }
+                if (n == 0 and st.regex_limited) {
+                    tracker.note(.regex_steps);
+                    return .{ .limited = .regex_steps };
+                }
+                if (n > 0) return .{ .infected = .{ .sig = table.records[out[0]].sig, .start = c.last.start, .end = c.last.end } };
+            } else {
+                var out: [64]u32 = undefined;
+                const n = st.finalizeWith(table, data, info, &out);
+                if (st.bc_out_of_bounds) tracker.note(.byte_compare_bounds);
+                for (out[0..n]) |ldb_idx| {
+                    if (!c.record(.{ .sig = table.records[ldb_idx].sig, .start = c.last.start, .end = c.last.end })) break;
+                }
+                if (c.all_count == 0 and st.offsets_limited) {
+                    tracker.note(.yara_matches);
+                    return .{ .limited = .yara_matches };
+                }
+                if (c.all_count == 0 and st.regex_limited) {
+                    tracker.note(.regex_steps);
+                    return .{ .limited = .regex_steps };
+                }
             }
-            if (n == 0 and st.regex_limited) {
-                tracker.note(.regex_steps);
-                return .{ .limited = .regex_steps };
-            }
-            if (n > 0) return .{ .infected = .{ .sig = table.records[out[0]].sig, .start = c.last.start, .end = c.last.end } };
         };
         if (c.overflow) {
             tracker.note(.logical_state);
