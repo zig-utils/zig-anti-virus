@@ -1,7 +1,7 @@
 //! zav: low-memory anti-malware engine. Module map follows docs/DESIGN.md section 10.
 const std = @import("std");
 
-pub const version = std.SemanticVersion{ .major = 0, .minor = 1, .patch = 0 };
+pub const version = std.SemanticVersion{ .major = 0, .minor = 1, .patch = 1 };
 
 pub const db = @import("db/root.zig");
 pub const compile = @import("compile/root.zig");

@@ -140,8 +140,10 @@ pub const State = struct {
                 // The fixed pool is full: continue in a larger copy in the spill arena (the pool
                 // itself is not the arena's, so the list must not try to resize it in place).
                 const bigger = try s.spill_arena.allocator().alloc(TriggerOffsets, s.triggers.capacity * 2);
-                @memcpy(bigger[0..s.triggers.items.len], s.triggers.items);
-                s.triggers = .{ .items = bigger[0..s.triggers.items.len], .capacity = bigger.len };
+                const prev_len = s.triggers.items.len;
+                @memcpy(bigger[0..prev_len], s.triggers.items);
+                s.triggers = .initBuffer(bigger);
+                s.triggers.items.len = prev_len;
             }
             s.triggers.appendAssumeCapacity(t);
             return;
