@@ -8,6 +8,7 @@ const c = std.c;
 const posix = std.posix;
 const zav = @import("zav");
 const clamd = zav.daemon.clamd_proto;
+const clamd_conf = zav.daemon.clamd_conf;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -19,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout.interface;
 
     if (args.len <= 1) {
-        try out.writeAll("usage: zavd --version | zavd --db FILE [--unix PATH] [--tcp HOST:PORT] [--stream-max-length N] [--allow-unsigned]\n");
+        try out.writeAll("usage: zavd --version | zavd --db FILE [--clamd-conf PATH] [--config PATH] [--unix PATH] [--tcp HOST:PORT] [--stream-max-length N] [--allow-unsigned]\n");
         try out.flush();
         return;
     }
@@ -30,10 +31,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var db_path: ?[]const u8 = null;
+    var clamd_conf_path: ?[]const u8 = null;
+    var native_conf_path: ?[]const u8 = null;
     var unix_path: ?[]const u8 = null;
     var tcp_addr: ?[]const u8 = null;
-    var stream_max_length: usize = clamd.default_stream_max_length;
-    var allow_unsigned = false;
+    var stream_max_length_override: ?usize = null;
+    var allow_unsigned_override = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -41,6 +44,12 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--db") and i + 1 < args.len) {
             i += 1;
             db_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--clamd-conf") and i + 1 < args.len) {
+            i += 1;
+            clamd_conf_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--config") and i + 1 < args.len) {
+            i += 1;
+            native_conf_path = args[i];
         } else if (std.mem.eql(u8, arg, "--unix") and i + 1 < args.len) {
             i += 1;
             unix_path = args[i];
@@ -49,9 +58,9 @@ pub fn main(init: std.process.Init) !void {
             tcp_addr = args[i];
         } else if (std.mem.eql(u8, arg, "--stream-max-length") and i + 1 < args.len) {
             i += 1;
-            stream_max_length = try std.fmt.parseInt(usize, args[i], 10);
+            stream_max_length_override = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--allow-unsigned")) {
-            allow_unsigned = true;
+            allow_unsigned_override = true;
         } else {
             try out.print("zavd: unknown argument '{s}'\n", .{arg});
             try out.flush();
@@ -59,13 +68,64 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    var cfg: clamd_conf.Config = .{};
+    defer cfg.deinit(gpa);
+    var diag: clamd_conf.ParseDiagnostic = .{};
+
+    if (clamd_conf_path) |path| {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024));
+        defer gpa.free(raw);
+        var warnings: std.ArrayList([]u8) = .empty;
+        defer {
+            for (warnings.items) |w| gpa.free(w);
+            warnings.deinit(gpa);
+        }
+        clamd_conf.parseClamdConf(gpa, raw, &cfg, &warnings, &diag) catch |err| {
+            try out.print("zavd: {s}:{d}: invalid {s}: {s}\n", .{ path, diag.line, diag.key, diag.message });
+            try out.flush();
+            return err;
+        };
+    }
+    if (native_conf_path) |path| {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024));
+        defer gpa.free(raw);
+        clamd_conf.parseNativeToml(gpa, raw, &cfg, &diag) catch |err| {
+            try out.print("zavd: {s}:{d}: invalid {s}: {s}\n", .{ path, diag.line, diag.key, diag.message });
+            try out.flush();
+            return err;
+        };
+    }
+
+    const EnvCtx = struct {
+        map: *const std.process.Environ.Map,
+        fn get(ctx: *const anyopaque, name: []const u8) ?[]const u8 {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return self.map.get(name);
+        }
+    };
+    const env_ctx: EnvCtx = .{ .map = init.environ_map };
+    clamd_conf.applyEnvOverlay(gpa, &cfg, .{ .ctx = &env_ctx, .getFn = EnvCtx.get }, &diag) catch |err| {
+        try out.print("zavd: env {s}: {s}\n", .{ diag.key, diag.message });
+        try out.flush();
+        return err;
+    };
+
+    const effective_unix = unix_path orelse cfg.local_socket;
+    var tcp_buf: [128]u8 = undefined;
+    const effective_tcp: ?[]const u8 = tcp_addr orelse if (cfg.tcp_socket) |port|
+        std.fmt.bufPrint(&tcp_buf, "{s}:{d}", .{ cfg.tcp_addr orelse "127.0.0.1", port }) catch null
+    else
+        null;
+    const stream_max_length: usize = stream_max_length_override orelse @intCast(cfg.stream_max_length);
+    const allow_unsigned = allow_unsigned_override or cfg.allow_unsigned;
+
     const db_file = db_path orelse {
         try out.writeAll("zavd: --db FILE is required\n");
         try out.flush();
         return error.MissingDatabase;
     };
-    if (unix_path == null and tcp_addr == null) {
-        try out.writeAll("zavd: at least one of --unix PATH or --tcp HOST:PORT is required\n");
+    if (effective_unix == null and effective_tcp == null) {
+        try out.writeAll("zavd: at least one of --unix PATH or --tcp HOST:PORT (or clamd.conf LocalSocket/TCPSocket) is required\n");
         try out.flush();
         return error.MissingListener;
     }
@@ -93,18 +153,19 @@ pub fn main(init: std.process.Init) !void {
         .db_path = db_file,
         .version_text = version_text,
         .stream_max_length = stream_max_length,
-        .max_threads = 1,
+        .max_threads = cfg.max_threads,
     };
 
     const g0 = store.enter(0);
     const pipeline = try zav.engine.scan.Pipeline.init(gpa, io, g0.engine);
     g0.leave();
     defer pipeline.deinit();
+    pipeline.limits = cfg.toLimits();
 
-    const listen_fd = if (unix_path) |path|
+    const listen_fd = if (effective_unix) |path|
         try openUnixListener(path)
     else
-        try openTcpListener(tcp_addr.?);
+        try openTcpListener(effective_tcp.?);
     defer _ = c.close(listen_fd);
 
     while (!server.isShuttingDown()) {
