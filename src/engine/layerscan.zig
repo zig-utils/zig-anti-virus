@@ -158,8 +158,8 @@ const Layer = struct {
     depth: u8 = 0,
 };
 
-/// Children are scanned to this depth.
-pub const max_depth = 8;
+/// Children are scanned to this depth (matching libclamav's default MaxRecursion = 17).
+pub const max_depth = 17;
 
 pub const Scanner = struct {
     gpa: std.mem.Allocator,

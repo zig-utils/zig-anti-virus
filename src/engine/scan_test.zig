@@ -247,7 +247,7 @@ fn stackSet(a: std.mem.Allocator) ![]testmix.Object {
     // Text with the text-form probe, which only the innermost object's text form holds: the
     // stored containers around it show its raw bytes, which no signature matches.
     const leaf = "a text " ++ testmix.probe_text ++ " in a nest\n";
-    for ([_]usize{ 7, 8, 9, 12 }) |levels| {
+    for ([_]usize{ 8, 12, 16, 17, 18 }) |levels| {
         try out.append(a, .{ .name = "zips", .bytes = try nest(a, leaf, levels, 0), .big = false });
         try out.append(a, .{ .name = "mixed", .bytes = try nest(a, leaf, levels, 0x5555), .big = false });
     }

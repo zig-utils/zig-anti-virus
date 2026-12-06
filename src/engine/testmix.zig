@@ -441,10 +441,10 @@ const Gen = struct {
         return out.toOwnedSlice(g.a);
     }
 
-    /// Zips and gzips nested up to 11 deep, past `max_depth`, around a probe or EICAR.
+    /// Zips and gzips nested up to 20 deep, past `max_depth`, around a probe or EICAR.
     fn nested(g: *Gen, len: usize) Allocator.Error![]u8 {
         var cur = if (g.chance(1, 3)) try g.a.dupe(u8, builtin_rules.eicar) else try g.binary(@min(len, 8192));
-        for (0..2 + g.below(10)) |_| {
+        for (0..2 + g.below(19)) |_| {
             cur = if (g.chance(2, 3)) try storedZip(g.a, &.{.{ "n.bin", cur }}) else try gzipStored(g.a, cur);
         }
         return cur;
