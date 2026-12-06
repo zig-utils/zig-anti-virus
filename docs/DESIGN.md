@@ -398,7 +398,7 @@ Database pages are clean and reclaimable, so RSS and PSS are reported but never 
 | Database mapping | 0 (hot set resident and clean) |
 | Engine and config | under 1 MB |
 | Per worker (candidate ring of 1024 with prefetch 12, verify scratch, logical table, JavaScript and HTML normalisers, executable headers, `.ftm` work arrays), carved below every scan mark | about 2.4 MiB plus regex scratch [E], counted only once touched; trimmed when idle (P6.01) |
-| Thread stacks | 64-128 KB touched each |
+| Thread stacks | 64-128 KB touched each (`std_options.signal_stack_size = null` in ReleaseFast/ReleaseSmall drops std's 256 KiB per-thread static TLS signal stack, shrinking Linux `PT_TLS` from ~256 KiB to <2 KiB per worker; Debug/ReleaseSafe retain 64 KiB for crash stack traces) |
 | Connections | 64 KB each, with INSTREAM spilling past 256 KiB |
 | Regex cache | 4 MB cap |
 | Big-window budget | 0 idle, 64 MiB maximum |

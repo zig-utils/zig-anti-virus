@@ -16,8 +16,21 @@
 //! unsigned databases. The CVE index is opened unsigned-tolerant unless `--cve-key` names the
 //! trusted keys, which then requires a signature from one of them and a full body check.
 const std = @import("std");
+const builtin = @import("builtin");
 const cli = @import("zig_cli");
 const zav = @import("zav");
+
+pub const std_options: std.Options = .{
+    // Drop std's 256 KiB per-thread sigaltstack in ReleaseFast/ReleaseSmall (saving ~256 KiB of
+    // static TLS per worker thread on Linux/glibc; rt/fault.zig's SIGBUS handler falls back to
+    // the current stack per POSIX when no altstack is installed). Keep a 64 KiB altstack in Debug
+    // and ReleaseSafe so crashes and stack overflows still print stack traces safely above
+    // MINSIGSTKSZ on both Linux and macOS.
+    .signal_stack_size = switch (builtin.mode) {
+        .Debug, .ReleaseSafe => 64 * 1024,
+        .ReleaseFast, .ReleaseSmall => null,
+    },
+};
 
 const Command = cli.BaseCommand;
 const Option = cli.Option;

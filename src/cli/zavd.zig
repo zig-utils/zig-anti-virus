@@ -10,6 +10,18 @@ const zav = @import("zav");
 const clamd = zav.daemon.clamd_proto;
 const clamd_conf = zav.daemon.clamd_conf;
 
+pub const std_options: std.Options = .{
+    // Drop std's 256 KiB per-thread sigaltstack in ReleaseFast/ReleaseSmall (saving ~256 KiB of
+    // static TLS per worker thread on Linux/glibc; rt/fault.zig's SIGBUS handler falls back to
+    // the current stack per POSIX when no altstack is installed). Keep a 64 KiB altstack in Debug
+    // and ReleaseSafe so crashes and stack overflows still print stack traces safely above
+    // MINSIGSTKSZ on both Linux and macOS.
+    .signal_stack_size = switch (builtin.mode) {
+        .Debug, .ReleaseSafe => 64 * 1024,
+        .ReleaseFast, .ReleaseSmall => null,
+    },
+};
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
