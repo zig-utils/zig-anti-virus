@@ -97,6 +97,18 @@ pub const Spill = struct {
     } else struct {};
 
     pub fn create(io: Io, dir: Io.Dir) !Spill {
+        if (builtin.os.tag == .linux) {
+            const o_flags: std.os.linux.O = .{
+                .ACCMODE = .RDWR,
+                .TMPFILE = true,
+                .CLOEXEC = true,
+            };
+            const fd = std.c.openat(dir.handle, ".", o_flags, @as(std.c.mode_t, 0o600));
+            if (fd >= 0) {
+                if (builtin.is_test) _ = counts.created.fetchAdd(1, .monotonic);
+                return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
+            }
+        }
         var name_buf: [64]u8 = undefined;
         var nonce: [8]u8 = undefined;
         io.random(&nonce);

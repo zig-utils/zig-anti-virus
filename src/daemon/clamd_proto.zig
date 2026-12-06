@@ -25,6 +25,7 @@ const layerscan = @import("../engine/layerscan.zig");
 const limits_mod = @import("../engine/limits.zig");
 const result_mod = @import("../engine/result.zig");
 const scan_mod = @import("../engine/scan.zig");
+const stream_scan = @import("stream_scan.zig");
 const vm_match = @import("../match/verify_vm.zig");
 
 const Allocator = std.mem.Allocator;
@@ -182,6 +183,8 @@ pub const Server = struct {
     db_path: []const u8,
     version_text: []const u8 = "0.1.1",
     stream_max_length: usize = default_stream_max_length,
+    stream_deadline_ns: u64 = 0,
+    spill_dir: ?Io.Dir = null,
     max_threads: u32 = 8,
     active_threads: std.atomic.Value(u32) = .init(0),
     queue_items: std.atomic.Value(u32) = .init(0),
@@ -286,22 +289,25 @@ pub const SocketConn = struct {
         }
     }
 
-    /// Read a full `INSTREAM` payload from the socket into `out`, enforcing `max_len`.
-    pub fn readInstream(conn: *SocketConn, gpa: Allocator, max_len: usize, out: *std.ArrayList(u8)) !void {
-        out.clearRetainingCapacity();
-        var total: usize = 0;
+    /// Stream an `INSTREAM` payload directly into a resumable `StreamScan` job in bounded pieces,
+    /// enforcing `stream.max_bytes` and `stream.deadline_ns` without buffering the whole payload in memory.
+    pub fn readInstreamInto(conn: *SocketConn, stream: *stream_scan.StreamScan) !void {
         var len_buf: [4]u8 = undefined;
+        var chunk_buf: [16 * 1024]u8 = undefined;
         while (true) {
             try conn.readExact(&len_buf);
             const chunk_len: usize = std.mem.readInt(u32, &len_buf, .big);
             if (chunk_len == 0) return;
-            if (chunk_len > max_len or total + chunk_len > max_len) {
+            if (chunk_len > stream.max_bytes or stream.total_bytes > stream.max_bytes - chunk_len) {
                 return error.StreamLimitExceeded;
             }
-            const old_len = out.items.len;
-            try out.resize(gpa, old_len + chunk_len);
-            try conn.readExact(out.items[old_len..][0..chunk_len]);
-            total += chunk_len;
+            var rem = chunk_len;
+            while (rem > 0) {
+                const take = @min(rem, chunk_buf.len);
+                try conn.readExact(chunk_buf[0..take]);
+                try stream.feed(chunk_buf[0..take]);
+                rem -= take;
+            }
         }
     }
 };
@@ -406,6 +412,8 @@ pub fn handleConnection(
     defer stream_buf.deinit(server.gpa);
     var reply_buf: std.ArrayList(u8) = .empty;
     defer reply_buf.deinit(server.gpa);
+    var stream_job: ?*stream_scan.StreamScan = null;
+    defer if (stream_job) |sj| server.gpa.destroy(sj);
 
     var in_session = false;
     var session_term: u8 = '\n';
@@ -472,6 +480,7 @@ pub fn handleConnection(
             req_id,
             term,
             &stream_buf,
+            &stream_job,
             &reply_buf,
         );
         if (reply_buf.items.len > 0) {
@@ -506,6 +515,7 @@ fn executeCommand(
     req_id: ?u64,
     term: u8,
     stream_buf: *std.ArrayList(u8),
+    stream_job: *?*stream_scan.StreamScan,
     out: *std.ArrayList(u8),
 ) !bool {
     const gpa = server.gpa;
@@ -558,9 +568,29 @@ fn executeCommand(
             return false;
         },
         .instream => {
-            conn.readInstream(gpa, server.stream_max_length, stream_buf) catch |err| switch (err) {
+            const g = server.store.enter(worker_id);
+            defer g.leave();
+            if (pipeline.engine != g.engine) try pipeline.rebindEngine(g.engine);
+
+            const job = stream_job.* orelse blk: {
+                const created = try gpa.create(stream_scan.StreamScan);
+                stream_job.* = created;
+                break :blk created;
+            };
+            job.initInPlace(server.io, g.engine, .{
+                .max_bytes = server.stream_max_length,
+                .deadline_ns = server.stream_deadline_ns,
+                .spill_dir = server.spill_dir,
+            });
+            defer job.deinit();
+
+            conn.readInstreamInto(job) catch |err| switch (err) {
                 error.StreamLimitExceeded => {
                     try appendReplyLine(gpa, out, req_id, term, "INSTREAM size limit exceeded. ERROR");
+                    return true;
+                },
+                error.DeadlineExceeded => {
+                    try appendReplyLine(gpa, out, req_id, term, "stream: Deadline exceeded. ERROR");
                     return true;
                 },
                 else => {
@@ -568,11 +598,17 @@ fn executeCommand(
                     return true;
                 },
             };
-            const g = server.store.enter(worker_id);
-            defer g.leave();
-            if (pipeline.engine != g.engine) try pipeline.rebindEngine(g.engine);
             _ = server.total_scans.fetchAdd(1, .monotonic);
-            const r = pipeline.scanSource(.{ .memory = stream_buf.items }, "stream");
+            const r = job.finish(pipeline, "stream") catch |err| switch (err) {
+                error.DeadlineExceeded => {
+                    try appendReplyLine(gpa, out, req_id, term, "stream: Deadline exceeded. ERROR");
+                    return true;
+                },
+                else => {
+                    try appendReplyLine(gpa, out, req_id, term, "stream: Scan error. ERROR");
+                    return true;
+                },
+            };
             try formatVerdictLine(gpa, out, req_id, term, "stream", &r);
             return false;
         },

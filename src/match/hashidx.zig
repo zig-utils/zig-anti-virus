@@ -32,9 +32,11 @@ test "need-map coverage distinguishes a zero-sized entry from any-size hashing" 
         try std.testing.expect(need.covers(algo, 64));
         try std.testing.expect(!need.covers(algo, 65));
         try std.testing.expect(!need.covers(algo, null));
+        try std.testing.expectEqual(@as(?u64, 64), need.maxSize(algo));
         header.sizeless_mask = needBit(algo);
         try std.testing.expect(need.covers(algo, null));
         try std.testing.expect(need.covers(algo, 65));
+        try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), need.maxSize(algo));
     }
 }
 
@@ -162,6 +164,35 @@ pub const NeedMap = struct {
             if (map.has(a, size)) m |= @as(u8, 1) << a;
         }
         return m;
+    }
+
+    /// Largest object size any signature of `algo` can match in this scope, or null when no
+    /// signature uses `algo`. Returns `std.math.maxInt(u64)` when an any-size signature exists.
+    pub fn maxSize(map: NeedMap, algo: Algo) ?u64 {
+        if (map.header.sizeless_mask & needBit(algo) != 0) return std.math.maxInt(u64);
+        return switch (map.maps[@backingInt(algo)]) {
+            .none => null,
+            .list => |l| if (l.len == 0) null else l[l.len - 1],
+            .bitmap => |b| blk: {
+                if (b.large.len > 0) break :blk b.large[b.large.len - 1];
+                var ti: usize = b.top.len;
+                while (ti > 0) {
+                    ti -= 1;
+                    const blk_idx = b.top[ti];
+                    if (blk_idx == 0) continue;
+                    const blk_bytes = b.blocks[(blk_idx - 1) * block_bytes ..][0..block_bytes];
+                    var bi: usize = blk_bytes.len;
+                    while (bi > 0) {
+                        bi -= 1;
+                        const byte = blk_bytes[bi];
+                        if (byte == 0) continue;
+                        const highest_bit: u64 = 7 - @clz(byte);
+                        break :blk @as(u64, ti) * block_sizes + @as(u64, bi) * 8 + highest_bit;
+                    }
+                }
+                break :blk null;
+            },
+        };
     }
 
     fn has(map: NeedMap, algo: usize, size: u64) bool {
