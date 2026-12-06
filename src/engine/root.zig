@@ -14,6 +14,7 @@ pub const heuristics = @import("heuristics.zig");
 pub const layerscan = @import("layerscan.zig");
 pub const result = @import("result.zig");
 pub const scan = @import("scan.zig");
+pub const cache = @import("cache.zig");
 pub const scan_cache = @import("scan_cache.zig");
 
 test {
@@ -28,6 +29,7 @@ test {
     _ = layerscan;
     _ = result;
     _ = scan;
+    _ = cache;
     _ = scan_cache;
     _ = @import("testmix.zig");
     _ = @import("scan_test.zig");
