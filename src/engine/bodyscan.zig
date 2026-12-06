@@ -812,7 +812,7 @@ pub const Session = struct {
                         st.regex_limited = true;
                         continue;
                     };
-                    const program = index.regexes.?.get(str.regex);
+                    const program = scratch.get(index.regexes.?, str.regex);
                     var pos: usize = 0;
                     var n: u32 = 0;
                     while (pos <= data.len) {

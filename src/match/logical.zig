@@ -356,7 +356,7 @@ pub const State = struct {
             s.regex_limited = true;
             return 0;
         };
-        const program = table.regexes.?.get(pr.regex);
+        const program = scratch.get(table.regexes.?, pr.regex);
         const off = pr.offset();
         var lo: usize = 0;
         var start_hi: usize = std.math.maxInt(usize);

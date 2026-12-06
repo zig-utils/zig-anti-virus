@@ -63,11 +63,26 @@ pub const RegexPool = struct {
         return pool;
     }
 
+    /// Maximum number of loaded regex programs cached per worker scratch.
+    pub const prog_cache_cap: usize = 256;
+
+    /// Power-of-two cache slot count for `count` programs, capped at `prog_cache_cap`.
+    pub fn cacheSlots(program_count: usize) usize {
+        if (program_count == 0) return 0;
+        const capped = @min(program_count, prog_cache_cap);
+        var slots: usize = 1;
+        while (slots < capped and slots < prog_cache_cap) slots <<= 1;
+        return slots;
+    }
+
     /// The bytes `Scratch.initBuffer` needs for every program here, with `dfa_states` cached
-    /// DFA states for the linear ones.
+    /// DFA states for the linear ones and a bounded loaded-program cache.
     pub fn scratchBytes(pool: RegexPool, dfa_states: u32) usize {
         const linear = std.mem.alignForward(usize, regex.Scratch.bytesNeeded(pool.capacity(dfa_states)), 8);
-        return linear + if (pool.max_bt) |c| regex.bt.Scratch.bytesNeeded(c) else 0;
+        const bt = std.mem.alignForward(usize, if (pool.max_bt) |c| regex.bt.Scratch.bytesNeeded(c) else 0, 8);
+        const slots = cacheSlots(pool.entries.len);
+        const cache = if (slots > 0) @alignOf(Scratch.CacheEntry) + slots * @sizeOf(Scratch.CacheEntry) else 0;
+        return linear + bt + cache;
     }
 
     pub fn count(pool: RegexPool) usize {
@@ -131,19 +146,56 @@ pub const Prog = union(enum) {
     }
 };
 
-/// One worker's matching state for a pool: the linear programs' scratch and, when the pool has
-/// backtracking programs, theirs.
+/// One worker's matching state for a pool: the linear programs' scratch, backtracking scratch
+/// when the pool has backtracking programs, and a bounded direct-mapped cache of loaded
+/// programs so callers (such as `.cdb` across container members) do not re-verify checksums on
+/// every check.
 pub const Scratch = struct {
+    pub const CacheEntry = struct {
+        index: u32 = std.math.maxInt(u32),
+        prog: Prog = undefined,
+    };
+
     linear: regex.Scratch,
     bt: ?regex.bt.Scratch = null,
+    prog_cache: []CacheEntry = &.{},
+    /// Number of `RegexPool.get` program loads performed on cache misses (diagnostics / tests).
+    loads: u64 = 0,
 
     /// In caller memory of `pool.scratchBytes(dfa_states)` bytes.
     pub fn initBuffer(buffer: []align(8) u8, pool: RegexPool, dfa_states: u32) error{BufferTooSmall}!Scratch {
         if (buffer.len < pool.scratchBytes(dfa_states)) return error.BufferTooSmall;
         const linear_len = std.mem.alignForward(usize, regex.Scratch.bytesNeeded(pool.capacity(dfa_states)), 8);
+        const bt_raw = if (pool.max_bt) |c| regex.bt.Scratch.bytesNeeded(c) else 0;
+        const bt_len = std.mem.alignForward(usize, bt_raw, 8);
         var s: Scratch = .{ .linear = try regex.Scratch.initBuffer(buffer[0..linear_len], pool.capacity(dfa_states)) };
-        if (pool.max_bt) |c| s.bt = try regex.bt.Scratch.initBuffer(@alignCast(buffer[linear_len..]), c);
+        if (pool.max_bt) |c| s.bt = try regex.bt.Scratch.initBuffer(@alignCast(buffer[linear_len .. linear_len + bt_raw]), c);
+        const slots = RegexPool.cacheSlots(pool.entries.len);
+        if (slots > 0) {
+            const base_addr = @intFromPtr(buffer.ptr);
+            const aligned_addr = std.mem.alignForward(usize, base_addr + linear_len + bt_len, @alignOf(CacheEntry));
+            const cache_start = aligned_addr - base_addr;
+            const cache_bytes = buffer[cache_start..][0 .. slots * @sizeOf(CacheEntry)];
+            const entries: []CacheEntry = @alignCast(std.mem.bytesAsSlice(CacheEntry, cache_bytes));
+            for (entries) |*e| e.index = std.math.maxInt(u32);
+            s.prog_cache = entries;
+        }
         return s;
+    }
+
+    /// Return loaded program `i` from the worker's bounded cache, loading and verifying it from
+    /// `pool` only on a miss.
+    pub fn get(s: *Scratch, pool: RegexPool, i: usize) Prog {
+        if (s.prog_cache.len > 0) {
+            const slot = &s.prog_cache[i & (s.prog_cache.len - 1)];
+            if (slot.index == @as(u32, @intCast(i))) return slot.prog;
+            const p = pool.get(i);
+            s.loads += 1;
+            slot.* = .{ .index = @intCast(i), .prog = p };
+            return p;
+        }
+        s.loads += 1;
+        return pool.get(i);
     }
 
     /// The same step budget for both kinds of search.

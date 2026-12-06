@@ -157,7 +157,7 @@ pub const CdbTable = struct {
                     limited = true;
                     continue;
                 };
-                const program = t.regexes.?.get(rec.regex);
+                const program = s.get(t.regexes.?, rec.regex);
                 const hit = program.isMatch(s, m.name) catch {
                     limited = true;
                     continue;
@@ -309,4 +309,52 @@ test "member checks: every field, wildcards, reversed ranges, Res1 ignored and f
         image[i] ^= 0xa5;
         if (CdbTable.init(image, pool)) |bad| _ = bad.check(zip, &scratch) catch {} else |_| {}
     }
+}
+
+test "cdb hook loads each filename regex once across many container members" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Compiler = @import("../compile/compiler.zig").Compiler;
+    const scan = @import("../engine/scan.zig");
+    const testmix = @import("../engine/testmix.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var c = Compiler.init(gpa);
+        defer c.deinit();
+        try c.addFile("many.cdb",
+            \\Cdb.Cache.One:CL_TYPE_ZIP:*:^malicious-one\.exe$:*:*:*:*:*:*
+            \\Cdb.Cache.Two:CL_TYPE_ZIP:*:^malicious-two\.dll$:*:*:*:*:*:*
+            \\Cdb.Cache.Three:CL_TYPE_ZIP:*:(?i)\.scr$:*:*:*:*:*:*
+            \\
+        );
+        _ = try c.write(io, tmp.dir, "cdb_cache.zavdb", .{ .db_version = 1 });
+    }
+
+    var engine = try scan.Engine.open(gpa, io, tmp.dir, "cdb_cache.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const p = try scan.Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var entries: [32][2][]const u8 = undefined;
+    for (&entries, 0..) |*slot, i| {
+        const name = try std.fmt.allocPrint(a, "member-{d:0>2}.txt", .{i});
+        slot.* = .{ name, "benign member payload\n" };
+    }
+    const zip = try testmix.storedZip(a, &entries);
+
+    // First scan of a 32-member zip loads each of the 3 .cdb regex programs exactly once.
+    const r1 = p.scanSource(.{ .memory = zip }, "many.zip");
+    try testing.expectEqual(@import("../engine/result.zig").Verdict.clean, r1.verdict);
+    try testing.expectEqual(@as(u64, 3), p.regex.?.loads);
+
+    // A second scan on the same pipeline reuses every cached program (0 additional loads).
+    const r2 = p.scanSource(.{ .memory = zip }, "many.zip");
+    try testing.expectEqual(@import("../engine/result.zig").Verdict.clean, r2.verdict);
+    try testing.expectEqual(@as(u64, 3), p.regex.?.loads);
 }
