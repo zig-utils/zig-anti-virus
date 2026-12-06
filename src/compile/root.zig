@@ -23,6 +23,7 @@ pub const hash_build = @import("hash_build.zig");
 pub const filters = @import("filters.zig");
 pub const coverage = @import("coverage.zig");
 pub const compiler = @import("compiler.zig");
+pub const delta = @import("delta.zig");
 pub const mbazaar = @import("mbazaar.zig");
 pub const builtin = @import("builtin.zig");
 pub const lines = @import("lines.zig");
@@ -53,6 +54,7 @@ test {
     _ = filters;
     _ = coverage;
     _ = compiler;
+    _ = delta;
     _ = mbazaar;
     _ = builtin;
     _ = lines;

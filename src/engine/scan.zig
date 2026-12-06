@@ -696,7 +696,7 @@ pub const Pipeline = struct {
     }
 
     /// The scan-cache key of `file` under this pipeline's database and options.
-    fn cacheKey(p: *const Pipeline, file: Io.File, stat: Io.File.Stat) ?scan_cache.CacheKey {
+    pub fn cacheKey(p: *const Pipeline, file: Io.File, stat: Io.File.Stat) ?scan_cache.CacheKey {
         const e = p.engine;
         const opts = scan_cache.options(p.limits, e.body.detect_pua, e.hashes.detect_pua, layerscan.max_depth);
         return scan_cache.key(file, stat, e.database.header().db_version, opts);

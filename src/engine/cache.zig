@@ -20,6 +20,9 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const c = std.c;
 const posix = std.posix;
+const layerscan = @import("layerscan.zig");
+const result_mod = @import("result.zig");
+const scan_mod = @import("scan.zig");
 const scan_cache = @import("scan_cache.zig");
 
 pub const header_size: usize = 4096;
@@ -85,6 +88,55 @@ pub const Stats = struct {
     inserts: std.atomic.Value(u64) = .init(0),
     racy_skips: std.atomic.Value(u64) = .init(0),
     torn_reads: std.atomic.Value(u64) = .init(0),
+    delta_hits: std.atomic.Value(u64) = .init(0),
+    delta_clean: std.atomic.Value(u64) = .init(0),
+    delta_found: std.atomic.Value(u64) = .init(0),
+    delta_chain_misses: std.atomic.Value(u64) = .init(0),
+};
+
+pub const ProbeStatus = union(enum) {
+    miss,
+    exact_hit,
+    /// File metadata matches a clean entry from an older database version (`old_db_version < current`).
+    stale_version: u32,
+};
+
+pub const DeltaStep = struct {
+    from_version: u32,
+    to_version: u32,
+    engine: *const layerscan.Engine,
+};
+
+pub const DeltaChain = struct {
+    steps: []const DeltaStep = &.{},
+    /// Set once when a missing delta link forces a full-scan fallback (logged once per chain).
+    missing_logged: std.atomic.Value(bool) = .init(false),
+    missing_events: std.atomic.Value(u64) = .init(0),
+
+    /// Find a contiguous sequence of step indices covering `from_v -> to_v`.
+    /// Returns the slice of step indices in execution order, or null when no chain covers the gap.
+    pub fn findChain(self: *const DeltaChain, from_v: u32, to_v: u32, out: []usize) ?[]usize {
+        if (from_v >= to_v or out.len == 0) return null;
+        var cur = from_v;
+        var count: usize = 0;
+        while (cur < to_v) {
+            if (count >= out.len) return null;
+            // Pick the step starting at `cur` that makes the largest forward jump <= `to_v`.
+            var best_idx: ?usize = null;
+            var best_to: u32 = cur;
+            for (self.steps, 0..) |st, idx| {
+                if (st.from_version == cur and st.to_version > best_to and st.to_version <= to_v) {
+                    best_to = st.to_version;
+                    best_idx = idx;
+                }
+            }
+            const chosen = best_idx orelse return null;
+            out[count] = chosen;
+            count += 1;
+            cur = best_to;
+        }
+        return out[0..count];
+    }
 };
 
 pub const ScanCache = struct {
@@ -181,8 +233,13 @@ pub const ScanCache = struct {
         return @intCast(h & (@as(u64, self.bucket_count) - 1));
     }
 
+    /// Hash of all file identity & scan option fields except the low 32 bits of `db_version`
+    /// (which are stored verbatim in `Entry.db_version` so older-version cache hits can trigger
+    /// delta rescanning while still checking all 64 bits of `db_version`).
     pub fn fingerprintOf(key: *const scan_cache.CacheKey) u64 {
-        return std.hash.XxHash3.hash(0x5a41_5643, std.mem.asBytes(key));
+        var masked = key.*;
+        masked.db_version &= ~@as(u64, std.math.maxInt(u32));
+        return std.hash.XxHash3.hash(0x5a41_5643, std.mem.asBytes(&masked));
     }
 
     fn nowNs(self: *const ScanCache) i64 {
@@ -190,12 +247,14 @@ pub const ScanCache = struct {
         return wallClockNs();
     }
 
-    /// Lock-free seqlock probe: verifies even matching `seq`, CRC-32, clean verdict, inode,
-    /// and metadata fingerprint. Any torn or corrupt entry is treated as a miss.
-    pub fn probe(self: *ScanCache, key: *const scan_cache.CacheKey) bool {
+    /// Lock-free seqlock probe returning whether the file is an exact hit, cached clean under an
+    /// older database version (eligible for delta rescan), or a miss.
+    pub fn probeStatus(self: *ScanCache, key: *const scan_cache.CacheKey) ProbeStatus {
         _ = self.stats.probes.fetchAdd(1, .monotonic);
         const fp = fingerprintOf(key);
+        const want_ver: u32 = @truncate(key.db_version);
         const b = &self.buckets()[self.bucketIndex(key.dev, key.ino)];
+        var best_stale: ?u32 = null;
 
         for (&b.entries) |*slot| {
             const s1 = @atomicLoad(u32, &slot.seq, .acquire);
@@ -214,11 +273,91 @@ pub const ScanCache = struct {
                 continue;
             }
             if (copy.verdict == verdict_clean and copy.ino == key.ino and copy.fingerprint == fp) {
-                _ = self.stats.hits.fetchAdd(1, .monotonic);
-                return true;
+                if (copy.db_version == want_ver) {
+                    _ = self.stats.hits.fetchAdd(1, .monotonic);
+                    return .exact_hit;
+                }
+                if (copy.db_version < want_ver) {
+                    if (best_stale == null or copy.db_version > best_stale.?) {
+                        best_stale = copy.db_version;
+                    }
+                }
             }
         }
-        return false;
+        if (best_stale) |old_v| return .{ .stale_version = old_v };
+        return .miss;
+    }
+
+    /// Lock-free seqlock probe: returns true only on an exact hit for `key` (including `db_version`).
+    pub fn probe(self: *ScanCache, key: *const scan_cache.CacheKey) bool {
+        return self.probeStatus(key) == .exact_hit;
+    }
+
+    /// Scan `file` using persisted cache + delta rescanning (P6.05):
+    /// - Exact version hit -> clean with `flags.cached`, zero file reads.
+    /// - Older version hit with a complete delta chain -> scan only against the chained delta DBs
+    ///   using `delta_pipeline` (rebound in place with zero heap allocations) and promote the cache
+    ///   entry to the current DB version when clean.
+    /// - Missing delta link -> log once and fall back to a full scan via `full_pipeline`.
+    pub fn scanFileWithDelta(
+        self: *ScanCache,
+        full_pipeline: *scan_mod.Pipeline,
+        delta_pipeline: *scan_mod.Pipeline,
+        chain: *DeltaChain,
+        file: Io.File,
+        stat: Io.File.Stat,
+        label: []const u8,
+    ) result_mod.Result {
+        if (isCoarseTimestampFile(file)) {
+            return full_pipeline.scanFile(file, stat, label);
+        }
+        const key = full_pipeline.cacheKey(file, stat) orelse {
+            return full_pipeline.scanFile(file, stat, label);
+        };
+        const target_ver: u32 = @truncate(key.db_version);
+
+        switch (self.probeStatus(&key)) {
+            .exact_hit => return .{ .flags = .{ .cached = true } },
+            .stale_version => |old_ver| {
+                var step_indices: [32]usize = undefined;
+                if (chain.findChain(old_ver, target_ver, &step_indices)) |indices| {
+                    _ = self.stats.delta_hits.fetchAdd(1, .monotonic);
+                    var all_clean_unchanged = true;
+                    for (indices) |si| {
+                        const step = chain.steps[si];
+                        if (delta_pipeline.engine != step.engine) {
+                            delta_pipeline.rebindEngine(step.engine) catch {
+                                all_clean_unchanged = false;
+                                break;
+                            };
+                        }
+                        const r = delta_pipeline.scanFile(file, stat, label);
+                        if (r.verdict != .clean) {
+                            if (r.verdict == .found) _ = self.stats.delta_found.fetchAdd(1, .monotonic);
+                            return r;
+                        }
+                        if (!scan_cache.insertable(&r, delta_pipeline.root_unchanged)) {
+                            all_clean_unchanged = false;
+                            break;
+                        }
+                    }
+                    if (all_clean_unchanged) {
+                        _ = self.stats.delta_clean.fetchAdd(1, .monotonic);
+                        self.insert(&key);
+                        return .{ .verdict = .clean };
+                    }
+                    return full_pipeline.scanFileCached(file, stat, label, self.asScanCache());
+                } else {
+                    _ = self.stats.delta_chain_misses.fetchAdd(1, .monotonic);
+                    _ = chain.missing_events.fetchAdd(1, .monotonic);
+                    if (!chain.missing_logged.swap(true, .acq_rel)) {
+                        std.log.warn("zav: missing delta chain from db version {d} to {d}; falling back to full scan", .{ old_ver, target_ver });
+                    }
+                    return full_pipeline.scanFileCached(file, stat, label, self.asScanCache());
+                }
+            },
+            .miss => return full_pipeline.scanFileCached(file, stat, label, self.asScanCache()),
+        }
     }
 
     /// Insert a CLEAN verdict under `key`, enforcing the 2-second racy-timestamp rule and
@@ -454,7 +593,6 @@ test "persisted seqlock cache persists across reopen, skips reads on warm rescan
     const io = std.testing.io;
     const Compiler = @import("../compile/compiler.zig").Compiler;
     const scan = @import("scan.zig");
-    const result_mod = @import("result.zig");
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -595,4 +733,210 @@ test "racy-timestamp rule, crash/torn-write safety, and coarse-fs detection" {
     try std.testing.expect(isCoarseFsMagic(0x4d44));
     try std.testing.expect(isCoarseFsMagic(0x482b));
     try std.testing.expect(!isCoarseFsMagic(0xef53));
+}
+
+test "delta rescan property test: random corpora and multi-step additions match full scan identically" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Compiler = @import("../compile/compiler.zig").Compiler;
+    const delta_mod = @import("../compile/delta.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Generate 24 random corpus files (mix of plain, hex-tagged, and logical-signature targets).
+    var prng = std.Random.DefaultPrng.init(0x5a41_5605);
+    const rng = prng.random();
+
+    const file_count = 24;
+    var file_names: [file_count][16]u8 = undefined;
+    var file_lens: [file_count]usize = undefined;
+    var file_bodies: [file_count][512]u8 = undefined;
+
+    for (0..file_count) |i| {
+        const name = std.fmt.bufPrint(&file_names[i], "corpus_{d:0>2}.bin", .{i}) catch unreachable;
+        file_lens[i] = name.len;
+        rng.bytes(&file_bodies[i]);
+        // Embed deterministic markers in subsets of files so random rules hit predictably.
+        if (i % 3 == 0) @memcpy(file_bodies[i][64..][0..12], "MARK_V2_HIT!");
+        if (i % 4 == 1) @memcpy(file_bodies[i][128..][0..12], "MARK_V3_HIT!");
+        if (i % 5 == 2) {
+            @memcpy(file_bodies[i][32..][0..8], "LOG_P1!!");
+            @memcpy(file_bodies[i][240..][0..8], "LOG_P2!!");
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &file_bodies[i] });
+    }
+
+    // Build 3 database versions:
+    // v1: base rules (clean for corpus; contains a rule removed in v2)
+    // v2: removes old rule, adds NDB rule matching MARK_V2_HIT!
+    // v3: adds LDB rule matching LOG_P1!! & LOG_P2!! and NDB matching MARK_V3_HIT!
+    const v1_ndb =
+        \\Base.Noise.One:0:*:deadbeefcafebabe01020304
+        \\Base.Removed.InV2:0:*:fefefefefefefefe00112233
+        \\
+    ;
+    const v2_ndb =
+        \\Base.Noise.One:0:*:deadbeefcafebabe01020304
+        \\Added.In.V2:0:*:4d41524b5f56325f48495421
+        \\
+    ;
+    const v3_ndb =
+        \\Base.Noise.One:0:*:deadbeefcafebabe01020304
+        \\Added.In.V2:0:*:4d41524b5f56325f48495421
+        \\Added.In.V3:0:*:4d41524b5f56335f48495421
+        \\
+    ;
+    const v3_ldb = "Added.Ldb.V3;Engine:81-255,Target:0;0&1;4c4f475f50312121;4c4f475f50322121\n";
+
+    // Compile full v1 and full v3.
+    {
+        var c1 = Compiler.init(gpa);
+        defer c1.deinit();
+        try c1.addFile("base.ndb", v1_ndb);
+        _ = try c1.write(io, tmp.dir, "full_v1.zavdb", .{ .db_version = 1 });
+    }
+    {
+        var c3 = Compiler.init(gpa);
+        defer c3.deinit();
+        try c3.addFile("base.ndb", v3_ndb);
+        try c3.addFile("extra.ldb", v3_ldb);
+        _ = try c3.write(io, tmp.dir, "full_v3.zavdb", .{ .db_version = 3 });
+    }
+    // Compile chained deltas v1->v2 and v2->v3.
+    _ = try delta_mod.buildDelta(
+        gpa,
+        io,
+        tmp.dir,
+        "delta-1-to-2.zavdb",
+        1,
+        2,
+        &.{.{ .name = "base.ndb", .content = v1_ndb }},
+        &.{.{ .name = "base.ndb", .content = v2_ndb }},
+        null,
+    );
+    _ = try delta_mod.buildDelta(
+        gpa,
+        io,
+        tmp.dir,
+        "delta-2-to-3.zavdb",
+        2,
+        3,
+        &.{.{ .name = "base.ndb", .content = v2_ndb }},
+        &.{
+            .{ .name = "base.ndb", .content = v3_ndb },
+            .{ .name = "extra.ldb", .content = v3_ldb },
+        },
+        null,
+    );
+
+    var eng_v1 = try layerscan.Engine.open(gpa, io, tmp.dir, "full_v1.zavdb", .{ .allow_unsigned = true });
+    defer eng_v1.close(gpa);
+    var eng_v3 = try layerscan.Engine.open(gpa, io, tmp.dir, "full_v3.zavdb", .{ .allow_unsigned = true });
+    defer eng_v3.close(gpa);
+    var eng_d12 = try layerscan.Engine.open(gpa, io, tmp.dir, "delta-1-to-2.zavdb", .{ .allow_unsigned = true });
+    defer eng_d12.close(gpa);
+    var eng_d23 = try layerscan.Engine.open(gpa, io, tmp.dir, "delta-2-to-3.zavdb", .{ .allow_unsigned = true });
+    defer eng_d23.close(gpa);
+
+    const pipe_v1 = try scan_mod.Pipeline.init(gpa, io, &eng_v1);
+    defer pipe_v1.deinit();
+    const pipe_v3 = try scan_mod.Pipeline.init(gpa, io, &eng_v3);
+    defer pipe_v3.deinit();
+    const pipe_delta = try scan_mod.Pipeline.init(gpa, io, &eng_d12);
+    defer pipe_delta.deinit();
+
+    // Virtual clock 60s in the future so every freshly written corpus file passes the 2s racy rule.
+    var future_now: i64 = wallClockNs() + 60 * std.time.ns_per_s;
+    const Clock = struct {
+        fn now(ctx: ?*anyopaque) i64 {
+            return @as(*const i64, @ptrCast(@alignCast(ctx.?))).*;
+        }
+    };
+    var sc = try ScanCache.open(io, tmp.dir, "delta.zavc", .{
+        .bucket_count = 64,
+        .now_ns_fn = Clock.now,
+        .now_ns_ctx = &future_now,
+    });
+    defer sc.close();
+
+    // Step 1: Warm-cache all 24 files under v1 (all clean under v1).
+    for (0..file_count) |i| {
+        const name = file_names[i][0..file_lens[i]];
+        const f = try tmp.dir.openFile(io, name, .{});
+        defer f.close(io);
+        const st = try f.stat(io);
+        const r = pipe_v1.scanFileCached(f, st, name, sc.asScanCache());
+        try std.testing.expectEqual(result_mod.Verdict.clean, r.verdict);
+    }
+
+    // Step 2: Rescan all 24 files under v3 using delta chain v1->v2->v3 and compare against full v3.
+    const steps = [_]DeltaStep{
+        .{ .from_version = 1, .to_version = 2, .engine = &eng_d12 },
+        .{ .from_version = 2, .to_version = 3, .engine = &eng_d23 },
+    };
+    var chain: DeltaChain = .{ .steps = &steps };
+
+    var found_count: usize = 0;
+    var clean_count: usize = 0;
+    for (0..file_count) |i| {
+        const name = file_names[i][0..file_lens[i]];
+        const f = try tmp.dir.openFile(io, name, .{});
+        defer f.close(io);
+        const st = try f.stat(io);
+
+        const full_r = pipe_v3.scanFile(f, st, name);
+        const delta_r = sc.scanFileWithDelta(pipe_v3, pipe_delta, &chain, f, st, name);
+
+        try std.testing.expectEqual(full_r.verdict, delta_r.verdict);
+        if (full_r.verdict == .found) {
+            try std.testing.expectEqualStrings(full_r.nameText(), delta_r.nameText());
+            found_count += 1;
+        } else {
+            clean_count += 1;
+        }
+    }
+    try std.testing.expect(found_count > 0);
+    try std.testing.expect(clean_count > 0);
+    try std.testing.expectEqual(@as(u64, file_count), sc.stats.delta_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u64, clean_count), sc.stats.delta_clean.load(.acquire));
+    try std.testing.expectEqual(@as(u64, found_count), sc.stats.delta_found.load(.acquire));
+
+    // Step 3: Clean files were promoted to v3 -> second pass hits cache directly (`flags.cached`).
+    for (0..file_count) |i| {
+        const name = file_names[i][0..file_lens[i]];
+        const f = try tmp.dir.openFile(io, name, .{});
+        defer f.close(io);
+        const st = try f.stat(io);
+        const full_r = pipe_v3.scanFile(f, st, name);
+        if (full_r.verdict == .clean) {
+            const cached_r = sc.scanFileWithDelta(pipe_v3, pipe_delta, &chain, f, st, name);
+            try std.testing.expect(cached_r.flags.cached);
+        }
+    }
+
+    // Step 4: Missing delta link (only v1->v2 present, v2->v3 missing) logs once and falls back to full scan.
+    var sc_miss = try ScanCache.open(io, tmp.dir, "delta_miss.zavc", .{
+        .bucket_count = 64,
+        .now_ns_fn = Clock.now,
+        .now_ns_ctx = &future_now,
+    });
+    defer sc_miss.close();
+    const broken_steps = [_]DeltaStep{
+        .{ .from_version = 1, .to_version = 2, .engine = &eng_d12 },
+    };
+    var broken_chain: DeltaChain = .{ .steps = &broken_steps };
+    for (0..4) |i| {
+        const name = file_names[i][0..file_lens[i]];
+        const f = try tmp.dir.openFile(io, name, .{});
+        defer f.close(io);
+        const st = try f.stat(io);
+        _ = pipe_v1.scanFileCached(f, st, name, sc_miss.asScanCache());
+        const full_r = pipe_v3.scanFile(f, st, name);
+        const fb_r = sc_miss.scanFileWithDelta(pipe_v3, pipe_delta, &broken_chain, f, st, name);
+        try std.testing.expectEqual(full_r.verdict, fb_r.verdict);
+    }
+    try std.testing.expect(broken_chain.missing_logged.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 4), broken_chain.missing_events.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 4), sc_miss.stats.delta_chain_misses.load(.acquire));
 }
