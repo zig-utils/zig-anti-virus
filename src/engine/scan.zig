@@ -847,13 +847,27 @@ pub const Pipeline = struct {
         bytes: []const u8,
     };
 
+    /// Whether the current object or any enclosing object up to the root is allowlisted by a
+    /// whole-file `.fp`/`.sfp` entry, computed lazily only when a detection fires (P6.36, #123).
+    fn isAllowlisted(p: *const Pipeline, depth: u8) bool {
+        var i: usize = @as(usize, depth) + 1;
+        while (i > 0) {
+            i -= 1;
+            const v = p.frames[i].view;
+            if (v.len > 0 and hashscan.isAllowedFile(&p.engine.hashes, v)) return true;
+        }
+        return false;
+    }
+
     /// A detection in the object being scanned. One that may rest on zeros a guarded mapping
-    /// put where its file was cut is `limited` by `file_changed` instead.
-    fn found(p: *Pipeline, h: Hit) error{Halted} {
+    /// put where its file was cut is `limited` by `file_changed` instead. Non-hash detections
+    /// consult whole-file allowlists lazily so clean files pay nothing (P6.36, #123).
+    fn found(p: *Pipeline, h: Hit) Error!void {
         if (p.zeroedUnder(h)) {
             p.tracker.note(.file_changed);
             return p.limited(.file_changed, h.type, h.stream);
         }
+        if (h.kind != .file_hash and p.isAllowlisted(p.tracker.depth)) return;
         return p.settle(.{ .verdict = .found, .kind = h.kind, .sig = h.sig, .start = h.start, .end = h.end, .type = h.type, .stream = h.stream, .path = p.walker.path.get(), .depth = p.tracker.depth });
     }
 
@@ -1108,14 +1122,17 @@ pub const Pipeline = struct {
         if (hash_tee.hashes) |*fh| {
             if (hash_tee.seen == known_size) {
                 switch (fh.finish(&p.engine.hashes)) {
-                    .infected => |sig| return p.found(.{
-                        .kind = .file_hash,
-                        .sig = sig,
-                        .start = 0,
-                        .end = known_size,
-                        .type = t,
-                        .bytes = &.{},
-                    }),
+                    .infected => |sig| {
+                        try p.found(.{
+                            .kind = .file_hash,
+                            .sig = sig,
+                            .start = 0,
+                            .end = known_size,
+                            .type = t,
+                            .bytes = &.{},
+                        });
+                        return true;
+                    },
                     .allowed => return true,
                     .limited => |ev| p.tracker.note(ev),
                     .clean => {},
@@ -1602,7 +1619,10 @@ pub const Pipeline = struct {
             .found => |sig| if (p.zeroedUnder(.{ .kind = .container_meta, .sig = sig, .type = frame.child_type, .bytes = frame.view })) blk: {
                 p.tracker.note(.file_changed);
                 break :blk .{ .verdict = .limited, .limit = .file_changed, .type = frame.child_type, .path = n.path, .depth = d };
-            } else .{ .verdict = .found, .kind = .container_meta, .sig = sig, .type = frame.child_type, .path = n.path, .depth = d },
+            } else if (p.isAllowlisted(d))
+                return
+            else
+                .{ .verdict = .found, .kind = .container_meta, .sig = sig, .type = frame.child_type, .path = n.path, .depth = d },
             .limited => |ev| .{ .verdict = .limited, .limit = ev, .type = frame.child_type, .path = n.path, .depth = d },
             .clean => return,
         };

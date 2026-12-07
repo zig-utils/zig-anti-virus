@@ -125,6 +125,39 @@ pub const FileHashes = struct {
     }
 };
 
+/// Whether `data` matches a whole-file false-positive allowlist entry (`.fp` MD5 or `.sfp`
+/// SHA-1/SHA-256). Computed lazily only after a non-hash detection fires, so clean files pay
+/// nothing and only algorithms present in `index.allow` are hashed (P6.36, #123).
+pub fn isAllowedFile(index: *const HashIndex, data: []const u8) bool {
+    const size: u64 = data.len;
+    if (size < limits_mod.min_scan_size) return false;
+    var need: u8 = 0;
+    const algos = [_]struct { algo: ir.HashAlgo, bit: u8 }{
+        .{ .algo = .md5, .bit = hashidx.need_md5 },
+        .{ .algo = .sha1, .bit = hashidx.need_sha1 },
+        .{ .algo = .sha256, .bit = hashidx.need_sha256 },
+    };
+    for (algos) |a| {
+        if (index.allow[hashidx.tableVariant(a.algo, .file)] != null) need |= a.bit;
+    }
+    if (need == 0) return false;
+    var mh = multihash.Multihash.init(multihash.fromNeed(need), .{});
+    mh.update(data);
+    const d = mh.final();
+    const digests = [_]struct { algo: ir.HashAlgo, bit: u8, bytes: []const u8 }{
+        .{ .algo = .md5, .bit = hashidx.need_md5, .bytes = &d.md5 },
+        .{ .algo = .sha1, .bit = hashidx.need_sha1, .bytes = &d.sha1 },
+        .{ .algo = .sha256, .bit = hashidx.need_sha256, .bytes = &d.sha256 },
+    };
+    for (digests) |h| {
+        if (need & h.bit == 0) continue;
+        if (index.allow[hashidx.tableVariant(h.algo, .file)]) |allow| {
+            if (allow.lookup(size, h.bytes) != null) return true;
+        }
+    }
+    return false;
+}
+
 /// Section (.mdb/.msb) and import (.imp) hashes of a parsed PE. A section is hashed only when
 /// the pe_section need map lists its stored raw size, and only with the algorithms that size
 /// needs; the import hash is computed only when the pe_import map lists any size at all. A

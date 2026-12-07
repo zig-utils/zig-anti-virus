@@ -294,10 +294,16 @@ pub const Scanner = struct {
         }
         if (prior) |pr| {
             const pre = try s.scanPrior(e, data, pr, t, layer);
-            if (pre != .clean) return pre;
+            if (pre != .clean) {
+                if (pre == .found and hashscan.isAllowedFile(&e.hashes, data)) return .clean;
+                return pre;
+            }
         }
         const r = try s.scanAs(e, data, t, layer, true);
-        if (r != .clean) return r;
+        if (r != .clean) {
+            if (r == .found and hashscan.isAllowedFile(&e.hashes, data)) return .clean;
+            return r;
+        }
         if (hash_hit) |sig| return .{ .found = sig };
         return .clean;
     }
