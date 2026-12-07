@@ -348,7 +348,7 @@ pub const LinuxWatcher = if (supported) struct {
         const watch_mask: u64 = FAN_OPEN_EXEC_PERM | FAN_CLOSE_WRITE;
 
         for (opts.mounts) |mount_path| {
-            const zpath = try gpa.dupeZ(u8, mount_path);
+            const zpath = try gpa.dupeSentinel(u8, mount_path, 0);
             defer gpa.free(zpath);
             var rc = sysFanotifyMark(fan_fd, FAN_MARK_ADD | scope_flag, watch_mask, linux.AT.FDCWD, zpath.ptr);
             if (rc < 0 and opts.mark_scope == .filesystem) {
