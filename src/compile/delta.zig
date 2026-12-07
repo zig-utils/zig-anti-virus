@@ -55,21 +55,32 @@ fn hasExt(name: []const u8, ext: []const u8) bool {
 
 fn isLineDiffable(name: []const u8) bool {
     return hasExt(name, ".hdb") or
+        hasExt(name, ".hdu") or
         hasExt(name, ".hsb") or
+        hasExt(name, ".hsu") or
         hasExt(name, ".mdb") or
+        hasExt(name, ".mdu") or
         hasExt(name, ".msb") or
+        hasExt(name, ".msu") or
         hasExt(name, ".imp") or
+        hasExt(name, ".imu") or
         hasExt(name, ".ndb") or
+        hasExt(name, ".ndu") or
         hasExt(name, ".ldb") or
-        hasExt(name, ".cdb");
+        hasExt(name, ".ldu") or
+        hasExt(name, ".cdb") or
+        hasExt(name, ".cdu");
 }
 
-fn isContextFile(name: []const u8) bool {
-    return hasExt(name, ".ftm") or
-        hasExt(name, ".fp") or
+fn isAllowOrIgnoreFile(name: []const u8) bool {
+    return hasExt(name, ".fp") or
         hasExt(name, ".sfp") or
         hasExt(name, ".ign2") or
         hasExt(name, ".ign");
+}
+
+fn isContextFile(name: []const u8) bool {
+    return hasExt(name, ".ftm") or isAllowOrIgnoreFile(name);
 }
 
 fn isYaraFile(name: []const u8) bool {
@@ -106,6 +117,18 @@ pub fn buildDelta(
     var old_yara_hashes: std.AutoHashMap(u64, void) = .init(gpa);
     defer old_yara_hashes.deinit();
 
+    var old_allow_lines: std.StringHashMap(void) = .init(gpa);
+    defer old_allow_lines.deinit();
+
+    var new_allow_lines: std.StringHashMap(void) = .init(gpa);
+    defer new_allow_lines.deinit();
+
+    var old_ftm_lines: std.StringHashMap(void) = .init(gpa);
+    defer old_ftm_lines.deinit();
+
+    var new_ftm_lines: std.StringHashMap(void) = .init(gpa);
+    defer new_ftm_lines.deinit();
+
     for (old_sources) |src| {
         if (isLineDiffable(src.name)) {
             var it = std.mem.splitScalar(u8, src.content, '\n');
@@ -117,6 +140,55 @@ pub fn buildDelta(
             }
         } else if (isYaraFile(src.name)) {
             try old_yara_hashes.put(std.hash.XxHash3.hash(0, src.content), {});
+        } else if (isAllowOrIgnoreFile(src.name)) {
+            var it = std.mem.splitScalar(u8, src.content, '\n');
+            while (it.next()) |raw| {
+                const line = trimLine(raw);
+                if (line.len == 0 or line[0] == '#') continue;
+                try old_allow_lines.put(line, {});
+            }
+        } else if (hasExt(src.name, ".ftm")) {
+            var it = std.mem.splitScalar(u8, src.content, '\n');
+            while (it.next()) |raw| {
+                const line = trimLine(raw);
+                if (line.len == 0 or line[0] == '#') continue;
+                try old_ftm_lines.put(line, {});
+            }
+        }
+    }
+
+    // Soundness check (P6.40): removing an allowlist/ignore entry can turn a previously-clean
+    // file into FOUND under an existing rule absent from the delta, and changing file typing
+    // (.ftm) can route an unchanged file to a different target type's existing rules. Refuse
+    // the delta so callers fall back to a full scan.
+    for (new_sources) |src| {
+        if (isAllowOrIgnoreFile(src.name)) {
+            var it = std.mem.splitScalar(u8, src.content, '\n');
+            while (it.next()) |raw| {
+                const line = trimLine(raw);
+                if (line.len == 0 or line[0] == '#') continue;
+                try new_allow_lines.put(line, {});
+            }
+        } else if (hasExt(src.name, ".ftm")) {
+            var it = std.mem.splitScalar(u8, src.content, '\n');
+            while (it.next()) |raw| {
+                const line = trimLine(raw);
+                if (line.len == 0 or line[0] == '#') continue;
+                try new_ftm_lines.put(line, {});
+            }
+        }
+    }
+    {
+        var it = old_allow_lines.keyIterator();
+        while (it.next()) |k| {
+            if (!new_allow_lines.contains(k.*)) return error.DeltaNotSound;
+        }
+    }
+    if (old_ftm_lines.count() != new_ftm_lines.count()) return error.DeltaNotSound;
+    {
+        var it = old_ftm_lines.keyIterator();
+        while (it.next()) |k| {
+            if (!new_ftm_lines.contains(k.*)) return error.DeltaNotSound;
         }
     }
 
@@ -243,4 +315,97 @@ test "delta compiler emits only added and modified signatures and prunes old ver
     // Recent deltas (to=10, to=11) remain.
     _ = try tmp.dir.statFile(io, "delta-9-to-10.zavdb", .{});
     _ = try tmp.dir.statFile(io, "delta-10-to-11.zavdb", .{});
+}
+
+test "delta compiler includes PUA variants and refuses unsound allowlist/ignore/ftm changes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. PUA variants (.ndu, .hdu, .ldu, .cdu) are diffed and emitted into the delta.
+    const pua_stats = try buildDelta(
+        gpa,
+        io,
+        tmp.dir,
+        "delta-1-to-2.zavdb",
+        1,
+        2,
+        &.{.{ .name = "base.ndu", .content = "PUA.Old:0:*:41414141\n" }},
+        &.{
+            .{ .name = "base.ndu", .content = "PUA.Old:0:*:41414141\nPUA.New:0:*:42424242\n" },
+            .{ .name = "extra.hdu", .content = "9fae63efadf315eb302e089c73387a8b:16:PUA.Hash-1-0\n" },
+        },
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 2), pua_stats.lines_added);
+
+    // 2. Removing an allowlist entry (.fp) refuses delta build so callers fall back to full scan.
+    try std.testing.expectError(
+        error.DeltaNotSound,
+        buildDelta(
+            gpa,
+            io,
+            tmp.dir,
+            "delta-fp.zavdb",
+            2,
+            3,
+            &.{.{ .name = "local.fp", .content = "44d88612fea8a8f36de82e1278abb02f:68:Allow.Eicar\n" }},
+            &.{.{ .name = "local.fp", .content = "" }},
+            null,
+        ),
+    );
+
+    // 3. Removing an ignore entry (.ign2) refuses delta build.
+    try std.testing.expectError(
+        error.DeltaNotSound,
+        buildDelta(
+            gpa,
+            io,
+            tmp.dir,
+            "delta-ign.zavdb",
+            2,
+            3,
+            &.{.{ .name = "local.ign2", .content = "Sig.Ignored-1-0\n" }},
+            &.{},
+            null,
+        ),
+    );
+
+    // 4. Changing file-typing magics (.ftm) refuses delta build.
+    try std.testing.expectError(
+        error.DeltaNotSound,
+        buildDelta(
+            gpa,
+            io,
+            tmp.dir,
+            "delta-ftm.zavdb",
+            2,
+            3,
+            &.{.{ .name = "daily.ftm", .content = "0:0:4d5a:DOS:CL_TYPE_ANY:CL_TYPE_MSEXE\n" }},
+            &.{.{ .name = "daily.ftm", .content = "0:0:4d5a:DOS:CL_TYPE_ANY:CL_TYPE_MSEXE\n0:0:7f454c46:ELF:CL_TYPE_ANY:CL_TYPE_ELF\n" }},
+            null,
+        ),
+    );
+
+    // 5. Adding a new allowlist entry while keeping all old ones and keeping .ftm identical IS sound.
+    const sound = try buildDelta(
+        gpa,
+        io,
+        tmp.dir,
+        "delta-sound.zavdb",
+        2,
+        3,
+        &.{
+            .{ .name = "local.fp", .content = "44d88612fea8a8f36de82e1278abb02f:68:Allow.Eicar\n" },
+            .{ .name = "daily.ftm", .content = "0:0:4d5a:DOS:CL_TYPE_ANY:CL_TYPE_MSEXE\n" },
+        },
+        &.{
+            .{ .name = "local.fp", .content = "44d88612fea8a8f36de82e1278abb02f:68:Allow.Eicar\n9fae63efadf315eb302e089c73387a8b:16:Allow.Other\n" },
+            .{ .name = "daily.ftm", .content = "0:0:4d5a:DOS:CL_TYPE_ANY:CL_TYPE_MSEXE\n" },
+            .{ .name = "daily.ndb", .content = "New.Rule:0:*:51525354\n" },
+        },
+        null,
+    );
+    try std.testing.expectEqual(@as(usize, 1), sound.lines_added);
 }
