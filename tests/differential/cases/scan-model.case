@@ -28,6 +28,50 @@ sample "GIF89a" 1014*"\0" "<html><body>ZAVPROBE hello</body></html>" => Diff.Sca
 sample "GIF89a" 5000*"\0" "<html><body>ZAVPROBE hello</body></html>" 16*"\0" => Diff.Scan.Gif.Graphics Diff.Scan.Gif.Html Diff.Scan.Gif.Raw
 sample "GIF89a" 16*"\0" "ZAVPROBE" 3000*"A" "<html><body>hi</body></html>" => Diff.Scan.Gif.Graphics Diff.Scan.Gif.Html Diff.Scan.Gif.Raw
 
+# ASCII text whose HTML magic lies past byte 1024 (or crosses byte 1024) keeps a raw target-0
+# pass before the HTML scan (targets 3 and 0 on normalised forms), without a target-7 text pass.
+# HTML typed from the first 1024 bytes is never matched raw (P6.25, #112).
+case scan-retype-text-html
+ftm 1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML
+ndb Diff.Scan.Retype.HtmlRaw:0:*:5a415650524f4245
+ndb Diff.Scan.Retype.HtmlNorm:3:*:7a617670726f6265
+ndb Diff.Scan.Retype.HtmlText:7:*:7a617670726f6265
+sample "<html><body>ZAVPROBE hello</body></html>" => Diff.Scan.Retype.HtmlNorm
+sample "ZAVPROBE " 1900*"a" "<html><body>hi</body></html>" => Diff.Scan.Retype.HtmlNorm Diff.Scan.Retype.HtmlRaw
+sample "ZAVPROBE " 1012*"a" "<html><body>hi</body></html>" => Diff.Scan.Retype.HtmlNorm Diff.Scan.Retype.HtmlRaw
+
+# ASCII text re-typed to MHTML or ISO 9660 past the 1024-byte head keeps the full text pass
+# (targets 0 and 7) before the re-typed scan; MHTML in the head does not run target 7.
+case scan-retype-text-mhtml-iso
+ftm 1:*:4d494d452d56657273696f6e3a:MHTML doc:CL_TYPE_ANY:CL_TYPE_MHTML
+ftm 1:*:4344303031:ISO9660:CL_TYPE_ANY:CL_TYPE_ISO9660
+ndb Diff.Scan.Retype.TextRaw:0:*:5a415650524f4245
+ndb Diff.Scan.Retype.TextNorm:7:*:7a617670726f6265
+sample "MIME-Version: 1.0\nZAVPROBE hello" => Diff.Scan.Retype.TextRaw
+sample "ZAVPROBE " 1100*"a" "MIME-Version: 1.0\n" => Diff.Scan.Retype.TextNorm Diff.Scan.Retype.TextRaw
+sample "ZAVPROBE " 1100*"a" "CD001" 16*"a" => Diff.Scan.Retype.TextNorm Diff.Scan.Retype.TextRaw
+
+# GIF, PNG, JPEG and PDF re-typed to UDF by a magic in the first 32 KiB keep their raw pass
+# with the image (5) or PDF (10) target. A GIF with an HTML magic in its head and a UDF magic
+# later is typed UDF with no HTML scan.
+case scan-retype-udf
+ftm 0:0:474946:GIF:CL_TYPE_ANY:CL_TYPE_GIF
+ftm 0:0:89504e47:PNG:CL_TYPE_ANY:CL_TYPE_PNG
+ftm 0:0:ffd8ffe0:JPEG:CL_TYPE_ANY:CL_TYPE_JPEG
+ftm 0:0:255044462d:PDF:CL_TYPE_ANY:CL_TYPE_PDF
+ftm 1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML
+ftm 1:0,32768:4245413031:UDF:CL_TYPE_ANY:CL_TYPE_UDF
+ndb Diff.Scan.Udf.Raw:0:*:5a415650524f4245
+ndb Diff.Scan.Udf.Graphics:5:*:5a415650524f4245
+ndb Diff.Scan.Udf.Pdf:10:*:5a415650524f4245
+ndb Diff.Scan.Udf.Html:3:*:7a617670726f6265
+sample "GIF89a" 16*"\0" "ZAVPROBE" 2000*"\0" "BEA01" 16*"\0" => Diff.Scan.Udf.Graphics Diff.Scan.Udf.Raw
+sample x"89504e470d0a1a0a" 16*"\0" "ZAVPROBE" 2000*"\0" "BEA01" 16*"\0" => Diff.Scan.Udf.Graphics Diff.Scan.Udf.Raw
+sample x"ffd8ffe00010" 16*"\0" "ZAVPROBE" 2000*"\0" "BEA01" 16*"\0" => Diff.Scan.Udf.Graphics Diff.Scan.Udf.Raw
+sample "%PDF-1.4\n" 16*"\0" "ZAVPROBE" 2000*"\0" "BEA01" 16*"\0" => Diff.Scan.Udf.Pdf Diff.Scan.Udf.Raw
+sample "GIF89a<html><body>ZAVPROBE hello</body></html>" 2000*"\0" "BEA01" 16*"\0" => Diff.Scan.Udf.Graphics Diff.Scan.Udf.Raw
+sample "GIF89a<html><body>ZAVPROBE hello</body></html>" 32*"\0" "BEA01" 16*"\0" => Diff.Scan.Udf.Graphics Diff.Scan.Udf.Raw
+
 # Nested containers are followed to libclamav's default MaxRecursion = 17 (P6.35, #122):
 # nests of 9..17 levels across gzip, zip, tar and mail detect the leaf; 18 levels stop at 17.
 case scan-max-depth

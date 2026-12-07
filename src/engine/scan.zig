@@ -383,6 +383,8 @@ const Plan = struct {
         object,
     },
     type: types.ClType = .any,
+    /// Pre-retype base type whose raw/text pass runs before scanning as `type` (P6.25, #112).
+    prior: ?types.ClType = null,
     /// The type magics ran out of verify budget: noted once the object has been fed.
     ftm_exhausted: bool = false,
     /// A GIF with an HTML magic in it: its raw pass feeds the HTML normaliser too.
@@ -410,18 +412,22 @@ const Raw = struct {
     fn begin(r: *Raw, p: *Pipeline, plan: Plan) void {
         const view = r.view;
         const t = plan.type;
+        const raw_type = plan.prior orelse t;
         if (plan.kind == .object) r.hashes = hashscan.FileHashes.init(&p.engine.hashes, view.len);
-        const text = ftm.isText(t);
-        // HTML is never matched raw.
-        if (t != .html) {
-            const target: u8 = if (text) 0 else layerscan.targetOf(t);
-            const info: vm.FileInfo = if (text) .{ .size = view.len } else layerscan.objectInfo(p.io, p.exe, t, view);
+        const raw_text = ftm.isText(raw_type);
+        // HTML typed from its head is never matched raw; a stage-4 re-type from ASCII keeps its
+        // target-0 raw pass (`raw_type == .text_ascii`).
+        if (raw_type != .html) {
+            const target: u8 = if (raw_text) 0 else layerscan.targetOf(raw_type);
+            const info: vm.FileInfo = if (raw_text) .{ .size = view.len } else layerscan.objectInfo(p.io, p.exe, raw_type, view);
             const file: bodyscan.File = .{ .info = info, .target = target, .container = p.frames[p.tracker.depth].container };
             p.beginPass();
             r.session.begin(&p.engine.body, view, file, &r.budget, &p.tracker, &p.state, .auto, null, p.body_scratch);
             r.matching = true;
         }
-        if (text) {
+        // Normalised text (target 7) runs for text objects and for text re-typed past the head
+        // to non-HTML types (MHTML, ISO 9660, UDF), not for ASCII re-typed to HTML.
+        if (raw_text and t != .html) {
             r.text_on = true;
             r.text.start(p, view.len);
         }
@@ -1226,11 +1232,13 @@ pub const Pipeline = struct {
             return .{ .kind = .slice, .type = t };
         }
         var budget: vm.Budget = .{};
-        const t = layerscan.objectType(p.engine.classifyWith(view, &budget), view);
+        const classified = p.engine.classifyWith(view, &budget);
+        const t = layerscan.objectType(classified, view);
         return .{
             // An IGNORED object is not scanned at all, not even its whole-file hashes.
             .kind = if (t == .ignored) .none else .object,
             .type = t,
+            .prior = layerscan.priorType(classified),
             .ftm_exhausted = budget.exhausted,
             .html_in = t == .gif and p.engine.htmlIn(view),
         };
@@ -1265,6 +1273,16 @@ pub const Pipeline = struct {
             .limited => |ev| p.tracker.note(ev),
             .clean => {},
         };
+        if (pl.prior) |prior| {
+            var handler: ?types.ClType = null;
+            if (ftm.isText(prior) and t == .html) {
+                try p.rawBody(view, 0, .{ .size = view.len }, prior, &handler, raw);
+            } else {
+                try p.matchAs(view, prior, &handler, raw);
+            }
+            if (handler) |h| return p.scanAs(obj, view, h, false, null);
+            return p.scanAs(obj, view, t, true, if (t == .html) raw else null);
+        }
         return p.scanAs(obj, view, t, true, raw);
     }
 

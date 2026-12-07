@@ -265,6 +265,9 @@ pub const Classification = struct {
     by_magic: bool,
     /// The type before stage 3's body magics re-typed the object, when they did.
     retyped_from: ?types.ClType = null,
+    /// The type before stage 4's whole-file magics (disk image, document, or far ASCII
+    /// HTML/MAIL) re-typed the object, when they did.
+    stage4_from: ?types.ClType = null,
     /// Body magics found in the first 1024 bytes, in file order (at most `max_triggers`).
     triggers: [max_triggers]Trigger = undefined,
     trigger_count: u8 = 0,
@@ -803,12 +806,15 @@ pub fn classify(f: *const Ftm, data: []const u8, options: Options, budget: *vm.B
         }
     }
     if (disk) |d| {
-        if (diskReplaces(d.type, c.type)) {
+        const prev = if (c.type == .html and c.retyped_from == .gif) types.ClType.gif else c.type;
+        if (diskReplaces(d.type, prev)) {
+            if (d.type != prev) c.stage4_from = prev;
             c.type = d.type;
             return c;
         }
     }
     if (document) |d| {
+        if (d.type != c.type) c.stage4_from = c.type;
         c.type = d.type;
         return c;
     }
@@ -818,7 +824,10 @@ pub fn classify(f: *const Ftm, data: []const u8, options: Options, budget: *vm.B
         var comb: Combiner = .{};
         for (matches) |m| comb.add(m);
         if (comb.result()) |t| {
-            if (t == .html or t == .mail) c.type = t;
+            if (t == .html or t == .mail) {
+                if (t != c.type) c.stage4_from = c.type;
+                c.type = t;
+            }
         }
     }
     return c;

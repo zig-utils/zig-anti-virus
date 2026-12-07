@@ -217,11 +217,21 @@ From `--allmatch` verdicts of signatures for every target type over files of eac
 
 - Text (ASCII and both UTF-16 forms): raw with target 0; the text form with targets 7 and 0.
 - HTML typed from the first 1024 bytes: never raw (target-0 signatures on the original case or
-  spacing never match; a re-type by a magic past the head keeps a raw pass in libclamav, which
-  zav does not model yet, P6.25, #112); the
-  nocomment and notags forms with targets 3 and 0 (an `href` in its original case matches
-  target 3, so notags is matched); the `javascript` file with targets 3 and 0, and again as a
-  text child with targets 7 and 0.
+  spacing never match); the nocomment and notags forms with targets 3 and 0 (an `href` in its
+  original case matches target 3, so notags is matched); the `javascript` file with targets 3
+  and 0, and again as a text child with targets 7 and 0.
+- Whole-file re-types past the 1024-byte head and disk-image re-types (P6.25, #112):
+  - ASCII text whose HTML magic ends past byte 1024 (either starting past 1024 or crossing the
+    1024-byte boundary): matched raw with target 0 (without a target-7 text pass), then scanned
+    as HTML.
+  - ASCII text re-typed to MHTML (magic ending past byte 1024) or ISO 9660 (magic anywhere,
+    e.g. offset 32769 or past the head): runs the text pass (raw target 0 and normalised target 7)
+    before the re-typed scan.
+  - GIF, PNG, JPEG and PDF re-typed to UDF by a magic in the first 32 KiB (or to ISO 9660 /
+    DMG): keep the raw pass with their original target (5 for graphics, 10 for PDF, together
+    with target 0) before the disk-image scan.
+  - A GIF with an HTML magic in its first 1024 bytes and a UDF magic later (inside or past the
+    head): typed UDF, keeps the GIF raw pass (targets 5 and 0), and runs no HTML scan.
 - PE with 1, OLE2 with 2, mail with 4, GIF/PNG/JPEG/TIFF/BMP with 5, ELF with 6, Mach-O with 9,
   PDF with 10, SWF with 11, Java with 12; ZIP, RTF, PostScript with 0 only.
 - IGNORED (for example MP3, typed by an `ID3` tag): not scanned at all, whole-file hashes

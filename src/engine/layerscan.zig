@@ -8,10 +8,14 @@
 //!   detection when the database has none. A GIF with an HTML magic anywhere in it is matched
 //!   raw as a GIF (targets 5 and 0), then scanned as HTML.
 //! - Text (ASCII, UTF-16) is matched raw with target 0 and normalised (fmt/text_norm.zig) with
-//!   target 7. HTML typed from its head is never matched raw (a re-type by a magic past the
-//!   head keeps a raw pass in libclamav, not modelled yet: P6.25, #112): its nocomment and notags
-//!   forms and its JavaScript file are matched with target 3, and the JavaScript file, as a
-//!   text child, also raw and normalised. PE, ELF and Mach-O files are matched raw with targets 1, 6 and 9 and their
+//!   target 7. HTML typed from its head is never matched raw; when ASCII text is re-typed to
+//!   HTML by a magic past byte 1024 it keeps a raw target-0 pass before the HTML scan, and when
+//!   re-typed to MHTML or ISO 9660 past the head it keeps the text pass (targets 0 and 7) first.
+//!   GIF, PNG, JPEG and PDF re-typed to a disk image (such as UDF in the first 32 KiB) keep
+//!   their raw pass with their original target (5 or 10) first; a GIF with an HTML magic in its
+//!   head and a UDF magic later is typed UDF with no HTML scan. For HTML, its nocomment and
+//!   notags forms and its JavaScript file are matched with target 3, and the JavaScript file,
+//!   as a text child, also raw and normalised. PE, ELF and Mach-O files are matched raw with targets 1, 6 and 9 and their
 //!   entry point and sections; mail with 4, OLE2 with 2, graphics with 5, PDF with 10, Flash
 //!   with 11, Java with 12; anything else with target 0. Target-specific signatures and target 0
 //!   apply together.
@@ -241,7 +245,8 @@ pub const Scanner = struct {
 
     fn scanObject(s: *Scanner, e: *Engine, data: []const u8, layer: Layer) anyerror!Result {
         if (data.len < limits.min_scan_size) return .clean;
-        const t = objectType(e.classify(data), data);
+        const classified = e.classify(data);
+        const t = objectType(classified, data);
         // An IGNORED object is not scanned at all, not even its whole-file hashes, as a file or
         // as a container member.
         if (t == .ignored) return .clean;
@@ -254,7 +259,24 @@ pub const Scanner = struct {
                 else => {},
             }
         }
+        if (priorType(classified)) |prior| {
+            const pre = try s.scanPrior(e, data, prior, t, layer);
+            if (pre != .clean) return pre;
+        }
         return s.scanAs(e, data, t, layer, true);
+    }
+
+    /// Run the pre-retype pass libclamav keeps when a magic past the head or a disk-image
+    /// magic re-types `prior` to `t` (P6.25, #112).
+    fn scanPrior(s: *Scanner, e: *Engine, data: []const u8, prior: types.ClType, t: types.ClType, layer: Layer) anyerror!Result {
+        var handler: ?types.ClType = null;
+        const r = if (ftm.isText(prior) and t == .html)
+            try s.body(e, data, 0, .{ .size = data.len }, prior, layer, &handler)
+        else
+            try s.matchAs(e, data, prior, layer, &handler);
+        if (r != .clean) return r;
+        if (handler) |h| return s.scanAs(e, data, h, layer, false);
+        return .clean;
     }
 
     /// Match `data` as an object of type `t`. `rescan` allows one HandlerType re-scan.
@@ -574,6 +596,15 @@ pub const Scanner = struct {
 pub fn objectType(classification: ?ftm.Classification, data: []const u8) types.ClType {
     const c = classification orelse return fallbackType(data);
     return if (c.type == .html and c.retyped_from == .gif) .gif else c.type;
+}
+
+/// The type replaced by a whole-file (stage 4) or GIF-to-UDF re-type, whose raw or text pass
+/// still runs before scanning the object as its final type (P6.25, #112).
+pub fn priorType(classification: ?ftm.Classification) ?types.ClType {
+    const c = classification orelse return null;
+    if (c.stage4_from) |prev| return if (prev != c.type) prev else null;
+    if (c.type == .udf and c.retyped_from == .gif) return .gif;
+    return null;
 }
 
 pub fn isContainer(t: types.ClType) bool {
