@@ -1,0 +1,50 @@
+name: PR Kernel Benchmark Gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  ZIG_VERSION: '0.17.0-dev.1857+3c46da14d'
+
+jobs:
+  kernel-gate:
+    name: Per-PR kernel benchmarks (10% threshold)
+    runs-on: ${{ vars.BENCH_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: pr
+      - name: Checkout base branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.base_ref || 'main' }}
+          path: base
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Run kernel benchmarks on base
+        working-directory: base
+        run: zig build bench -- ../base-kernels.json
+
+      - name: Run kernel benchmarks on PR
+        working-directory: pr
+        run: zig build bench -- ../pr-kernels.json
+
+      - name: Compare against 10% regression gate
+        working-directory: pr
+        run: bun bench/ci_gate.ts pr --baseline ../base-kernels.json --candidate ../pr-kernels.json --threshold 10
+
+      - name: Archive kernel benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pr-kernel-bench
+          path: |
+            base-kernels.json
+            pr-kernels.json
