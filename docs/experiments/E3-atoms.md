@@ -286,3 +286,13 @@ logical expression, so no partner to defer behind) at offset `*` (nothing to anc
 or anchoring all of tier D but this family would give 99%; with it, 56.6% is the ceiling of
 deferral and anchoring, and the family is searched through 3-byte atoms behind the gate (35.7
 candidates per MB on B1).
+
+## E9 M1 deferral-diff verification (P6.21, #79)
+
+Ran `prefilter deferral-diff` via `bun bench/e9_parity.ts` comparing a default deferred build
+against a `--no-defer` build over M1 synthetic samples, `src/fmt/fixtures/`, and `tests/fixtures/`
+(10 equivalent verify programs, 4 deferred only in the first database):
+
+- **153 files**: 115 clean, 38 same first detection, **0 mismatched**, **0 inconclusive**
+  (0 rescanned without verify-count and per-file step caps).
+- Result recorded in `bench/results/e9-parity-apple-arm64.json` and `docs/experiments/E9-parity.md`.

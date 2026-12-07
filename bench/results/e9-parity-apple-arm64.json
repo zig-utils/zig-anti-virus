@@ -1,0 +1,103 @@
+{
+  "experiment": "E9",
+  "os": "darwin",
+  "arch": "arm64",
+  "differential_parity_vs_clamav_1_5_4_no_bytecode": {
+    "cases": 129,
+    "checks": 3562,
+    "known_intentional_diffs": 21,
+    "unexpected_mismatches": 0,
+    "parity_pct": 100,
+    "pass_line_pct": 99.5,
+    "pass": true,
+    "engines": {
+      "layer": {
+        "ok": true,
+        "cases": 129,
+        "checks": 3562,
+        "known_diffs": 21,
+        "raw": "zav-diff (layer): 129 cases, 3562 checks: 3541 agree, 21 known differences (0 signatures zav refuses), 0 failures"
+      },
+      "pipeline": {
+        "ok": true,
+        "cases": 129,
+        "checks": 3562,
+        "known_diffs": 21,
+        "raw": "zav-diff: 129 cases, 3562 checks: 3541 agree, 21 known differences (0 signatures zav refuses), 0 failures"
+      },
+      "stream-stress": {
+        "ok": true,
+        "cases": 129,
+        "checks": 3562,
+        "known_diffs": 21,
+        "raw": "zav-diff (pipeline, stream-stress): 129 cases, 3562 checks: 3541 agree, 21 known differences (0 signatures zav refuses), 0 failures; 5187 of 5187 root files mapped, 482 stream children spilled, 0 decoded into scratch"
+      }
+    }
+  },
+  "benign_false_positives": {
+    "files_scanned": 220,
+    "false_positives": 0,
+    "details": [],
+    "pass": true
+  },
+  "deferral_diff": {
+    "pass": true,
+    "output": "10 equivalent verify programs, 4 deferred only in the first database\n153 files: 115 clean, 38 same first detection, 0 mismatched, 0 inconclusive (0 rescanned without the verify-count and per-file step caps to reach a verdict)"
+  },
+  "m1_corpus": {
+    "clamd_live_compared": false,
+    "files_scanned": 12,
+    "found_count": 8,
+    "detections": [
+      {
+        "file": "<m1>/m1-synth/guardian-webshell-aspx.txt",
+        "zavd": "<m1>/m1-synth/guardian-webshell-aspx.txt: Guardian.webshell-aspx.Webshell_ASPX_RequestEval FOUND"
+      },
+      {
+        "file": "<m1>/m1-synth/pdf-js-trigger.pdf",
+        "zavd": "<m1>/m1-synth/pdf-js-trigger.pdf: OK"
+      },
+      {
+        "file": "<m1>/m1-synth/defer-partial-clean.bin",
+        "zavd": "<m1>/m1-synth/defer-partial-clean.bin: OK"
+      },
+      {
+        "file": "<m1>/m1-synth/defer-match-and.bin",
+        "zavd": "<m1>/m1-synth/defer-match-and.bin: OK"
+      },
+      {
+        "file": "<m1>/m1-synth/guardian-webshell-jsp.txt",
+        "zavd": "<m1>/m1-synth/guardian-webshell-jsp.txt: Guardian.webshell-jsp.Webshell_JSP_RequestExec FOUND"
+      },
+      {
+        "file": "<m1>/m1-synth/guardian-linux-backdoor.txt",
+        "zavd": "<m1>/m1-synth/guardian-linux-backdoor.txt: Guardian.linux-backdoor.Linux_XorDdos_Persistence FOUND"
+      },
+      {
+        "file": "<m1>/m1-synth/guardian-miner-dropper.txt",
+        "zavd": "<m1>/m1-synth/guardian-miner-dropper.txt: Guardian.miner-dropper.Miner_HiddenStaging FOUND"
+      },
+      {
+        "file": "<m1>/m1-synth/guardian-javascript-skimmer.txt",
+        "zavd": "<m1>/m1-synth/guardian-javascript-skimmer.txt: Guardian.javascript-skimmer.JavaScript_PaymentExfil FOUND"
+      },
+      {
+        "file": "<m1>/m1-synth/eicar.com",
+        "zavd": "<m1>/m1-synth/eicar.com: Eicar-Test-Signature FOUND"
+      },
+      {
+        "file": "<m1>/m1-synth/guardian-npm-install.txt",
+        "zavd": "<m1>/m1-synth/guardian-npm-install.txt: Guardian.npm-install.Npm_InstallCredentialExfil FOUND"
+      },
+      {
+        "file": "<m1>/m1-synth/defer-match-or.bin",
+        "zavd": "<m1>/m1-synth/defer-match-or.bin: OK"
+      },
+      {
+        "file": "<m1>/m1-synth/guardian-webshell-php.txt",
+        "zavd": "<m1>/m1-synth/guardian-webshell-php.txt: Guardian.webshell-php.Webshell_PHP_RequestEval FOUND"
+      }
+    ]
+  },
+  "guardian_db_coverage": "zav coverage: 10 included, 0 skipped\n  guardian: 3 included\n  Guardian.javascript-skimmer.JavaScript_PaymentExfil: 1 included\n  Guardian.linux-backdoor.Linux_XorDdos_Persistence: 1 included\n  Guardian.miner-dropper.Miner_HiddenStaging: 1 included\n  Guardian.npm-install.Npm_InstallCredentialExfil: 1 included\n  Guardian.webshell-aspx.Webshell_ASPX_RequestEval: 1 included\n  Guardian.webshell-jsp.Webshell_JSP_RequestExec: 1 included\n  Guardian.webshell-php.Webshell_PHP_RequestEval: 1 included\natom tiers (programs)\n  tier          searched  deferred  anchored\n  s=8                  0         0         0\n  s=4                  0         0         0\n  s=3                 17         0         0\n  s=2                  0         0         0\n  C  s=1               5         0         0\n  D  3-gram            3         0         0\n  D  2-gram            1         0         0\n  D  none              0         0         0\ntier D (longest fixed literal under 4 bytes): 3 programs; searched through 3- or 2-byte atoms 3 (100.0%), through 4-byte atoms 0, deferred 0, anchored 0 (deferred or anchored 0.0%), no atom 0"
+}

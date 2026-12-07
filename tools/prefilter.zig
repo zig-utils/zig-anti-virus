@@ -319,9 +319,18 @@ fn compileVariant(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             c.atom_costs.q2_penalty *= k;
         }
     }
-    for (args[1..]) |a| if (std.mem.endsWith(u8, a, ".cvd")) {
-        _ = try c.addContainer(io, cwd, a, .{ .kind = .cvd, .allow_unverified = true });
-    };
+    for (args[1..]) |a| {
+        if (std.mem.endsWith(u8, a, ".cvd")) {
+            _ = try c.addContainer(io, cwd, a, .{ .kind = .cvd, .allow_unverified = true });
+        } else if (std.mem.endsWith(u8, a, ".ldb") or std.mem.endsWith(u8, a, ".ndb") or
+            std.mem.endsWith(u8, a, ".hdb") or std.mem.endsWith(u8, a, ".hsb") or
+            std.mem.endsWith(u8, a, ".yar") or std.mem.endsWith(u8, a, ".yara"))
+        {
+            const text = try cwd.readFileAlloc(io, a, gpa, .limited(64 * 1024 * 1024));
+            defer gpa.free(text);
+            try c.addFile(a, text);
+        }
+    }
     try c.addBuiltin();
     const summary = try c.write(io, cwd, args[0], .{ .db_version = 1 });
     std.debug.print("{s}: {d} programs\n", .{ args[0], summary.programs });
