@@ -62,10 +62,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # rpm-based: package ownership is compared with `rpm -qf` here, `dpkg -S` on ubuntu.
-        image: ['fedora:latest']
+        # rpm-based and deb-based distros: package ownership checked against `rpm -qf` and `dpkg -S`.
+        image: ['fedora:latest', 'debian:bookworm']
     steps:
-      - run: dnf install -y tar xz git
+      - name: Install container prerequisites
+        run: |
+          if command -v dnf >/dev/null 2>&1; then
+            dnf install -y tar xz git
+          else
+            apt-get update && apt-get install -y ca-certificates curl tar xz-utils git
+          fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
