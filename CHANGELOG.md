@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.5.0 - 2026-12-07
+
+- docs: add daemon/migration, C ABI, and measured benchmark README for zav release (35fc8f5)
+- ci(bench): add per-PR kernel and nightly macro benchmark regression gates (64a7166)
+- test(host,ci): add Phase 7 planted-threat gate test and Debian container matrix (f2b10f7)
+- feat(watch): add macOS Endpoint Security client and system extension templates (4d13afa)
+- fix(watch): build fanotify on Linux with Allocator.dupeSentinel (2e586d0)
+- fix(engine): key the scan cache from the open file and the database's identity (deeae9b)
+- feat(bench,watch): add E11 fanotify permission-event latency benchmark and results (2793917)
+- feat(bench): add E9 detection parity and deferral-diff suite and results (d09b18c)
+- feat(bench): add E14 1000-connection INSTREAM concurrency benchmark and results (baacf66)
+- feat(vm,db,bench): add MADV_HUGEPAGE/mlock support and record E12 layout results (c102578)
+- feat(io,bench): add E6 I/O benchmark and document measured io_small defaults (d2d9145)
+- feat(daemon,bench): add multi-worker zavd pool and record E5 memory results (00cad62)
+- feat(watch): add Linux fanotify real-time protection with ignore marks and deadline policy (96503fa)
+- feat(bench): add zavd/clamd daemon harness, 10 Hz memory sampler and zav bench --compare (f2ef8e5)
+- test(rt,engine): exercise Windows guarded mappings, localFixed and volume device id (063a041)
+- test(diff): add target 2/3/5/7/9/10/11/12 differentials and OR-group gate builder (cabe018)
+- feat(engine): lazily check .fp/.sfp allowlists on non-hash detections (dd13635)
+- fix(engine): match libclamav HandlerType rules for GIF, HTML and members (13a29bc)
+- feat(fmt,engine): unpack ZIP, CAB and 7z archives appended to images, text and binary data (732ded3)
+- fix(engine): match libclamav HTML hash skip and first-detection reporting order (22fd5a0)
+- fix(engine): keep pre-retype raw and text passes on stage-4 and UDF re-types (6b20be9)
+- perf(engine): stream large known-size tar.gz and cpio children without spilling (902e915)
+- perf(scratch): account big materialisation slabs and decoder windows under shared budget (bd2ea14)
+
 ## v0.4.0 - 2026-12-06
 
 - feat(update): add ClamAV CVD/cdiff updater, low-priority compile, atomic swap, and zav update CLI (a62d24c)
