@@ -99,7 +99,10 @@ const Codec = struct {
     failure: ?[]const u8 = null,
 
     fn deinit(c: *Codec) void {
-        if (c.token) |t| t.release();
+        if (c.token) |t| {
+            if (t.scratch) |s| if (t.discard_from <= s.used()) s.release(t.discard_from);
+            t.release();
+        }
     }
 
     fn prepare(c: *Codec, data: Source, layout: Layout) bool {

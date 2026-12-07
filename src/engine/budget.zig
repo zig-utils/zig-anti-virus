@@ -4,6 +4,7 @@
 //! the big_window_budget limit event instead of being decoded.
 const std = @import("std");
 const Io = std.Io;
+const Scratch = @import("scratch.zig").Scratch;
 
 pub const default_capacity: u64 = 64 * 1024 * 1024;
 /// Windows at or below this size need no token.
@@ -21,11 +22,36 @@ pub const Budget = struct {
     }
 
     pub const Token = struct {
-        budget: ?*Budget,
-        bytes: u64,
+        budget: ?*Budget = null,
+        bytes: u64 = 0,
+        /// Optional scratch arena whose touched pages above `discard_from` are returned to the OS
+        /// before `bytes` go back to `budget`. This keeps resident big-window and materialisation
+        /// pages across all workers bounded by `budget.capacity` instead of multiplying by N.
+        scratch: ?*Scratch = null,
+        discard_from: usize = 0,
 
         pub fn release(token: Token) void {
+            if (token.bytes > 0) {
+                if (token.scratch) |s| s.discardAbove(token.discard_from);
+            }
             if (token.budget) |b| _ = b.used.fetchSub(token.bytes, .release);
+        }
+
+        /// Raise this token's reservation to cover `total` bytes (above `small_window`).
+        /// Returns false without modifying the token when the pool cannot cover the increase.
+        pub fn grow(token: *Token, b: *Budget, total: u64) bool {
+            if (total <= small_window or total <= token.bytes) return true;
+            const extra = total - token.bytes;
+            var current = b.used.load(.monotonic);
+            while (true) {
+                if (current + extra > b.capacity) return false;
+                current = b.used.cmpxchgWeak(current, current + extra, .acquire, .monotonic) orelse {
+                    _ = b.peak.fetchMax(current + extra, .monotonic);
+                    token.budget = b;
+                    token.bytes = total;
+                    return true;
+                };
+            }
         }
     };
 
@@ -90,5 +116,24 @@ test "the pool remembers its peak, never above its capacity" {
     // Small windows take no token and do not count.
     _ = b.tryAcquire(512 * 1024).?;
     try std.testing.expectEqual(@as(u64, 10 * 1024 * 1024), b.peak.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), b.used.load(.monotonic));
+}
+
+test "token grow accounts for slab expansion and refuses past capacity" {
+    var b = Budget.init(6 * 1024 * 1024);
+    var tok: Budget.Token = .{};
+    // <= small_window needs no reservation.
+    try std.testing.expect(tok.grow(&b, small_window));
+    try std.testing.expectEqual(@as(u64, 0), b.used.load(.monotonic));
+    // Growing past small_window reserves the full slab size.
+    try std.testing.expect(tok.grow(&b, 2 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), b.used.load(.monotonic));
+    // Growing again reserves only the delta.
+    try std.testing.expect(tok.grow(&b, 5 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u64, 5 * 1024 * 1024), b.used.load(.monotonic));
+    // Growing past capacity fails cleanly without mutating the token.
+    try std.testing.expect(!tok.grow(&b, 7 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u64, 5 * 1024 * 1024), b.used.load(.monotonic));
+    tok.release();
     try std.testing.expectEqual(@as(u64, 0), b.used.load(.monotonic));
 }

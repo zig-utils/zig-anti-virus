@@ -70,6 +70,10 @@ pub fn walk(w: *Walker, src: Source) Error!void {
     const lex_buf = w.alloc(u8, 16 * 1024) orelse return;
     p.lex = .{ .io = w.io, .src = src, .end = total, .buf = lex_buf };
     const cap: usize = @intCast(@min(max_objects, total / 8 + 16));
+    const objs_token = w.reserveScratchBudget(@as(u64, cap) * @sizeOf(Obj)) orelse return;
+    defer objs_token.release();
+    const objs_mark = w.scratch.mark();
+    defer w.scratch.release(objs_mark);
     p.objs = w.alloc(Obj, cap) orelse return;
     defer p.collector.deinit();
     defer p.strings.deinit();

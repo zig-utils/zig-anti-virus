@@ -377,28 +377,54 @@ pub const Walker = struct {
 
     /// A big-window token for a decoder window of `size` bytes plus `extra` bytes of tables.
     /// Windows over `max_window` raise window_size, an exhausted pool raises big_window_budget.
+    /// Acquire a big-window budget token for a large scratch allocation (parser index tables,
+    /// materialisation slabs) without checking `max_window`. Null means the budget is exhausted
+    /// (already reported as `.big_window_budget`).
+    pub fn reserveScratchBudget(w: *Walker, bytes: u64) ?Budget.Token {
+        var tok = w.budget.acquire(w.io, bytes, w.options.budget_wait_ms) orelse {
+            w.limit(.big_window_budget);
+            return null;
+        };
+        tok.scratch = w.scratch;
+        tok.discard_from = w.scratch.mark();
+        return tok;
+    }
+
     /// Null means do not decode.
     pub fn window(w: *Walker, size: u64, extra: u64) ?Budget.Token {
         if (size > w.tracker.limits.max_window) {
             w.limit(.window_size);
             return null;
         }
-        return w.budget.acquire(w.io, size + extra, w.options.budget_wait_ms) orelse {
-            w.limit(.big_window_budget);
-            return null;
-        };
+        return w.reserveScratchBudget(size + extra);
     }
 
     /// Copy a stream child into memory or a spill file so its format can be parsed positionally.
-    /// Scratch holds it while it fits under `memory_child_max` and above `scratch_floor`: the
-    /// buffer starts at the size hint (`materialize_first` without one) and grows in place.
+    /// Scratch holds it while it fits under `memory_child_max`, above `scratch_floor`, and within
+    /// the shared big-window budget (for slabs over `Budget.small_window`); otherwise it spills
+    /// to an unlinked file in the page cache so private memory stays bounded.
     /// Null means it exceeded MaxFileSize (reported) or could not be stored; the stream is then
     /// left partly consumed and the caller drains it.
     pub fn materialize(w: *Walker, r: *Io.Reader, size_hint: ?u64) Error!?Materialized {
         const max = w.tracker.limits.max_file_size;
         const mem_max = @min(w.options.memory_child_max, max);
-        const first: usize = @intCast(@max(@min(mem_max, size_hint orelse materialize_first), 1));
+        const mark_before = w.scratch.mark();
+        var slab_token: Budget.Token = .{ .scratch = w.scratch, .discard_from = mark_before };
+        errdefer {
+            if (mark_before <= w.scratch.used()) w.scratch.release(mark_before);
+            slab_token.release();
+        }
+        var first: usize = @intCast(@max(@min(mem_max, size_hint orelse materialize_first), 1));
+        if (first > @import("budget.zig").small_window) {
+            if (!slab_token.grow(w.budget, first)) {
+                first = @intCast(@min(mem_max, @import("budget.zig").small_window));
+            }
+        }
         var buf: []u8 = if (w.scratchRoom(first)) w.scratch.allocator().alloc(u8, first) catch &.{} else &.{};
+        if (buf.len == 0 and slab_token.bytes > 0) {
+            slab_token.release();
+            slab_token = .{ .scratch = w.scratch, .discard_from = mark_before };
+        }
         var len: usize = 0;
         while (true) {
             if (len == buf.len) {
@@ -407,25 +433,28 @@ pub const Walker = struct {
                 // its end before growing, so seeing EOF never costs scratch or a spill.
                 if (buf.len != 0 and r.buffer.len != 0) {
                     _ = r.peekByte() catch |e| switch (e) {
-                        error.EndOfStream => return .{ .source = .{ .memory = buf } },
-                        error.ReadFailed => return if (w.halt != null) error.Halted else .{ .source = .{ .memory = buf } },
+                        error.EndOfStream => return .{ .source = .{ .memory = buf }, .token = slab_token },
+                        error.ReadFailed => return if (w.halt != null) error.Halted else .{ .source = .{ .memory = buf }, .token = slab_token },
                     };
                 }
-                // Grow in place when the buffer is the last allocation, else switch to a spill.
+                // Grow in place when the buffer is the last allocation and within the shared
+                // big-window budget, else switch to an unlinked spill file in page cache.
                 const want: usize = @intCast(@min(mem_max, @max(buf.len * 2, block_len)));
-                if (buf.len != 0 and w.scratchRoom(want - buf.len) and w.scratch.allocator().resize(buf, want)) {
+                if (buf.len != 0 and w.scratchRoom(want - buf.len) and slab_token.grow(w.budget, want) and w.scratch.allocator().resize(buf, want)) {
                     buf = buf.ptr[0..want];
                 } else break;
             }
             const n = readSome(r, buf[len..]) catch |e| switch (e) {
-                error.EndOfStream => return .{ .source = .{ .memory = w.shrink(buf, len) } },
-                error.ReadFailed => return if (w.halt != null) error.Halted else .{ .source = .{ .memory = w.shrink(buf, len) } },
+                error.EndOfStream => return .{ .source = .{ .memory = w.shrink(buf, len) }, .token = slab_token },
+                error.ReadFailed => return if (w.halt != null) error.Halted else .{ .source = .{ .memory = w.shrink(buf, len) }, .token = slab_token },
             };
             len += n;
         }
-        // Too big for scratch: spill.
+        // Too big for scratch or budget: spill to page cache and return any slab reservation.
         var spill = Spill.create(w.io, w.spill_dir) catch {
             w.limit(.memory);
+            if (mark_before <= w.scratch.used()) w.scratch.release(mark_before);
+            slab_token.release();
             return null;
         };
         w.spills +|= 1;
@@ -433,18 +462,16 @@ pub const Walker = struct {
         spill.append(w.io, buf[0..len]) catch {
             w.limit(.memory);
             spill.close(w.io);
+            if (mark_before <= w.scratch.used()) w.scratch.release(mark_before);
+            slab_token.release();
             return null;
         };
-        // The copy block: the head of the scratch buffer when it is big enough (the rest goes
-        // back), else as much of scratch as is left once the buffer is freed, else a small block
-        // on the stack. Copying is transient, so the floor does not apply and the block goes back
-        // before the child is walked.
-        const block: []u8 = if (buf.len >= block_len) w.shrink(buf, block_len) else blk: {
-            if (buf.len != 0) w.free(buf);
-            const left = w.scratch.region.len -| w.scratch.used();
-            if (left < spill_block_min) break :blk &.{};
-            break :blk w.scratch.allocator().alloc(u8, @min(left, block_len)) catch &.{};
-        };
+        // Return the large scratch slab and its budget token before copying the rest to spill.
+        if (mark_before <= w.scratch.used()) w.scratch.release(mark_before);
+        slab_token.release();
+        slab_token = .{};
+        const left = w.scratch.region.len -| w.scratch.used();
+        const block: []u8 = if (left < spill_block_min) &.{} else w.scratch.allocator().alloc(u8, @min(left, block_len)) catch &.{};
         defer if (block.len != 0) w.free(block);
         const copied = if (block.len != 0) try w.spillRest(r, &spill, block) else try w.spillRestSmall(r, &spill);
         if (!copied) {
@@ -493,9 +520,14 @@ pub const Walker = struct {
     pub const Materialized = struct {
         source: Source,
         spill: ?Spill = null,
+        token: Budget.Token = .{},
 
         pub fn deinit(m: *Materialized, io: Io) void {
             if (m.spill) |*s| s.close(io);
+            if (m.token.scratch) |s| {
+                if (m.token.discard_from <= s.used()) s.release(m.token.discard_from);
+            }
+            m.token.release();
         }
     };
 };
@@ -1243,6 +1275,45 @@ test "materialize near scratch exhaustion spills through what scratch has left, 
         try std.testing.expect(!rig.tracker.raised.contains(.memory));
         // The copy block is not held while the child is walked.
         try std.testing.expectEqual(before, rig.scratch.used());
+        const got = try gpa.alloc(u8, data.len);
+        defer gpa.free(got);
+        try mat.source.readAllAt(rig.walker.io, 0, got);
+        try std.testing.expectEqualSlices(u8, data, got);
+    }
+}
+
+test "materialize slabs over 1 MiB draw from the big-window budget and spill when exhausted" {
+    const gpa = std.testing.allocator;
+    const data = try gpa.alloc(u8, 2 * 1024 * 1024);
+    defer gpa.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 37);
+
+    // Budget can cover 2 MiB: held in scratch, counted in budget, released on deinit.
+    {
+        var rig: TestRig = undefined;
+        try rig.init(.{}, 4 * 1024 * 1024);
+        defer rig.deinit();
+        var r: Io.Reader = .fixed(data);
+        var mat = (try rig.walker.materialize(&r, data.len)) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(mat.spill == null);
+        try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), rig.budget.used.load(.monotonic));
+        try std.testing.expectEqualSlices(u8, data, mat.source.memory);
+        mat.deinit(rig.walker.io);
+        try std.testing.expectEqual(@as(u64, 0), rig.budget.used.load(.monotonic));
+    }
+
+    // Budget exhausted: spills cleanly to page cache without exceeding budget capacity.
+    {
+        var rig: TestRig = undefined;
+        try rig.init(.{}, 2 * 1024 * 1024);
+        defer rig.deinit();
+        const held = rig.budget.tryAcquire(2 * 1024 * 1024).?;
+        defer held.release();
+        var r: Io.Reader = .fixed(data);
+        var mat = (try rig.walker.materialize(&r, data.len)) orelse return error.TestUnexpectedResult;
+        defer mat.deinit(rig.walker.io);
+        try std.testing.expect(mat.spill != null);
+        try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), rig.budget.peak.load(.monotonic));
         const got = try gpa.alloc(u8, data.len);
         defer gpa.free(got);
         try mat.source.readAllAt(rig.walker.io, 0, got);

@@ -241,12 +241,7 @@ const Worker = struct {
             s.scratch.trim(zav.engine.scratch.default_keep);
             s.walk_scratch.trim(zav.engine.scratch.default_keep);
         }
-        if (w.pipeline) |p| {
-            // `Scratch.trim` forgets every allocation, the fixed region below `base` included:
-            // trim above it, then hold it again.
-            p.scratch.trim(@max(zav.engine.scratch.default_keep, p.base));
-            p.scratch.fba.end_index = p.base;
-        }
+        if (w.pipeline) |p| p.trim();
     }
 };
 
@@ -558,10 +553,20 @@ pub fn main(init: std.process.Init) !void {
     // The summary reads what the sampler keeps: stop it first.
     stopSampler(&sampler, sampler_thread, &sampler_running);
     const t = run.totals;
-    // The restated ceiling (P5.20): budget + nominal + each worker's scratch reservation, the
-    // only per-worker bound that holds on any input. P5.01's budget + nominal line is printed too.
+    // Tightened ceiling (P6.24 / #111):
+    // - `walk`: materialisation slabs over 1 MiB, decoder work buffers, and large parser tables
+    //   all share the 64 MiB big-window budget and discard pages before releasing tokens, so
+    //   peak memory gates directly on P5.01's budget + nominal line (125.0 MiB).
+    // - `pipeline`: adds each worker's fixed setup region (`p.base`) plus sub-1 MiB per-depth
+    //   nested scratch (bounded to 8 MiB per worker instead of the full 64 MiB reservation).
+    // - `layer` / `all`: keeps the heap-retaining reference model's reservation ceiling.
     const original = zav.engine.budget.default_capacity + nominal_bytes;
-    const ceiling = original + run.workers.len * zav.engine.scratch.default_reservation;
+    const per_worker_headroom: u64 = switch (engine) {
+        .walk => 0,
+        .pipeline => 8 * mib,
+        .layer, .all => zav.engine.scratch.default_reservation,
+    };
+    const ceiling = original + run.workers.len * per_worker_headroom;
     try out.print("\ncases x modes: {d}; samples: {d}\n", .{ t.rows, sampler.samples.load(.monotonic) });
     if (engine == .all) try out.print("pipeline against the layer scan: {d} case(s) differ\n", .{t.differ});
     try out.print("slowest: {d} ms ({s}); over the case's declared bound: {d}\n", .{ t.max_ms, t.max_ms_label, t.over_bound });
@@ -590,8 +595,8 @@ pub fn main(init: std.process.Init) !void {
     try out.print("budget {d} MiB + nominal 64 MB: {d:.1} MiB: {s}\n", .{
         zav.engine.budget.default_capacity / mib, @as(f64, @floatFromInt(original)) / mib, if (worst <= original) "under" else "over",
     });
-    try out.print("ceiling (+ {d} workers x {d} MiB scratch reservation): {d:.1} MiB: {s}\n", .{
-        run.workers.len, zav.engine.scratch.default_reservation / mib, @as(f64, @floatFromInt(ceiling)) / mib, if (worst <= ceiling) "under" else "OVER",
+    try out.print("ceiling (+ {d} workers x {d} MiB headroom): {d:.1} MiB: {s}\n", .{
+        run.workers.len, per_worker_headroom / mib, @as(f64, @floatFromInt(ceiling)) / mib, if (worst <= ceiling) "under" else "OVER",
     });
     try out.flush();
     // Over the ceiling, or a pipeline that differs from the layer scan, is a failing exit, so a

@@ -251,9 +251,9 @@ fn plain(a: std.mem.Allocator, n: usize) ![]u8 {
 test "options: the same for the same settings, on every run; another for any one that differs" {
     const base = options(.{}, false, false, layerscan.max_depth);
     try testing.expectEqual(base, options(.{}, false, false, layerscan.max_depth));
-    // Pinned, so a change to what is hashed, or how, is a deliberate one: it invalidates every
-    // key a cache holds.
-    try testing.expectEqual(@as(u64, 0xb0b4_7c5c_394d_adb7), base);
+    // Pinned (updated when layerscan.max_depth moved from 8 to 17), so a change to what is
+    // hashed, or how, is a deliberate one: it invalidates every key a cache holds.
+    try testing.expectEqual(@as(u64, 0x1480_06c6_f99c_aec1), base);
     var seen: [32]u64 = undefined;
     var n: usize = 0;
     seen[n] = base;

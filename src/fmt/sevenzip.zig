@@ -610,6 +610,8 @@ const Archive = struct {
         var dec: Decoders = .{};
         var tokens: [max_coders]?@import("../engine/budget.zig").Budget.Token = @splat(null);
         defer for (tokens) |t| if (t) |tok| tok.release();
+        const dec_mark = w.scratch.mark();
+        defer w.scratch.release(dec_mark);
         for (chain[0..nchain], 0..) |ci, k| {
             const coder = f.coders[ci];
             const out_size = f.unpack_sizes[@intCast(@min(outIndex(f, ci), f.nunpack -| 1))];

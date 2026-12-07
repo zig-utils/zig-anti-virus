@@ -891,7 +891,15 @@ pub const QueueHandle = struct {
         for (worker_jobs) |*wj| {
             wj.* = .{ .run = workerPump, .context = q };
         }
+        pool.setIdleHook(workerIdleTrim, q);
         return q;
+    }
+
+    fn workerIdleTrim(ctx: ?*anyopaque, worker_id: usize) void {
+        const q: *QueueHandle = @ptrCast(@alignCast(ctx orelse return));
+        if (worker_id < q.scanners.len) {
+            q.scanners[worker_id].pipeline.trim();
+        }
     }
 
     pub fn notifyFd(q: *const QueueHandle) c_int {

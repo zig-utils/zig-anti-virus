@@ -194,6 +194,8 @@ fn section1(w: *Walker, src: Source, content_off: u64, ctl: Entry, cnt: Entry, r
     const window_len = lzx.Lzx.windowLen(@intCast(bits));
     const token = w.window(window_len, @sizeOf(lzx.Lzx.Tables)) orelse return;
     defer token.release();
+    const mark = w.scratch.mark();
+    defer w.scratch.release(mark);
     const win = w.alloc(u8, window_len) orelse return;
     const tables = w.scratch.allocator().create(lzx.Lzx.Tables) catch return w.limit(.memory);
     const in_buf = w.alloc(u8, container.block_len) orelse return;

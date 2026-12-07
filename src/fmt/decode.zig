@@ -96,6 +96,8 @@ noinline fn bzip2Child(c: Child) Error!void {
     const level = bzip2.Decoder.peekLevel(head) orelse return w.notice(.malformed, "bzip2: header");
     const token = w.window(bzip2.workingSet(level), 0) orelse return;
     defer token.release();
+    const mark = w.scratch.mark();
+    defer w.scratch.release(mark);
     const tt = w.alloc(u32, @as(usize, level) * 100_000) orelse return;
     const tables = w.scratch.allocator().create(bzip2.Decoder.TablesType) catch return w.limit(.memory);
     var dec = bzip2.Decoder.init(in, tt, tables, &.{}) catch |e| return w.notice(.malformed, @errorName(e));
@@ -117,6 +119,8 @@ noinline fn xzChild(c: Child) Error!void {
     const dict_len = @max(plan.dict_size, 4096);
     const token = w.window(dict_len, lzma.Lzma2.probs_len * 2) orelse return;
     defer token.release();
+    const mark = w.scratch.mark();
+    defer w.scratch.release(mark);
     const dict = w.alloc(u8, @intCast(dict_len)) orelse return;
     const probs = w.alloc(u16, lzma.Lzma2.probs_len) orelse return;
     var dec = xz.Decoder.init(in, dict, probs, &.{}, &.{});
@@ -138,6 +142,8 @@ noinline fn zstdChild(c: Child) Error!void {
     const s = zstd.sizing(window);
     const token = w.window(s.window_len, s.buffer_len - s.window_len) orelse return;
     defer token.release();
+    const mark = w.scratch.mark();
+    defer w.scratch.release(mark);
     const buffer = w.alloc(u8, s.buffer_len) orelse return;
     var dec = zstd.decode.Decoder.init(in, buffer, s.window_len);
     var meter: container.Meter = .init(w, &dec.interface, c.pulled, c.meter_buf);
@@ -161,6 +167,8 @@ noinline fn lzmaZipChild(c: Child) Error!void {
     const probs_len = header.props.probCount();
     const token = w.window(dict_len, probs_len * 2) orelse return;
     defer token.release();
+    const mark = w.scratch.mark();
+    defer w.scratch.release(mark);
     const dict_buf = w.alloc(u8, @intCast(dict_len)) orelse return;
     const probs = w.alloc(u16, probs_len) orelse return;
     var dict: lzma.Dict = .{ .buf = dict_buf };

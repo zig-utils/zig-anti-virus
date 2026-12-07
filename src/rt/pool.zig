@@ -27,6 +27,10 @@ pub const SpaceWaiter = struct {
 pub const Options = struct {
     workers: ?usize = null,
     pin: bool = false,
+    /// Optional callback run on a worker thread just before it parks on an empty queue,
+    /// after completing at least one job (e.g., to call `Scratch.trim` on idle).
+    on_idle: ?*const fn (ctx: ?*anyopaque, worker_id: usize) void = null,
+    on_idle_ctx: ?*anyopaque = null,
 };
 
 pub const Stats = struct {
@@ -88,18 +92,24 @@ pub const Worker = struct {
             pool.io.futexWake(Startup, &worker.startup.raw, 1);
             if (startup == .pin_failed) return;
         }
+        var did_work = false;
         while (true) {
             // Observe the generation before looking for work. A producer racing
             // with the search changes it before waking, so the futex cannot miss
             // a submission between the empty check and the wait.
             const generation = pool.generation.load(.acquire);
             if (worker.findWork()) |job| {
+                did_work = true;
                 worker.stats.jobs += 1;
                 job.run(worker, job);
                 if (pool.outstanding.fetchSub(1, .acq_rel) == 1) pool.wakeAll();
                 continue;
             }
             if (pool.closing.load(.acquire) and pool.outstanding.load(.acquire) == 0) return;
+            if (did_work) {
+                did_work = false;
+                if (pool.on_idle) |cb| cb(pool.on_idle_ctx, worker.id);
+            }
             worker.stats.parks += 1;
             pool.io.futexWaitUncancelable(u32, &pool.generation.raw, generation);
         }
@@ -118,6 +128,13 @@ pub const Pool = struct {
     head: usize = 0,
     queued: usize = 0,
     space_waiters: ?*SpaceWaiter = null,
+    on_idle: ?*const fn (ctx: ?*anyopaque, worker_id: usize) void = null,
+    on_idle_ctx: ?*anyopaque = null,
+
+    pub fn setIdleHook(pool: *Pool, cb: ?*const fn (ctx: ?*anyopaque, worker_id: usize) void, ctx: ?*anyopaque) void {
+        pool.on_idle_ctx = ctx;
+        pool.on_idle = cb;
+    }
 
     pub fn init(gpa: Allocator, io: Io, options: Options) !*Pool {
         if (options.pin and builtin.os.tag != .linux) return error.CpuPinningUnavailable;
@@ -132,7 +149,14 @@ pub const Pool = struct {
         errdefer gpa.free(workers);
         const injector = try gpa.alloc(*Job, capacity);
         errdefer gpa.free(injector);
-        pool.* = .{ .gpa = gpa, .io = io, .workers = workers, .injector = injector };
+        pool.* = .{
+            .gpa = gpa,
+            .io = io,
+            .workers = workers,
+            .injector = injector,
+            .on_idle = options.on_idle,
+            .on_idle_ctx = options.on_idle_ctx,
+        };
         for (workers, 0..) |*worker, id| worker.* = .{
             .pool = pool,
             .id = id,
@@ -349,6 +373,36 @@ test "workers drain external jobs and recursively scheduled children exactly onc
         if (pool.workers.len > 1) try std.testing.expect(steals > 0);
         std.debug.print("runtime stress: {d} jobs, {d} workers, {d} steals\n", .{ count, pool.workers.len, steals });
     }
+}
+
+test "worker invokes on_idle hook before parking after completing work" {
+    const Ctx = struct {
+        ran: std.atomic.Value(u32) = .init(0),
+        idle: std.atomic.Value(u32) = .init(0),
+        fn run(_: *Worker, job: *Job) void {
+            const self: *@This() = @ptrCast(@alignCast(job.context));
+            _ = self.ran.fetchAdd(1, .release);
+        }
+        fn onIdle(ptr: ?*anyopaque, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            _ = self.idle.fetchAdd(1, .release);
+        }
+    };
+    var ctx: Ctx = .{};
+    const pool = try Pool.init(std.testing.allocator, std.testing.io, .{
+        .workers = 1,
+        .on_idle = Ctx.onIdle,
+        .on_idle_ctx = &ctx,
+    });
+    defer pool.deinit();
+    var job: Job = .{ .run = Ctx.run, .context = &ctx };
+    try std.testing.expectEqual(Submit.accepted, pool.trySubmit(&job));
+    var spins: usize = 0;
+    while (ctx.idle.load(.acquire) == 0 and spins < 500) : (spins += 1) {
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 1), ctx.ran.load(.acquire));
+    try std.testing.expect(ctx.idle.load(.acquire) >= 1);
 }
 
 test "default worker count follows native core topology" {

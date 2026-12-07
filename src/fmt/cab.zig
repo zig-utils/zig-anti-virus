@@ -203,6 +203,8 @@ fn scanFolder(w: *Walker, src: Source, folder: Folder, data_reserve: u8, files: 
     var payload: PayloadReader = .{ .fr = &fr, .interface = undefined };
     var token: ?@import("../engine/budget.zig").Budget.Token = null;
     defer if (token) |t| t.release();
+    const mark = w.scratch.mark();
+    defer w.scratch.release(mark);
     switch (method) {
         .stored => {},
         .mszip => {

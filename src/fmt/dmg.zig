@@ -228,6 +228,8 @@ fn partition(w: *Walker, data: Source, mish: []const u8, index: u32) Error!void 
     var pr: PartitionReader = .{ .w = w, .data = data, .mish = mish, .nchunks = nchunks, .base = base, .size = sectors * sector, .interface = undefined };
     var tokens: [2]?Budget.Token = .{ null, null };
     defer for (tokens) |tk| if (tk) |x| x.release();
+    const mark = w.scratch.mark();
+    defer w.scratch.release(mark);
     if (!pr.prepare(&tokens)) return;
     const buf = w.alloc(u8, container.block_len) orelse return;
     pr.interface = .{ .vtable = container.fillVTable(PartitionReader), .buffer = buf, .seek = 0, .end = 0 };

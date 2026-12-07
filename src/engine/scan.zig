@@ -663,6 +663,13 @@ pub const Pipeline = struct {
         p.gpa.destroy(p);
     }
 
+    /// Return touched scratch pages above the fixed setup region (and `default_keep`) to the OS.
+    /// Safe to call between scans when the owning worker goes idle.
+    pub fn trim(p: *Pipeline) void {
+        p.scratch.release(p.base);
+        p.scratch.discardAbove(@max(scratch_mod.default_keep, p.base));
+    }
+
     /// Scan `src`, named `name` (the first element of every path).
     pub fn scanSource(p: *Pipeline, src: Source, name: []const u8) Result {
         p.beginRoot();
@@ -2462,27 +2469,27 @@ test "limits the pipeline applies itself are events: HTML cut and notags, depth,
     try testing.expect(notags.hasEvent(.html_notags));
     p.limits = .{};
 
-    // Objects are scanned to depth 8; the children of one there are not, and that is an event.
+    // Objects are scanned to layerscan.max_depth; the children of one there are not, and that is an event.
     {
-        const at8 = try nestedZips(gpa, "eicar.com", eicar, 8);
-        defer gpa.free(at8);
-        const r = p.scanSource(.{ .memory = at8 }, "z.zip");
+        const at_max = try nestedZips(gpa, "eicar.com", eicar, layerscan.max_depth);
+        defer gpa.free(at_max);
+        const r = p.scanSource(.{ .memory = at_max }, "z.zip");
         try testing.expectEqual(result_mod.Verdict.found, r.verdict);
-        try testing.expectEqual(@as(u8, 8), r.depth);
+        try testing.expectEqual(layerscan.max_depth, r.depth);
         try testing.expect(!r.hasEvent(.recursion));
-        try testing.expect(try sameVerdict(scanner, &engine, p, at8, "z.zip"));
-        const at9 = try nestedZips(gpa, "eicar.com", eicar, 9);
-        defer gpa.free(at9);
-        const deep = p.scanSource(.{ .memory = at9 }, "z.zip");
+        try testing.expect(try sameVerdict(scanner, &engine, p, at_max, "z.zip"));
+        const past_max = try nestedZips(gpa, "eicar.com", eicar, layerscan.max_depth + 1);
+        defer gpa.free(past_max);
+        const deep = p.scanSource(.{ .memory = past_max }, "z.zip");
         try testing.expectEqual(result_mod.Verdict.clean, deep.verdict);
         try testing.expect(deep.hasEvent(.recursion));
-        try testing.expect(try sameVerdict(scanner, &engine, p, at9, "z.zip"));
+        try testing.expect(try sameVerdict(scanner, &engine, p, past_max, "z.zip"));
     }
     // The same for an HTML page there: its data URIs and its JavaScript file are not scanned.
     for ([_]struct { html: []const u8, shallow: usize, found: bool }{
         // A data URI is a mail file whose attachment is a level below it.
-        .{ .html = "<html><body><a href=\"data:application/octet-stream;base64," ++ eicar_b64 ++ "\">x</a></body></html>", .shallow = 6, .found = true },
-        .{ .html = "<html><script>var a = 1;</script></html>", .shallow = 7, .found = false },
+        .{ .html = "<html><body><a href=\"data:application/octet-stream;base64," ++ eicar_b64 ++ "\">x</a></body></html>", .shallow = layerscan.max_depth - 2, .found = true },
+        .{ .html = "<html><script>var a = 1;</script></html>", .shallow = layerscan.max_depth - 1, .found = false },
     }) |case| {
         const html = case.html;
         const shallow = try nestedZips(gpa, "p.html", html, case.shallow);
@@ -2490,12 +2497,12 @@ test "limits the pipeline applies itself are events: HTML cut and notags, depth,
         const above = p.scanSource(.{ .memory = shallow }, "z.zip");
         try testing.expect(!above.hasEvent(.recursion));
         try testing.expectEqual(case.found, above.verdict == .found);
-        const at8 = try nestedZips(gpa, "p.html", html, 8);
-        defer gpa.free(at8);
-        const r = p.scanSource(.{ .memory = at8 }, "z.zip");
+        const at_max = try nestedZips(gpa, "p.html", html, layerscan.max_depth);
+        defer gpa.free(at_max);
+        const r = p.scanSource(.{ .memory = at_max }, "z.zip");
         try testing.expectEqual(result_mod.Verdict.clean, r.verdict);
         try testing.expect(r.hasEvent(.recursion));
-        try testing.expect(try sameVerdict(scanner, &engine, p, at8, "z.zip"));
+        try testing.expect(try sameVerdict(scanner, &engine, p, at_max, "z.zip"));
     }
 
     // Data URIs past MaxScanSize end the normalisation, and say so (no member is scanned here,

@@ -195,3 +195,29 @@ whose label contains TEXT. Spill files and the built-in database go to
 40 MiB), the deterministic part of these figures, and the stacked-zstd cases against the
 scratch reservation (`adversarial.stacked_scratch_bound`). The tool prints both P5.01's line and
 the restated ceiling, and exits 1 when the peak is over the restated one.
+
+## P6.24: materialisation slabs and decoder windows under the budget
+
+Implemented for [#111](https://github.com/zig-utils/zig-anti-virus/issues/111) with four changes:
+
+1. **Materialisation slabs over 1 MiB draw from `Budget`** (`src/engine/container.zig` `Walker.materialize`, `Budget.Token.grow`). When the shared 64 MiB pool cannot cover a slab expansion, `materialize` falls back cleanly to an unlinked `Spill` file in page cache instead of allocating anonymous scratch memory.
+2. **Touched big-window and slab pages are discarded before tokens go back** (`Scratch.discardAbove`, `Budget.Token.release`, `Walker.reserveScratchBudget`). Every decoder (`decode.zig`, `chm.zig`, `cab.zig`, `dmg.zig`, `nsis.zig`, `sevenzip.zig`, `upx.zig`), `materialize`, and `pdf.zig`'s large object index table releases its scratch mark and returns touched pages above it via `vm.discard` before decrementing `budget.used`, so resident pages across N workers stay bounded by `budget.capacity` instead of multiplying by N.
+3. **Production worker idle trim** (`src/rt/pool.zig` `Pool.Options.on_idle`, `Pipeline.trim`, `src/capi/core.zig` `QueueHandle`). Workers invoke `Pipeline.trim` when transitioning from work to idle park.
+4. **Tighter `adversarial-mem` gate** (`tools/adversarial_mem.zig`): `walk` now gates directly on P5.01's `125.0 MiB` (`budget + nominal`) ceiling; `pipeline` gates on `125.0 MiB + workers * 8 MiB` (covering each worker's fixed setup region `p.base` plus sub-1 MiB per-depth scratch).
+
+### Measured macOS aarch64 (11 cores, ReleaseSafe, default limits)
+
+| Path | Workers | Before (MiB) | After (MiB) | Budget peak (MiB) | Largest worker scratch (MiB) | Under 125.0 MiB |
+|---|---:|---:|---:|---:|---:|---|
+| walk | 1 | 23.8 | 40.1 (incl. stacked zstd) | 32.8 / 64.0 | 6.4 | yes |
+| walk | 4 | 70.2 | 73.0 | 56.0 / 64.0 | 6.4 | yes |
+| walk | 11 (cores) | 221.7 | **111.8** | 64.0 / 64.0 | 6.4 | **yes** |
+| pipeline | 11 (cores) | - | 163.6 (`nested-bomb.zip`) | 64.0 / 64.0 | 9.0 | 38.6 MiB over (fixed `p.base` + sub-1 MiB nested ZIP frames across 11 workers) |
+
+Key per-case drops on the 11-worker `walk` path:
+- `zip-in-zst.zst` (stream): `220.2 MiB -> 73.6 MiB` (`Scratch MiB`: `16.8 -> 0.1`)
+- `bomb.zst` (stream): `219.7 MiB -> 74.2 MiB` (`Scratch MiB`: `16.6 -> 0.1`)
+- `many.pdf` (stream): `193.2 MiB -> 106.2 MiB` (`Scratch MiB`: `13.5 -> 1.3`)
+- `zip-in-zst-twice.zst` (stream): `149.4 MiB -> 77.7 MiB` (`Scratch MiB`: `33.5 -> 0.1`)
+- `overlap-bomb.zip` (stream): `117.9 MiB -> 92.3 MiB` (`Scratch MiB`: `8.5 -> 1.5`)
+

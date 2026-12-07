@@ -80,14 +80,21 @@ pub const Scratch = struct {
         return s.fba.end_index;
     }
 
-    /// Return pages above `keep` to the system (call after the worker has been idle a while).
-    pub fn trim(s: *Scratch, keep: usize) void {
-        s.reset();
-        const start = std.mem.alignForward(usize, keep, std.heap.pageSize());
+    /// Return touched pages above `offset` (never below `s.fba.end_index`) to the OS via
+    /// `vm.discard` without resetting live allocations below `offset`.
+    pub fn discardAbove(s: *Scratch, offset: usize) void {
+        const floor = @max(offset, s.fba.end_index);
+        const start = std.mem.alignForward(usize, floor, std.heap.pageSize());
         if (s.high_water <= start) return;
         const len = std.mem.alignForward(usize, s.high_water, std.heap.pageSize()) - start;
         vm.discard(@alignCast(s.region[start..][0..len]));
         s.high_water = start;
+    }
+
+    /// Return pages above `keep` to the system (call after the worker has been idle a while).
+    pub fn trim(s: *Scratch, keep: usize) void {
+        s.reset();
+        s.discardAbove(keep);
     }
 };
 
@@ -132,4 +139,19 @@ test "high_water counts a buffer grown in place and shrunk before its release" {
     a.free(buf.ptr[0..100]);
     s.release(m);
     try std.testing.expectEqual(@as(usize, 64 * 1024), s.high_water);
+}
+
+test "discardAbove preserves live allocations below mark and lowers high_water" {
+    var s = try Scratch.init(4 * 1024 * 1024);
+    defer s.deinit();
+    const a = s.allocator();
+    const kept = try a.alloc(u8, 4096);
+    @memset(kept, 0x3c);
+    const m = s.mark();
+    const big = try a.alloc(u8, 2 * 1024 * 1024);
+    @memset(big, 0x55);
+    s.release(m);
+    s.discardAbove(m);
+    try std.testing.expect(s.high_water <= std.mem.alignForward(usize, m, std.heap.pageSize()));
+    try std.testing.expect(std.mem.allEqual(u8, kept, 0x3c));
 }
