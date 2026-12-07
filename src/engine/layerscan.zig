@@ -26,7 +26,9 @@
 //!   with 11, Java with 12; anything else with target 0. Target-specific signatures and target 0
 //!   apply together.
 //! - A logical signature with HandlerType does not alert unless the object is being scanned as
-//!   that type; otherwise the object is scanned again as that type.
+//!   that type (or its owner type, e.g. the HTML forms of a GIF for HandlerType:CL_TYPE_GIF);
+//!   otherwise the object is scanned again as that type. HandlerType:CL_TYPE_HTML never alerts
+//!   on its own, even on an HTML file: it only triggers an HTML re-scan for other signatures.
 //! - Container members (the format dispatcher's children) are scanned the same way, one level
 //!   at a time, with their container's type. Executables are containers too: a PE's overlay and
 //!   resources, a fat Mach-O's slices and an unpacked image are their children. zstd has no
@@ -110,9 +112,11 @@ pub const Engine = struct {
 
     /// Whether one of this database's HTML magics occurs anywhere in `data`.
     pub fn htmlIn(e: *const Engine, data: []const u8) bool {
-        const f = if (e.types) |*t| t else return false;
-        var budget: vm.Budget = .{};
-        return ftm.hasBodyMagic(f, data, .html, &budget);
+        if (e.types) |*f| {
+            var budget: vm.Budget = .{};
+            return ftm.hasBodyMagic(f, data, .html, &budget);
+        }
+        return detect.detect(data[0..@min(data.len, detect.head_len)]) == .html;
     }
 
     /// `data`'s classification with this database's type magics, or null without them.
@@ -138,12 +142,29 @@ pub const Engine = struct {
         return e.handlers.get(sig);
     }
 
-    /// The HandlerType a detection of `sig` defers to while the object is scanned as `t`: a
-    /// logical signature for another type does not alert, the object is scanned again as that
-    /// type. Null means the detection stands.
-    pub fn deferredHandler(e: *const Engine, sig: u32, t: types.ClType) ?types.ClType {
-        const h = e.handlerOf(sig) orelse return null;
-        return if (h != t) h else null;
+    pub const HandlerAction = union(enum) {
+        /// Normal signature, or HandlerType matching the active/owner type.
+        alert,
+        /// Defer alert and re-scan the object as this type.
+        rescan: types.ClType,
+        /// Suppress alert without re-scanning (HandlerType:CL_TYPE_HTML on an HTML pass).
+        suppress,
+    };
+
+    /// How a detection of `sig` behaves while scanning as `scan_type` for an object whose
+    /// active owner type is `owner_type` (P6.28, #115):
+    /// - `HandlerType:CL_TYPE_HTML` never alerts on its own, even on an HTML file; when neither
+    ///   `scan_type` nor `owner_type` is `.html` it triggers one HTML re-scan.
+    /// - Any other `HandlerType` alerts when it equals `scan_type` or `owner_type` (so
+    ///   `HandlerType:CL_TYPE_GIF` alerts on the HTML forms of a GIF or of an HTML file
+    ///   re-scanned as a GIF), and otherwise triggers a re-scan as that type.
+    pub fn handlerAction(e: *const Engine, sig: u32, scan_type: types.ClType, owner_type: types.ClType) HandlerAction {
+        const h = e.handlerOf(sig) orelse return .alert;
+        if (h == .html) {
+            return if (scan_type != .html and owner_type != .html) .{ .rescan = .html } else .suppress;
+        }
+        if (h == scan_type or h == owner_type) return .alert;
+        return .{ .rescan = h };
     }
 };
 
@@ -286,9 +307,9 @@ pub const Scanner = struct {
     fn scanPrior(s: *Scanner, e: *Engine, data: []const u8, prior: types.ClType, t: types.ClType, layer: Layer) anyerror!Result {
         var handler: ?types.ClType = null;
         const r = if (ftm.isText(prior) and t == .html)
-            try s.body(e, data, 0, .{ .size = data.len }, prior, layer, &handler)
+            try s.body(e, data, 0, .{ .size = data.len }, prior, prior, layer, &handler)
         else
-            try s.matchAs(e, data, prior, layer, &handler);
+            try s.matchAs(e, data, prior, prior, layer, &handler);
         if (r != .clean) return r;
         if (handler) |h| return s.scanAs(e, data, h, layer, false);
         return .clean;
@@ -297,24 +318,27 @@ pub const Scanner = struct {
     /// Match `data` as an object of type `t`. `rescan` allows one HandlerType re-scan.
     fn scanAs(s: *Scanner, e: *Engine, data: []const u8, t: types.ClType, layer: Layer, rescan: bool) anyerror!Result {
         var handler: ?types.ClType = null;
-        const r = try s.matchAs(e, data, t, layer, &handler);
+        const r = try s.matchAs(e, data, t, t, layer, &handler);
         if (r != .clean) return r;
         if (handler) |h| if (rescan) return s.scanAs(e, data, h, layer, false);
         // A GIF with an HTML magic anywhere in it is scanned as HTML too, after its raw match,
-        // also when a HandlerType re-scan makes it a GIF.
+        // also when a HandlerType re-scan makes it a GIF. Its owner type stays `.gif` so a
+        // HandlerType:CL_TYPE_GIF signature matching the HTML forms alerts (P6.28, #115).
         if (t == .gif and e.htmlIn(data)) {
-            const h = try s.scanAs(e, data, .html, layer, rescan);
-            if (h != .clean) return h;
+            var html_handler: ?types.ClType = null;
+            const h_res = try s.matchAs(e, data, .html, .gif, layer, &html_handler);
+            if (h_res != .clean) return h_res;
+            if (html_handler) |h| if (rescan) return s.scanAs(e, data, h, layer, false);
         }
         return try s.children(e, data, t, layer);
     }
 
-    fn matchAs(s: *Scanner, e: *Engine, data: []const u8, t: types.ClType, layer: Layer, handler: *?types.ClType) anyerror!Result {
+    fn matchAs(s: *Scanner, e: *Engine, data: []const u8, t: types.ClType, owner: types.ClType, layer: Layer, handler: *?types.ClType) anyerror!Result {
         if (t == .html) {
             try s.normalizeHtml(data);
             const forms = [_][]const u8{ s.forms[0].items, s.forms[1].items };
             for (forms) |form| {
-                const r = try s.body(e, form, 3, .{ .size = form.len }, t, layer, handler);
+                const r = try s.body(e, form, 3, .{ .size = form.len }, t, owner, layer, handler);
                 if (r != .clean) return r;
             }
             // Data URIs are children of the page (mail-like files, typed as usual).
@@ -333,7 +357,7 @@ pub const Scanner = struct {
             }
             const js = s.forms[2].items;
             if (js.len > 0) {
-                const r = try s.body(e, js, 3, .{ .size = js.len }, t, layer, handler);
+                const r = try s.body(e, js, 3, .{ .size = js.len }, t, owner, layer, handler);
                 if (r != .clean) return r;
                 // The JavaScript file is also a text child of the page (matched raw and
                 // normalised, not re-typed).
@@ -347,11 +371,11 @@ pub const Scanner = struct {
             return .clean;
         }
         if (ftm.isText(t)) {
-            const raw = try s.body(e, data, 0, .{ .size = data.len }, t, layer, handler);
+            const raw = try s.body(e, data, 0, .{ .size = data.len }, t, owner, layer, handler);
             if (raw != .clean) return raw;
             const norm = try s.normalizeText(data);
             defer s.gpa.free(norm);
-            return s.body(e, norm, 7, .{ .size = norm.len }, t, layer, handler);
+            return s.body(e, norm, 7, .{ .size = norm.len }, t, owner, layer, handler);
         }
         const target = targetOf(t);
         const info = s.fileInfo(t, data);
@@ -368,7 +392,7 @@ pub const Scanner = struct {
                 }
             } else |_| {}
         }
-        return s.body(e, data, target, info, t, layer, handler);
+        return s.body(e, data, target, info, t, owner, layer, handler);
     }
 
     fn fileInfo(s: *Scanner, t: types.ClType, data: []const u8) vm.FileInfo {
@@ -384,7 +408,7 @@ pub const Scanner = struct {
 
     /// The body stage over one buffer. A HandlerType signature for another type is recorded in
     /// `handler` instead of alerting.
-    fn body(s: *Scanner, e: *Engine, data: []const u8, target: u8, info: vm.FileInfo, t: types.ClType, layer: Layer, handler: *?types.ClType) !Result {
+    fn body(s: *Scanner, e: *Engine, data: []const u8, target: u8, info: vm.FileInfo, t: types.ClType, owner: types.ClType, layer: Layer, handler: *?types.ClType) !Result {
         if (data.len < limits.min_scan_size) return .clean;
         s.state.reset();
         s.state.regex_scratch = if (e.regex_scratch) |*rs| rs else null;
@@ -394,12 +418,13 @@ pub const Scanner = struct {
         switch (v) {
             .clean => return .clean,
             .limited => |ev| return .{ .limited = ev },
-            .infected => |d| {
-                if (e.deferredHandler(d.sig, t)) |h| {
+            .infected => |d| switch (e.handlerAction(d.sig, t, owner)) {
+                .alert => return .{ .found = d.sig },
+                .rescan => |h| {
                     if (handler.* == null) handler.* = h;
                     return .clean;
-                }
-                return .{ .found = d.sig };
+                },
+                .suppress => return .clean,
             },
         }
     }

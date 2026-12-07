@@ -167,3 +167,34 @@ ldb Diff.Elf.Logical;Engine:51-255,Target:6,EntryPoint:320-320;0&1;EP+0:41414141
 sample elf "AAAABBBB" pad(0x240) "CCCC" pad(0x340) => Diff.Elf.Any Diff.Elf.Ep Diff.Elf.EpPlus Diff.Elf.LastSection Diff.Elf.Logical Diff.Elf.Section1 Diff.Elf.Section2 Diff.Elf.SectionEntire
 sample elf "xxAAAA" pad(0x240) "xCCCC" pad(0x340) => Diff.Elf.Any Diff.Elf.SectionEntire
 sample elf pad(0x240) "AAAA" pad(0x340) => Diff.Elf.Any
+
+# HandlerType logical signatures (P6.28, #115):
+# - HandlerType:CL_TYPE_GIF matching HTML forms alerts on a GIF holding HTML and on an HTML file
+#   re-scanned as a GIF.
+# - HandlerType:CL_TYPE_HTML never alerts when loaded alone, even on an HTML file.
+# - A HandlerType equal to the file's own type (e.g. CL_TYPE_TEXT_ASCII on ASCII text,
+#   CL_TYPE_GIF on GIF) alerts at once.
+case ldb-handler-type
+ftm 0:0:474946:GIF:CL_TYPE_ANY:CL_TYPE_GIF
+ftm 1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML
+ldb Diff.Handler.GifHtml;Engine:51-255,Target:3,HandlerType:CL_TYPE_GIF;0;7a6176676966
+ldb Diff.Handler.GifRaw;Engine:51-255,Target:5,HandlerType:CL_TYPE_GIF;0;5a4156474946
+ldb Diff.Handler.HtmlAlone;Engine:51-255,Target:0,HandlerType:CL_TYPE_HTML;0;68616e646c657268746d6c
+ldb Diff.Handler.TextSame;Engine:51-255,Target:0,HandlerType:CL_TYPE_TEXT_ASCII;0;5a415654455854
+sample "GIF89a<html><body>ZAVGIF</body></html>" 16*"\0" => Diff.Handler.GifHtml Diff.Handler.GifRaw
+sample "<html><body>ZAVGIF</body></html>" => Diff.Handler.GifHtml
+sample "<html><body>handlerhtml</body></html>" => OK
+sample bin "handlerhtml <html><body>hi</body></html>" bin => OK
+sample "ZAVTEXT plain ascii text" => Diff.Handler.TextSame
+sample "GIF89a" 16*"\0" "ZAVGIF" 16*"\0" => Diff.Handler.GifRaw
+
+# HandlerType:CL_TYPE_HTML re-scans a binary file or ZIP member as HTML so a target-3 HTML
+# signature alerts, while the handler signature itself does not alert on an HTML file.
+case ldb-handler-member first
+ftm 0:0:504b0304:ZIP:CL_TYPE_ANY:CL_TYPE_ZIP
+ftm 1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML
+ldb Diff.Handler.ToHtml;Engine:51-255,Target:0,HandlerType:CL_TYPE_HTML;0;48414e444c45524d454d
+ndb Diff.Handler.HtmlBody:3:*:7a617670726f6265
+sample "\x00\x01\x02HANDLERMEM <html><body>ZAVPROBE</body></html>\x00" => Diff.Handler.HtmlBody
+sample x"504b03041400000008000000215c8efe520a36000000510000000a0000006d656d6265722e62696e636064f270f473f1710df275f555b0c928c9cdb1b349ca4fa9b48b720c0b08f27772b5d107736df4c1720c058929299979e9f1b86800504b010214031400000008000000215c8efe520a36000000510000000a00000000000000000000008001000000006d656d6265722e62696e504b05060000000001000100380000005e0000000000" => Diff.Handler.HtmlBody
+sample "<html><body>HANDLERMEM no probe</body></html>" => OK

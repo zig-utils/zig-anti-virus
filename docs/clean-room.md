@@ -249,9 +249,13 @@ From `--allmatch` verdicts of signatures for every target type over files of eac
   binary data are unpacked via `fmt/scan.zig` and their members scanned while preserving the
   carrier's own type and raw pass (RAR unpacking remains deferred pending licence review per
   `docs/DESIGN.md`).
-- HandlerType: a matching signature does not alert; the file is scanned again as that type
-  (re-scanned as HTML: normalised forms matched, raw not), and in a scan as that type the
-  signature alerts (a HandlerType equal to the file's own type alerts at once).
+- HandlerType (P6.28, #115):
+  - `HandlerType:CL_TYPE_HTML` never alerts on its own when loaded alone, even on an HTML file:
+    on a non-HTML object (standalone or container member) it triggers one HTML re-scan so target-3
+    HTML signatures can match the normalised forms.
+  - Any other `HandlerType` alerts at once when it matches the object's active type or owner type
+    (including `HandlerType:CL_TYPE_GIF` matching the HTML forms of a GIF, or of an HTML file
+    re-scanned as a GIF); otherwise it does not alert and triggers one re-scan as that type.
 
 ### Parity after the rewrite (macOS arm64, ClamAV 1.5.4, November and December 2026)
 

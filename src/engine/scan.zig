@@ -1280,9 +1280,9 @@ pub const Pipeline = struct {
         if (pl.prior) |prior| {
             var handler: ?types.ClType = null;
             if (ftm.isText(prior) and t == .html) {
-                try p.rawBody(view, 0, .{ .size = view.len }, prior, &handler, raw);
+                try p.rawBody(view, 0, .{ .size = view.len }, prior, prior, &handler, raw);
             } else {
-                try p.matchAs(view, prior, &handler, raw);
+                try p.matchAs(view, prior, prior, &handler, raw);
             }
             if (handler) |h| {
                 try p.scanAs(obj, view, h, false, null);
@@ -1304,14 +1304,20 @@ pub const Pipeline = struct {
     /// the fused raw pass, for the first type only: a re-scan runs over the resident view.
     fn scanAs(p: *Pipeline, obj: *container.Object, view: []const u8, t: types.ClType, rescan: bool, raw: ?*Raw) Error!void {
         var handler: ?types.ClType = null;
-        try p.matchAs(view, t, &handler, raw);
+        try p.matchAs(view, t, t, &handler, raw);
         if (handler) |h| if (rescan) return p.scanAs(obj, view, h, false, null);
         // A GIF with an HTML magic anywhere in it is scanned as HTML too, after its raw match.
-        if (t == .gif and if (raw) |r| r.html_on else p.engine.htmlIn(view)) try p.scanAs(obj, view, .html, rescan, raw);
+        // Its owner type stays `.gif` so a HandlerType:CL_TYPE_GIF signature matching the HTML
+        // forms alerts (P6.28, #115).
+        if (t == .gif and if (raw) |r| r.html_on else p.engine.htmlIn(view)) {
+            var html_handler: ?types.ClType = null;
+            try p.matchAs(view, .html, .gif, &html_handler, raw);
+            if (html_handler) |h| if (rescan) return p.scanAs(obj, view, h, false, null);
+        }
         return p.children(obj, view, t);
     }
 
-    fn matchAs(p: *Pipeline, view: []const u8, t: types.ClType, handler: *?types.ClType, raw: ?*Raw) Error!void {
+    fn matchAs(p: *Pipeline, view: []const u8, t: types.ClType, owner: types.ClType, handler: *?types.ClType, raw: ?*Raw) Error!void {
         const w = &p.walker;
         const d = p.tracker.depth;
         if (t == .html) {
@@ -1330,8 +1336,8 @@ pub const Pipeline = struct {
             };
             defer if (forms == &own) own.deinit();
             const u = forms.use();
-            try p.body(u.nocomment, 3, .{ .size = u.nocomment.len }, t, handler, .html_nocomment);
-            try p.body(u.notags, 3, .{ .size = u.notags.len }, t, handler, .html_notags);
+            try p.body(u.nocomment, 3, .{ .size = u.nocomment.len }, t, owner, handler, .html_nocomment);
+            try p.body(u.notags, 3, .{ .size = u.notags.len }, t, owner, handler, .html_notags);
             const ends = forms.durl_ends.items();
             // Children past the depth are not scanned: say so rather than pass them as clean.
             if (d >= layerscan.max_depth and (ends.len > 0 or u.js.len > 0)) p.tracker.note(.recursion);
@@ -1348,7 +1354,7 @@ pub const Pipeline = struct {
                 }
             }
             if (u.js.len > 0) {
-                try p.body(u.js, 3, .{ .size = u.js.len }, t, handler, .html_js);
+                try p.body(u.js, 3, .{ .size = u.js.len }, t, owner, handler, .html_js);
                 if (d < layerscan.max_depth) {
                     p.frames[d].child_type = .html;
                     p.next = .js_text;
@@ -1359,10 +1365,10 @@ pub const Pipeline = struct {
             return;
         }
         if (ftm.isText(t)) {
-            try p.rawBody(view, 0, .{ .size = view.len }, t, handler, raw);
+            try p.rawBody(view, 0, .{ .size = view.len }, t, owner, handler, raw);
             if (raw) |r| if (r.text_on) {
                 const form = r.text.form(p) orelse return;
-                return p.body(form, 7, .{ .size = form.len }, t, handler, .text_norm);
+                return p.body(form, 7, .{ .size = form.len }, t, owner, handler, .text_norm);
             };
             const a = p.scratch.allocator();
             // The form is the last allocation when it has been matched, so it goes back then.
@@ -1372,24 +1378,24 @@ pub const Pipeline = struct {
             };
             defer a.free(out);
             const n = layerscan.normalizeTextInto(view, out);
-            return p.body(out[0..n], 7, .{ .size = n }, t, handler, .text_norm);
+            return p.body(out[0..n], 7, .{ .size = n }, t, owner, handler, .text_norm);
         }
         if (raw) |r| if (r.matching) {
             // The fused loop parsed the executable's headers before the feed.
             if (t == .msexe) try p.peHashes(view, t);
-            return p.rawBody(view, 0, .{ .size = view.len }, t, handler, r);
+            return p.rawBody(view, 0, .{ .size = view.len }, t, owner, handler, r);
         };
         const target = layerscan.targetOf(t);
         const info = layerscan.objectInfo(p.io, p.exe, t, view);
         if (t == .msexe) try p.peHashes(view, t);
-        return p.body(view, target, info, t, handler, .raw);
+        return p.body(view, target, info, t, owner, handler, .raw);
     }
 
     /// The raw body pass: the fused loop's, finished now, or one over the view.
-    fn rawBody(p: *Pipeline, view: []const u8, target: u8, info: vm.FileInfo, t: types.ClType, handler: *?types.ClType, raw: ?*Raw) Error!void {
-        const r = raw orelse return p.body(view, target, info, t, handler, .raw);
-        if (!r.matching) return p.body(view, target, info, t, handler, .raw);
-        return p.judge(r.finish(p), view, t, handler, .raw);
+    fn rawBody(p: *Pipeline, view: []const u8, target: u8, info: vm.FileInfo, t: types.ClType, owner: types.ClType, handler: *?types.ClType, raw: ?*Raw) Error!void {
+        const r = raw orelse return p.body(view, target, info, t, owner, handler, .raw);
+        if (!r.matching) return p.body(view, target, info, t, owner, handler, .raw);
+        return p.judge(r.finish(p), view, t, owner, handler, .raw);
     }
 
     /// Section (.mdb/.msb) and import (.imp) hashes, for a PE whose headers libclamav reads.
@@ -1426,14 +1432,14 @@ pub const Pipeline = struct {
 
     /// The body stage over one form of the object, run now. A HandlerType signature for
     /// another type is recorded in `handler` instead of alerting.
-    fn body(p: *Pipeline, data: []const u8, target: u8, info: vm.FileInfo, t: types.ClType, handler: *?types.ClType, stream: result_mod.Stream) Error!void {
+    fn body(p: *Pipeline, data: []const u8, target: u8, info: vm.FileInfo, t: types.ClType, owner: types.ClType, handler: *?types.ClType, stream: result_mod.Stream) Error!void {
         if (data.len < limits.min_scan_size) return;
         var budget: vm.Budget = .{};
         const file: bodyscan.File = .{ .info = info, .target = target, .container = p.frames[p.tracker.depth].container };
         p.beginPass();
         const v = bodyscan.scanBufferScratch(&p.engine.body, data, file, &budget, &p.tracker, &p.state, .auto, null, p.body_scratch);
         p.endPass();
-        return p.judge(v, data, t, handler, stream);
+        return p.judge(v, data, t, owner, handler, stream);
     }
 
     /// Take the bodyscan scratch and a fresh logical state for one body pass.
@@ -1450,7 +1456,7 @@ pub const Pipeline = struct {
     }
 
     /// What a body pass's verdict over `bytes` means for the scan.
-    fn judge(p: *Pipeline, verdict: anyerror!bodyscan.Verdict, bytes: []const u8, t: types.ClType, handler: *?types.ClType, stream: result_mod.Stream) Error!void {
+    fn judge(p: *Pipeline, verdict: anyerror!bodyscan.Verdict, bytes: []const u8, t: types.ClType, owner: types.ClType, handler: *?types.ClType, stream: result_mod.Stream) Error!void {
         // The body stage returns no error today; one would be a limit here, never a clean.
         const v = verdict catch {
             p.tracker.note(.logical_state);
@@ -1459,13 +1465,16 @@ pub const Pipeline = struct {
         switch (v) {
             .clean => {},
             .limited => |ev| return p.limited(ev, t, stream),
-            .infected => |det| {
-                if (p.engine.deferredHandler(det.sig, t)) |h| {
+            .infected => |det| switch (p.engine.handlerAction(det.sig, t, owner)) {
+                .alert => {
+                    const kind: result_mod.Kind = if (p.isLogical(det.sig)) .logical else .body;
+                    return p.found(.{ .kind = kind, .sig = det.sig, .start = det.start, .end = det.end, .type = t, .stream = stream, .bytes = bytes });
+                },
+                .rescan => |h| {
                     if (handler.* == null) handler.* = h;
                     return;
-                }
-                const kind: result_mod.Kind = if (p.isLogical(det.sig)) .logical else .body;
-                return p.found(.{ .kind = kind, .sig = det.sig, .start = det.start, .end = det.end, .type = t, .stream = stream, .bytes = bytes });
+                },
+                .suppress => return,
             },
         }
     }
