@@ -685,3 +685,22 @@ test "with no cache, or one that misses, a scan's result is scanFile's byte for 
         try testing.expectEqual(@as(u32, 1), d.probes);
     }
 }
+
+test "device returns a stable volume identifier for files on the same volume" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.bin", .data = "alpha" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.bin", .data = "beta" });
+    const fa = try tmp.dir.openFile(io, "a.bin", .{});
+    defer fa.close(io);
+    const fb = try tmp.dir.openFile(io, "b.bin", .{});
+    defer fb.close(io);
+    const da = device(fa) orelse return error.TestUnexpectedResult;
+    const db = device(fb) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(da, db);
+    const sa = try fa.stat(io);
+    const ka = key(fa, sa, 7, 0) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(da, ka.dev);
+    try testing.expectEqual(@as(u64, 5), ka.size);
+}

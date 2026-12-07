@@ -254,6 +254,22 @@ test "a file mapping sees the file's bytes" {
     try std.testing.expectEqualSlices(u8, &data, mapping);
 }
 
+test "mapGuarded maps a file on a local fixed volume" {
+    if (!fault.supported and !is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var data: [9000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 37 +% 5);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixed.bin", .data = &data });
+    const file = try tmp.dir.openFile(io, "fixed.bin", .{});
+    defer file.close(io);
+    if (is_windows) try std.testing.expect(localFixed(file.handle));
+    const g = try mapGuarded(file.handle, data.len);
+    try std.testing.expectEqualSlices(u8, &data, g.bytes);
+    try std.testing.expectEqual(@as(?usize, null), unmapGuarded(g));
+}
+
 test "a guarded mapping sees the file's bytes, and zeros from where the file was cut" {
     if (!fault.supported) return error.SkipZigTest;
     const io = std.testing.io;

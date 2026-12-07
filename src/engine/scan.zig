@@ -3787,9 +3787,20 @@ test "a root that cannot be mapped safely nor read into scratch has only its has
     p.seams.unguarded = true;
     // Read into scratch instead: scanned whole, raw body before whole-file hash (P6.26, #113).
     const read = try scanWritten(p, tmp.dir, "a.bin", data);
+    try testing.expect(!p.probe.root_mapped);
     try testing.expectEqual(result_mod.Kind.body, read.kind);
     try testing.expectEqualStrings("Test.Unmapped.Body", read.nameText());
     try testing.expectEqual(@as(u32, 0), read.events);
+    // On a local fixed volume (without the unguarded seam), a file above file_in_memory_max is
+    // mapped directly at runtime on POSIX and Windows alike (P6.38, #125).
+    if (fault.supported or builtin.os.tag == .windows) {
+        p.seams.unguarded = false;
+        const mapped = try scanWritten(p, tmp.dir, "a.bin", data);
+        try testing.expect(p.probe.root_mapped);
+        try testing.expectEqual(result_mod.Kind.body, mapped.kind);
+        try testing.expectEqualStrings("Test.Unmapped.Body", mapped.nameText());
+        p.seams.unguarded = true;
+    }
     // No room either: the hash alone decides it, and the budget is noted.
     p.seams.no_room = true;
     const hashed = try scanWritten(p, tmp.dir, "a.bin", data);

@@ -40,6 +40,9 @@ jobs:
       - run: zig build
       - run: zig build test --summary all
       - run: zig build test -Doptimize=safe
+      - name: Windows guarded-mapping runtime tests
+        if: runner.os == 'Windows'
+        run: zig test src/rt/vm.zig -O ReleaseSafe -lc
       - name: Work-stealing stress under ThreadSanitizer
         if: runner.os == 'Linux'
         timeout-minutes: 12
