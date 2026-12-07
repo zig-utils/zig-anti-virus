@@ -49,6 +49,32 @@ zig build && zig build test && zig build lib
 
 Contributor rules are in [AGENTS.md](AGENTS.md).
 
+## Benchmarks
+
+Every benchmark number is reproducible from pinned SHA-256 corpus manifests (`bench/corpus/B1.json`, `B2.json`, `S1.json`, `T1.json`, `A1.json`, and the isolated `M1.json` template; samples are never committed to the repository).
+
+```sh
+# 1. Build optimised CLI, daemon, and end-to-end benchmark harness
+zig build -Doptimize=ReleaseFast
+zig build bench-harness -Doptimize=ReleaseFast -- --help
+
+# 2. Materialise the pinned corpora (CI subset or full)
+bun bench/fetch.ts B1 S1 --subset ci
+
+# 3. Run B1 and S1 against zavd and clamd under identical clamd.conf limits
+#    (5 runs, 10 Hz memory sampling, INSTREAM p50/p95/p99/p99.9, reload delta)
+bun bench/run-bench.ts --zavdb path/to/db.zavdb --clamdb path/to/cvd-dir --corpora B1,S1 --subset ci --runs 5
+
+# 4. Compare any two JSON result files (with two-sided Mann-Whitney U p-values)
+./zig-out/bin/zav bench --compare bench/results/B1-clamd.json bench/results/B1-zavd.json
+
+# 5. Kernel micro-benchmarks and x86_64 Linux SMT/cache-miss prefilter counters
+zig build bench -- bench/results/kernel.json
+sudo bash bench/e2/smt_perf.sh path/to/db.zavdb ~/.cache/zav/corpus/B1 ~/.cache/zav/corpus/B2
+```
+
+See [bench/corpus/README.md](bench/corpus/README.md) for manifest provenance and corpus selection rules.
+
 ## License
 
 MIT

@@ -18,6 +18,7 @@ pub const cve = @import("cve/root.zig");
 pub const update = @import("update/root.zig");
 pub const capi = @import("capi/root.zig");
 pub const cli = @import("cli/root.zig");
+pub const bench_compare = @import("bench/compare.zig");
 /// zig-regex, re-exported so tools and embedders use the exact version the engine was built with.
 pub const regex = @import("regex");
 
@@ -38,4 +39,5 @@ test {
     _ = update;
     _ = capi;
     _ = cli;
+    _ = bench_compare;
 }

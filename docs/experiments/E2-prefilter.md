@@ -432,7 +432,29 @@ stage-two probes cost too.
 **Remaining follow-ups:**
 - zig-utils/zig-anti-virus#107: 4-byte atoms for tier D, which removes most of
   the 3-gram filter.
-- P6.15 (zig-utils/zig-anti-virus#73): end-to-end throughput, with the SMT and
-  cache-miss counts.
+- P6.15 (zig-utils/zig-anti-virus#73): end-to-end daemon benchmark harness
+  (`bench/harness.zig`, `bench/run-bench.ts`, `zav bench --compare`) and
+  reproducible x86_64 SMT/cache-miss runner (`bench/e2/smt_perf.sh`).
+
+## SMT on/off and hardware cache-miss harness (x86_64 Linux)
+
+The maintainer's Apple Silicon development host has neither SMT nor unprivileged
+Linux `perf_event_open` hardware cache counters, and GitHub hosted runners do
+not permit toggling `/sys/devices/system/cpu/smt/control`. To make the P4.16
+carry-over reproducible on any bare-metal x86_64 Linux host with two threads per
+core, `bench/e2/smt_perf.sh` automates:
+
+1. Recording CPU model, core/thread topology (`lscpu`), L1d/L2/L3 cache sizes,
+   and kernel version.
+2. Toggling `/sys/devices/system/cpu/smt/control` between `on` and `off` (and
+   restoring the original setting on exit).
+3. Running `prefilter --partition 1 --rounds 5` over B1 and B2 under
+   `perf stat -e cycles,instructions,cache-references,cache-misses,L1-dcache-load-misses,LLC-load-misses`,
+   dividing hardware miss counts by corpus MB to report cache misses per MB.
+
+```sh
+zig build prefilter -Doptimize=ReleaseFast
+sudo bash bench/e2/smt_perf.sh /path/to/full.zavdb ~/.cache/zav/corpus/B1 ~/.cache/zav/corpus/B2
+```
 
 The runtime kernel variants (#109) and the text-aware model (#108) are done.

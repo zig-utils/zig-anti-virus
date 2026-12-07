@@ -499,6 +499,30 @@ pub fn build(b: *std.Build) void {
         const e10_step = b.step("e10-cache", "Run E10 scan-cache fault injection and warm/delta rescan benchmark");
         e10_step.dependOn(&b.addRunArtifact(e10_exe).step);
     }
+
+    // End-to-end daemon benchmark harness (P6.15, #73): drives zavd and clamd over the clamd
+    // protocol with 10 Hz external-process memory sampling and writes comparable JSON files.
+    {
+        const harness_mod = b.createModule(.{
+            .root_source_file = b.path("bench/harness.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zav", .module = zav }},
+        });
+        harness_mod.link_libc = true;
+        const harness_test = b.addTest(.{ .root_module = harness_mod });
+        test_step.dependOn(&b.addRunArtifact(harness_test).step);
+
+        const harness_exe = b.addExecutable(.{
+            .name = "bench-harness",
+            .root_module = harness_mod,
+        });
+        const run_harness = b.addRunArtifact(harness_exe);
+        run_harness.addPassthruArgs();
+        const harness_step = b.step("bench-harness", "Run the end-to-end zavd/clamd benchmark harness (pass flags after --)");
+        harness_step.dependOn(&b.addInstallArtifact(harness_exe, .{}).step);
+        harness_step.dependOn(&run_harness.step);
+    }
 }
 
 /// The engine module built ReleaseFast, for the benchmarks, whatever -Doptimize says.

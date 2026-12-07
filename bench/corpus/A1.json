@@ -1,0 +1,124 @@
+{
+  "name": "A1",
+  "description": "Adversarial corpus: decompression bombs, deep nesting, zip quines, overlapping CABs, encrypted and malformed containers.",
+  "sampling": "all entries in SHA-256 order (local synthetic fixtures; no external downloads required)",
+  "file_count": 23,
+  "total_bytes": 548112,
+  "files": [
+    {
+      "sha256": "11d2ae8abff523701ad95f66108e26d8f92ca4ccd935273608b022b21305d640",
+      "size": 25926,
+      "path": "src/fmt/fixtures/archive-nested-bomb.zip.bin"
+    },
+    {
+      "sha256": "1549a521e28198cf9ef5354e31841d8a32472c1dae20e18bc18eea5bc60a46b8",
+      "size": 55210,
+      "path": "src/fmt/fixtures/archive-same-entry-bomb.zip.bin"
+    },
+    {
+      "sha256": "2e03b3a4af0136ca3c222b92afce442407d19bae9526598722725a39e0090984",
+      "size": 3014,
+      "path": "src/fmt/fixtures/archive-deep-40.zip.bin"
+    },
+    {
+      "sha256": "345d8eafa92037bbc8a244e3d31ae6d4924e0acfa7fe31762920ca0dedd5d987",
+      "size": 123,
+      "path": "src/fmt/fixtures/archive-method-mismatch.zip.bin"
+    },
+    {
+      "sha256": "3cdc566439a22fefdd33d120921dd8af631d6b42db2539d6ff2143ee0a58dac2",
+      "size": 151552,
+      "path": "src/fmt/fixtures/archive-dag-bomb.iso.bin"
+    },
+    {
+      "sha256": "4f5484fa62378432844322247e665897c562c2951cfdf8ae7d7bd4bd5c642f91",
+      "size": 906,
+      "path": "src/fmt/fixtures/archive-zip-in-zst-twice.zst.bin"
+    },
+    {
+      "sha256": "601696c83399938b5b848a1901fb0fa999e39bd9b4c784344a9a2faa220f3a9a",
+      "size": 3231,
+      "path": "src/fmt/fixtures/archive-encrypted.zip.bin"
+    },
+    {
+      "sha256": "620cff3f0959dd7760adfbb75b6a8ae0bfa8cdeb3410a31aafbdb646de5ccec1",
+      "size": 814,
+      "path": "src/fmt/fixtures/docs/user-password.pdf.bin"
+    },
+    {
+      "sha256": "694afb7308731dc2d94b721919aab8d9162aa8cea8d858ffd9a0f1cb5d14ba2c",
+      "size": 114760,
+      "path": "src/fmt/fixtures/archive-zeros-bomb.cab.bin"
+    },
+    {
+      "sha256": "6e94a5a16b97b2a665eda4b14b5797d75483d2b114acf7ddbc91283e7801a02d",
+      "size": 826,
+      "path": "src/fmt/fixtures/archive-zip-in-zst.zst.bin"
+    },
+    {
+      "sha256": "7b98df7429696679579ebc19689abf003370a1651460b95dbabf123179bd8699",
+      "size": 907,
+      "path": "src/fmt/fixtures/archive-hidden-entry.zip.bin"
+    },
+    {
+      "sha256": "90b3e5b3e0092040f8adb003e89ea5c7171462c1411344fe727aaacd386e865b",
+      "size": 797,
+      "path": "src/fmt/fixtures/archive-badsum.cab.bin"
+    },
+    {
+      "sha256": "90dd5ac5062d078b6a1137e9be35dd51d2dc522fb7b1444f96072d9564af51be",
+      "size": 4346,
+      "path": "src/fmt/fixtures/archive-overlap.cab.bin"
+    },
+    {
+      "sha256": "95d38bb4c7a6729f9dcf02114351888fd68265eccdbd1f6aed483e79fa433267",
+      "size": 2066,
+      "path": "src/fmt/fixtures/bomb-zstd.bin"
+    },
+    {
+      "sha256": "9acf840617a0b581e6d84f9caf21a50924077efbb4e721f55cb3be8a07d3ebd8",
+      "size": 71736,
+      "path": "src/fmt/fixtures/archive-zeros-bomb.dmg.bin"
+    },
+    {
+      "sha256": "9e1f0ab966ce2555eaf61cf4449b2a630c05a6c8519e27c637ce6b4b1f5e3858",
+      "size": 162,
+      "path": "src/fmt/fixtures/docs/encrypted.7z.bin"
+    },
+    {
+      "sha256": "a00ca8329c2b8fe7980447aeb1472d4b5dac9e35f5a43fee5deea6df7e473129",
+      "size": 470,
+      "path": "src/fmt/fixtures/docs/quine.zip.bin"
+    },
+    {
+      "sha256": "a9909b937366da96fad09f86f8c6f6ce502917e50d8cf039bd646733c68af531",
+      "size": 9896,
+      "path": "src/fmt/fixtures/bomb-xz.bin"
+    },
+    {
+      "sha256": "b19af8014db36cf613e4e61905f5be88c9ae6e15347b07c16e65c6c06f10f2cf",
+      "size": 1891,
+      "path": "src/fmt/fixtures/docs/damaged.pdf.bin"
+    },
+    {
+      "sha256": "c194a3cd28bf58f23757fd367965c353718ef35791dee360b1f38ead6d4b673e",
+      "size": 79,
+      "path": "src/fmt/fixtures/bomb-bzip2.bin"
+    },
+    {
+      "sha256": "cc675cce2c9beca9dd8939775e42a8526c7ffa11b96775699896b491e9c0cfa7",
+      "size": 30924,
+      "path": "src/fmt/fixtures/archive-overlap-bomb.zip.bin"
+    },
+    {
+      "sha256": "e9d05535191bfcb01572e62f9f6334d8863fdcb59830d3ed5eab9c706eadb29b",
+      "size": 3226,
+      "path": "src/fmt/fixtures/archive-no-directory.zip.bin"
+    },
+    {
+      "sha256": "f0b284b9ec45c34effd59a73613c38402eaaf58a61793a72ef28c68f56936d45",
+      "size": 65250,
+      "path": "src/fmt/fixtures/bomb-gzip.bin"
+    }
+  ]
+}

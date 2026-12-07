@@ -8,6 +8,7 @@
 //!   zav audit [--json] [--min-severity S] [--installed] [--cve-index FILE] [--cve-key HEX]... [PATH...]
 //!   zav cve fetch [--feeds DIR] [--nvd] [--osv ECOSYSTEM]...    (explicit network access)
 //!   zav cve compile [--feeds DIR] [--out FILE] [--signing-key SEEDFILE]
+//!   zav bench --compare A.json B.json [--json] [--threshold PCT]
 //!
 //! scan follows clamscan: 0 clean, 1 something found, 2 an error. host and audit exit 0 when
 //! nothing at low or above was found, 11, 12, 13 or 14 for a highest finding of low, medium, high
@@ -161,6 +162,13 @@ fn buildCommands(gpa: std.mem.Allocator) !*Command {
     _ = try update.addOption(Option.init("dry-run", "dry-run", "Report planned fetches and actions without modifying files", .bool));
     _ = update.setActionWithCode(updateAction);
     _ = try root.addCommand(update);
+
+    const bench_cmd = try Command.init(gpa, "bench", "Compare benchmark JSON result files (zav bench --compare a.json b.json)");
+    _ = try bench_cmd.addOption(Option.init("compare", "compare", "Compare two JSON result files (baseline candidate)", .bool));
+    _ = try bench_cmd.addOption(Option.init("threshold", "threshold", "Fail with exit code 1 when any metric regresses past this percentage", .string));
+    _ = try bench_cmd.addArgument(Argument.init("files", "JSON result files (baseline candidate)", .string).withVariadic(true).withRequired(false));
+    _ = bench_cmd.setActionWithCode(benchAction);
+    _ = try root.addCommand(bench_cmd);
     return root;
 }
 
@@ -837,4 +845,49 @@ fn cveCompileAction(ctx: *Command.ParseContext) !u8 {
         try ctx.writeJson(.{ .out = out, .records = summary.records, .kev = summary.kev, .packages = summary.packages, .cpes = summary.cpes, .ranges = summary.ranges, .signed = key_pair != null });
     } else try app.out.print("{s}: {d} vulnerabilities ({d} in KEV), {d} packages, {d} CPEs, {d} ranges, {s}\n", .{ out, summary.records, summary.kev, summary.packages, summary.cpes, summary.ranges, if (key_pair != null) "signed" else "unsigned" });
     return 0;
+}
+
+fn benchAction(ctx: *Command.ParseContext) !u8 {
+    if (!flag(ctx, "compare")) {
+        try app.err.writeAll("usage: zav bench --compare <baseline.json> <candidate.json> [--json] [--threshold PCT]\n");
+        return 2;
+    }
+    const file_a = ctx.getArgument(0) orelse {
+        try app.err.writeAll("zav bench --compare expects exactly two JSON files: <baseline.json> <candidate.json>\n");
+        return 2;
+    };
+    const file_b = ctx.getArgument(1) orelse {
+        try app.err.writeAll("zav bench --compare expects exactly two JSON files: <baseline.json> <candidate.json>\n");
+        return 2;
+    };
+    var threshold: ?f64 = null;
+    if (ctx.getOption("threshold")) |tstr| {
+        threshold = std.fmt.parseFloat(f64, tstr) catch {
+            try app.err.print("zav bench: invalid --threshold '{s}'\n", .{tstr});
+            return 2;
+        };
+    }
+    var arena: std.heap.ArenaAllocator = .init(app.gpa);
+    defer arena.deinit();
+    const al = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    const a_bytes = cwd.readFileAlloc(app.io, file_a, al, .limited(16 * 1024 * 1024)) catch |e| {
+        try app.err.print("zav bench: {s}: {t}\n", .{ file_a, e });
+        return 2;
+    };
+    const b_bytes = cwd.readFileAlloc(app.io, file_b, al, .limited(16 * 1024 * 1024)) catch |e| {
+        try app.err.print("zav bench: {s}: {t}\n", .{ file_b, e });
+        return 2;
+    };
+    const ra = zav.bench_compare.parseReport(al, a_bytes) catch |e| {
+        try app.err.print("zav bench: parse {s}: {t}\n", .{ file_a, e });
+        return 2;
+    };
+    const rb = zav.bench_compare.parseReport(al, b_bytes) catch |e| {
+        try app.err.print("zav bench: parse {s}: {t}\n", .{ file_b, e });
+        return 2;
+    };
+    const summary = try zav.bench_compare.compareReports(al, ra, rb, threshold);
+    try zav.bench_compare.writeComparison(app.out, ra, rb, summary, .{ .json = ctx.wantsJson(), .threshold_pct = threshold });
+    return if (summary.regressions > 0) 1 else 0;
 }

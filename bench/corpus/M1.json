@@ -1,0 +1,16 @@
+{
+  "name": "M1",
+  "description": "Malware corpus manifest template. Real malware samples are never committed to this repository and never enter CI artifacts; operators populate local isolated directories matching SHA-256 entries in a private M1 manifest.",
+  "isolation": "isolated-only",
+  "sampling": "files in SHA-256 order; only the benign EICAR standard anti-malware test string is pinned publicly",
+  "file_count": 1,
+  "total_bytes": 68,
+  "files": [
+    {
+      "sha256": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+      "size": 68,
+      "label": "eicar-standard-test-file",
+      "synthetic": true
+    }
+  ]
+}
