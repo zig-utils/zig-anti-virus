@@ -236,6 +236,13 @@ From `--allmatch` verdicts of signatures for every target type over files of eac
   PDF with 10, SWF with 11, Java with 12; ZIP, RTF, PostScript with 0 only.
 - IGNORED (for example MP3, typed by an `ID3` tag): not scanned at all, whole-file hashes
   included, as a file or as a container member.
+- Whole-file hashes and reporting order without `--allmatch` (P6.26, #113):
+  - Objects typed HTML from their first 1024 bytes are never matched against whole-file hashes
+    (`.hdb`/`.hsb`), whether standalone or as container members.
+  - Allowlists (`.fp`/`.sfp`) override an object first. Otherwise, reporting runs in order:
+    pre-retype pass, raw/normalised body pass (within one buffer, target-specific signatures
+    report before target-0 ones even when the target-0 match appears at an earlier offset),
+    container members, and finally the object's whole-file hash.
 - A GIF with an HTML magic anywhere in it: raw as a GIF with targets 5 and 0, then as HTML.
 - HandlerType: a matching signature does not alert; the file is scanned again as that type
   (re-scanned as HTML: normalised forms matched, raw not), and in a scan as that type the

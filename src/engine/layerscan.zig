@@ -3,7 +3,13 @@
 //! verdicts on generated files and signatures (docs/clean-room.md, "Scan model").
 //!
 //! - Files of five bytes or fewer are not scanned, and neither is an object typed IGNORED (no
-//!   hashes either). Whole-file hashes come first.
+//!   hashes either).
+//! - Reporting order without `--allmatch` (P6.26, #113): allowlist (.fp/.sfp) overrides the whole
+//!   object first; then any pre-retype pass, the object's raw/normalised body pass (within one
+//!   buffer, target-specific signatures are reported before target-0 ones even when the target-0
+//!   match occurs earlier), then container members (and .cdb hits on them), and finally the
+//!   object's whole-file hash (.hdb/.hsb). Objects typed HTML from their first 1024 bytes are
+//!   never matched against whole-file hashes, as files or as container members.
 //! - An object is typed with the database's type magics (fmt/ftm.zig), or zav's own format
 //!   detection when the database has none. A GIF with an HTML magic anywhere in it is matched
 //!   raw as a GIF (targets 5 and 0), then scanned as HTML.
@@ -250,20 +256,29 @@ pub const Scanner = struct {
         // An IGNORED object is not scanned at all, not even its whole-file hashes, as a file or
         // as a container member.
         if (t == .ignored) return .clean;
-        if (hashscan.FileHashes.init(&e.hashes, data.len)) |fh_init| {
-            var fh = fh_init;
-            fh.update(data);
-            switch (fh.finish(&e.hashes)) {
-                .infected => |sig| return .{ .found = sig },
-                .allowed => return .clean,
-                else => {},
+        const prior = priorType(classified);
+        // Objects typed HTML from their first 1024 bytes are never matched against whole-file
+        // hashes (.hdb/.hsb), as files or as members (P6.26, #113).
+        var hash_hit: ?u32 = null;
+        if (hashesObject(t, prior)) {
+            if (hashscan.FileHashes.init(&e.hashes, data.len)) |fh_init| {
+                var fh = fh_init;
+                fh.update(data);
+                switch (fh.finish(&e.hashes)) {
+                    .infected => |sig| hash_hit = sig,
+                    .allowed => return .clean,
+                    else => {},
+                }
             }
         }
-        if (priorType(classified)) |prior| {
-            const pre = try s.scanPrior(e, data, prior, t, layer);
+        if (prior) |pr| {
+            const pre = try s.scanPrior(e, data, pr, t, layer);
             if (pre != .clean) return pre;
         }
-        return s.scanAs(e, data, t, layer, true);
+        const r = try s.scanAs(e, data, t, layer, true);
+        if (r != .clean) return r;
+        if (hash_hit) |sig| return .{ .found = sig };
+        return .clean;
     }
 
     /// Run the pre-retype pass libclamav keeps when a magic past the head or a disk-image
@@ -605,6 +620,12 @@ pub fn priorType(classification: ?ftm.Classification) ?types.ClType {
     if (c.stage4_from) |prev| return if (prev != c.type) prev else null;
     if (c.type == .udf and c.retyped_from == .gif) return .gif;
     return null;
+}
+
+/// Whether libclamav checks whole-file hashes (.hdb/.hsb) for an object of type `t`: objects
+/// typed HTML from their head (`prior == null`) are skipped (P6.26, #113).
+pub fn hashesObject(t: types.ClType, prior: ?types.ClType) bool {
+    return !(t == .html and prior == null);
 }
 
 pub fn isContainer(t: types.ClType) bool {

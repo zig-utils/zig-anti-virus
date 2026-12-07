@@ -442,6 +442,34 @@ pub const State = struct {
         }
         return n;
     }
+
+    /// Return the first matching logical signature. When `prefer_nonzero_target` is true (the
+    /// buffer is scanned for a specific target type), a signature with a non-zero target wins
+    /// over a target-0 signature even when the target-0 one was touched earlier (P6.26, #113).
+    pub fn finalizeFirstPreferred(s: *State, table: lt.LdbTable, data: []const u8, info: vm.FileInfo, prefer_nonzero_target: bool) ?u32 {
+        var generic: ?u32 = null;
+        var buf: [ir.max_subsigs]u32 = undefined;
+        for (s.touched[0..s.touched_len]) |i| {
+            const slot = s.slots[i];
+            if (slot.dead != 0) continue;
+            const rec = table.records[slot.ldb];
+            const counters: ?[]const u16 = if (slot.cnt_off != no_counters) s.counts[slot.cnt_off..][0..rec.nsub] else null;
+            if (s.matches(table, data, info, slot.ldb, rec, slot.mask, counters, &buf)) {
+                if (!prefer_nonzero_target or table.tdb(slot.ldb).target != 0) return slot.ldb;
+                if (generic == null) generic = slot.ldb;
+            }
+        }
+        for (s.spill.items) |e| {
+            if (e.dead) continue;
+            const rec = table.records[e.ldb];
+            const counters: ?[]const u16 = if (e.counts.len > 0) e.counts else null;
+            if (s.matches(table, data, info, e.ldb, rec, e.mask, counters, &buf)) {
+                if (!prefer_nonzero_target or table.tdb(e.ldb).target != 0) return e.ldb;
+                if (generic == null) generic = e.ldb;
+            }
+        }
+        return generic;
+    }
 };
 
 const testing = std.testing;

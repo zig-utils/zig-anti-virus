@@ -10,3 +10,19 @@ hdb e6765b0d9f6d1dc1a66474e9b2ce7076:24:Diff.Hash.WrongSize
 hdb! e6765b0d9f6d1dc1a66474e9b2ce7076:*:Diff.Hash.AnySizeNoFlevel
 sample bin "hash me" bin => Diff.Hash.Md5 Diff.Hash.Md5AnySize Diff.Hash.Sha1 Diff.Hash.Sha256
 sample bin "hash mf" bin => OK
+
+# Whole-file hashes (.hdb/.hsb) do not report on objects typed HTML from their first 1024 bytes,
+# as standalone files or as archive members. ASCII text re-typed to HTML past byte 1024 and
+# non-HTML controls still report whole-file hashes (P6.26, #113).
+case hash-html-skip
+ftm 0:0:504b0304:ZIP:CL_TYPE_ANY:CL_TYPE_ZIP
+ftm 1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML
+hdb b5468cdea2a32210d515b9d2e115d40b:36:Diff.Hash.HtmlHeadMd5
+hsb 957c4c74e0295bf5d3ce6ec6978cb6b066c65867b3750c125e9bfaaf2230b180:36:Diff.Hash.HtmlHeadSha256
+hdb 9a54a330bc79c18d736e8d96aeea2e4d:36:Diff.Hash.HtmlControlMd5
+hsb c8d0210ec7cd3d6bdd09f5a79a7fd6f6eef25f4e6b8bfbdb4bb3fb7c70824391:36:Diff.Hash.HtmlControlSha256
+hdb 3e986d5b7987ad00c2c7209816e24221:1078:Diff.Hash.HtmlLateMd5
+sample "<html><body>hello html</body></html>" => OK
+sample "<xtml><body>hello html</body></xtml>" => Diff.Hash.HtmlControlMd5 Diff.Hash.HtmlControlSha256
+sample x"504b03041400000000000000215c4dcb48e9240000002400000009000000706167652e68746d6c3c68746d6c3e3c626f64793e68656c6c6f2068746d6c3c2f626f64793e3c2f68746d6c3e504b010214031400000000000000215c4dcb48e92400000024000000090000000000000000000000800100000000706167652e68746d6c504b05060000000001000100370000004b0000000000" => OK
+sample 1050*"A" "<html><body>hi</body></html>" => Diff.Hash.HtmlLateMd5

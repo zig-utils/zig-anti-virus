@@ -116,6 +116,9 @@ pub const Sample = struct {
 pub const Case = struct {
     name: []const u8,
     file: []const u8,
+    /// When true, compile every accepted signature into one database and compare the single first
+    /// reported detection (clamscan without `--allmatch`, P6.26 / #113).
+    first: bool = false,
     sigs: std.ArrayList(Sig) = .empty,
     samples: std.ArrayList(Sample) = .empty,
 };
@@ -148,8 +151,17 @@ pub fn parseCases(arena: std.mem.Allocator, file: []const u8, text: []const u8, 
         const word = line[0..sp];
         const rest = std.mem.trim(u8, line[sp..], " \t");
         if (std.mem.eql(u8, word, "case")) {
+            var it = std.mem.tokenizeAny(u8, rest, " \t");
+            const name = it.next() orelse return diag.fail(file, line_no, "empty case name");
+            var first = false;
+            if (it.next()) |opt| {
+                if (!std.mem.eql(u8, opt, "first") or it.next() != null) {
+                    return diag.fail(file, line_no, "unknown case modifier");
+                }
+                first = true;
+            }
             const c = try out.addOne(arena);
-            c.* = .{ .name = rest, .file = file };
+            c.* = .{ .name = name, .file = file, .first = first };
             current = c;
             continue;
         }
@@ -711,6 +723,19 @@ fn compileSig(app: App, dir: Io.Dir, path: []const u8, case: Case, sig: ?Sig) !C
     return .{ .rejected = rejected, .path = path };
 }
 
+/// Compile every accepted signature of `case` (context and detection) into one database for
+/// single-detection (`first`) reporting-order checks.
+fn compileAll(app: App, dir: Io.Dir, path: []const u8, case: Case) !void {
+    var c = zav.compile.compiler.Compiler.init(app.gpa);
+    defer c.deinit();
+    var name_buf: [64]u8 = undefined;
+    for (case.sigs.items) |s| {
+        if (s.rejected) continue;
+        try addSigText(&c, &name_buf, s);
+    }
+    _ = try c.write(app.io, dir, path, .{ .db_version = 1 });
+}
+
 fn addSigText(c: *zav.compile.compiler.Compiler, name_buf: []u8, s: Sig) !void {
     const text = if (std.mem.eql(u8, s.ext, "yar")) s.text else blk: {
         // One line, newline-terminated.
@@ -860,7 +885,7 @@ fn check(app: App, args: []const []const u8) !u8 {
                 }
             }
             if (print) try app.out.print("LOAD {s} sig{d} {s}\n", .{ case.name, si + 1, if (compiled.rejected) "REJECTS" else "LOADS" });
-            if (compiled.rejected or (sig.rejected and !print)) continue;
+            if (case.first or compiled.rejected or (sig.rejected and !print)) continue;
             var engine = try Engine.open(app.gpa, app.io, tmp, compiled.path, .{ .allow_unsigned = true });
             // The clamscan runs it is compared with pass --detect-pua=yes (gate.py, clamav.py).
             engine.setDetectPua(true);
@@ -876,6 +901,26 @@ fn check(app: App, args: []const []const u8) !u8 {
                 const n = name orelse continue;
                 try o.append(app.arena, n);
                 if (!sig.rejected) try r.append(app.arena, n);
+            }
+        }
+        if (case.first) {
+            try compileAll(app, tmp, "all.zavdb", case);
+            var engine = try Engine.open(app.gpa, app.io, tmp, "all.zavdb", .{ .allow_unsigned = true });
+            engine.setDetectPua(true);
+            defer engine.close(app.gpa);
+            try scans.use(&engine);
+            defer scans.release();
+            const meta = engine.body.meta orelse engine.hashes.meta;
+            var resolved_buf: [256]u8 = undefined;
+            for (case.samples.items, results, own, 0..) |sample, *r, *o, sample_no| {
+                const name: ?[]const u8 = switch (try scans.sample(&engine, sample.bytes, sample_no)) {
+                    .clean => null,
+                    .found => |id| try app.arena.dupe(u8, if (meta) |m| (m.name(id, &resolved_buf) catch "") else ""),
+                    .limited => |ev| try std.fmt.allocPrint(app.arena, "LIMITED({t})", .{ev}),
+                };
+                const n = name orelse continue;
+                try o.append(app.arena, n);
+                try r.append(app.arena, n);
             }
         }
         if (print) for (own, 0..) |*o, n| {
@@ -971,6 +1016,7 @@ fn materialize(app: App, args: []const []const u8) !u8 {
             } else try exts.append(app.arena, s.ext);
         }
         var manifest: std.ArrayList(u8) = .empty;
+        if (case.first) try manifest.appendSlice(app.arena, "mode first\n");
         var name_buf: [64]u8 = undefined;
         for (exts.items) |ext| {
             var text: std.ArrayList(u8) = .empty;

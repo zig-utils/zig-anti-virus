@@ -72,6 +72,27 @@ sample "%PDF-1.4\n" 16*"\0" "ZAVPROBE" 2000*"\0" "BEA01" 16*"\0" => Diff.Scan.Ud
 sample "GIF89a<html><body>ZAVPROBE hello</body></html>" 2000*"\0" "BEA01" 16*"\0" => Diff.Scan.Udf.Graphics Diff.Scan.Udf.Raw
 sample "GIF89a<html><body>ZAVPROBE hello</body></html>" 32*"\0" "BEA01" 16*"\0" => Diff.Scan.Udf.Graphics Diff.Scan.Udf.Raw
 
+# First reported detection without --allmatch (P6.26, #113):
+# - Raw body beats whole-file hash.
+# - Container member beats outer whole-file hash; outer whole-file hash reports when members are clean.
+# - Within one buffer, a target-specific signature (body or logical) beats an earlier target-0 one.
+case scan-first-order first
+ftm 0:0:474946:GIF:CL_TYPE_ANY:CL_TYPE_GIF
+ftm 0:0:504b0304:ZIP:CL_TYPE_ANY:CL_TYPE_ZIP
+ndb Diff.Order.RawBody:0:*:5a41564f52444552
+hdb 5ca5bdfbed8021da1fe02510a6baf4dc:32:Diff.Order.WholeHash
+ndb Diff.Order.MemberBody:0:*:5a41564d454d424552
+hdb 92603f8bdc0ea145c14b8915b1754b9b:146:Diff.Order.ZipHash
+hdb 86d3fd6b43ad0e2f3d9882354acf0476:149:Diff.Order.CleanZipHash
+ndb Diff.Order.Target0Early:0:*:4541524c595430
+ndb Diff.Order.Target5Late:5:*:4c4154455435
+ldb Diff.Order.LdbTarget5;Engine:51-255,Target:5;0;4c44424c41544535
+sample bin "ZAVORDER" 16*"\0" => Diff.Order.RawBody
+sample x"504b03041400000008000000215c30fee4c01e0000009100000009000000696e6e65722e62696ebbb776df7b062028484c49c9cc4b8f27978e720cf375f575720da2d42000504b010214031400000008000000215c30fee4c01e00000091000000090000000000000000000000800100000000696e6e65722e62696e504b0506000000000100010037000000450000000000" => Diff.Order.MemberBody
+sample x"504b03041400000000000000215c66f16c38210000002100000009000000636c65616e2e62696edeadbeef000000005a4156434c45414e3100000000000000000000000000000000504b010214031400000000000000215c66f16c382100000021000000090000000000000000000000800100000000636c65616e2e62696e504b0506000000000100010037000000480000000000" => Diff.Order.CleanZipHash
+sample "GIF89a\0\0EARLYT0" 49*"\0" "LATET5" 16*"\0" => Diff.Order.Target5Late
+sample "GIF89a\0\0EARLYT0" 49*"\0" "LDBLATE5" 16*"\0" => Diff.Order.LdbTarget5
+
 # Nested containers are followed to libclamav's default MaxRecursion = 17 (P6.35, #122):
 # nests of 9..17 levels across gzip, zip, tar and mail detect the leaf; 18 levels stop at 17.
 case scan-max-depth

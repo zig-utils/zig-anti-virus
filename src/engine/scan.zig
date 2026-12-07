@@ -413,7 +413,9 @@ const Raw = struct {
         const view = r.view;
         const t = plan.type;
         const raw_type = plan.prior orelse t;
-        if (plan.kind == .object) r.hashes = hashscan.FileHashes.init(&p.engine.hashes, view.len);
+        if (plan.kind == .object and layerscan.hashesObject(t, plan.prior)) {
+            r.hashes = hashscan.FileHashes.init(&p.engine.hashes, view.len);
+        }
         const raw_text = ftm.isText(raw_type);
         // HTML typed from its head is never matched raw; a stage-4 re-type from ASCII keeps its
         // target-0 raw pass (`raw_type == .text_ascii`).
@@ -1258,16 +1260,18 @@ pub const Pipeline = struct {
         }
         const e = p.engine;
         const t = pl.type;
-        const hashed: ?hashscan.Verdict = if (raw) |r|
+        const hashed: ?hashscan.Verdict = if (!layerscan.hashesObject(t, pl.prior))
+            null
+        else if (raw) |r|
             (if (r.hashes) |*fh| fh.finish(&e.hashes) else null)
         else if (hashscan.FileHashes.init(&e.hashes, view.len)) |fh_init| h: {
             var fh = fh_init;
             fh.update(view);
             break :h fh.finish(&e.hashes);
         } else null;
-        // The hash slot comes first: a body detection the fused loop already found waits.
+        var hash_hit: ?u32 = null;
         if (hashed) |v| switch (v) {
-            .infected => |sig| return p.found(.{ .kind = .file_hash, .sig = sig, .start = 0, .end = view.len, .type = t, .bytes = view }),
+            .infected => |sig| hash_hit = sig,
             // An allowlisted file: nothing in it is reported.
             .allowed => return,
             .limited => |ev| p.tracker.note(ev),
@@ -1280,10 +1284,19 @@ pub const Pipeline = struct {
             } else {
                 try p.matchAs(view, prior, &handler, raw);
             }
-            if (handler) |h| return p.scanAs(obj, view, h, false, null);
-            return p.scanAs(obj, view, t, true, if (t == .html) raw else null);
+            if (handler) |h| {
+                try p.scanAs(obj, view, h, false, null);
+            } else {
+                try p.scanAs(obj, view, t, true, if (t == .html) raw else null);
+            }
+        } else {
+            try p.scanAs(obj, view, t, true, raw);
         }
-        return p.scanAs(obj, view, t, true, raw);
+        // Whole-file hashes report after the object's raw body pass and container members
+        // (P6.26, #113).
+        if (hash_hit) |sig| {
+            return p.found(.{ .kind = .file_hash, .sig = sig, .start = 0, .end = view.len, .type = t, .bytes = view });
+        }
     }
 
     /// Match `view` as an object of type `t`, then its children. `rescan` allows one
@@ -1973,8 +1986,8 @@ test "an IGNORED type is not scanned, not even its hash; the same bytes behind a
     try testing.expect(try sameVerdict(scanner, &engine, p, control, "b.mp3"));
     try testing.expectEqual(result_mod.Verdict.clean, p.scanSource(.{ .memory = ignored }, "a.mp3").verdict);
     const r = p.scanSource(.{ .memory = control }, "b.mp3");
-    try testing.expectEqualStrings("Diff.Scan.Ignored.Control", r.nameText());
-    try testing.expectEqual(result_mod.Kind.file_hash, r.kind);
+    try testing.expectEqualStrings("Diff.Scan.Ignored.Raw", r.nameText());
+    try testing.expectEqual(result_mod.Kind.body, r.kind);
 }
 
 test "a HandlerType signature re-scans the object as its type, once" {
@@ -3053,10 +3066,10 @@ test "the fused loop gives the seal-time result byte for byte, at any feed block
             .{ 14, "Test.Fused.Body", .body, .raw, 2 * sb - 1 },
             .{ 20, "Test.Fused.Ldb", .logical, .raw, null },
             .{ 22, "Test.Fused.Pcre", .logical, .raw, null },
-            .{ 23, builtin_rules.eicar_name, .file_hash, .raw, 0 },
+            .{ 23, "Test.Fused.Eicar", .body, .raw, 0 },
             .{ 24, "Test.Fused.Text", .body, .text_norm, null },
             .{ 26, "Test.Fused.Html", .body, .html_nocomment, null },
-            .{ 27, builtin_rules.eicar_name, .file_hash, .raw, 0 },
+            .{ 27, "Test.Fused.Eicar", .body, .raw, 0 },
         }) |want| {
             const r = fused.scanSource(.{ .memory = mix[want[0]].bytes }, mix[want[0]].name);
             testing.expectEqualStrings(want[1], r.nameText()) catch |err| {
@@ -3069,7 +3082,8 @@ test "the fused loop gives the seal-time result byte for byte, at any feed block
         }
         try testing.expect(fused.scanSource(.{ .memory = mix[21].bytes }, "ldb-half.bin").verdict == .clean);
         const r = fused.scanSource(.{ .memory = hashed }, "hashed.bin");
-        try testing.expectEqualStrings("Test.Fused.Hash", r.nameText());
+        try testing.expectEqualStrings("Test.Fused.Body", r.nameText());
+        try testing.expectEqual(result_mod.Kind.body, r.kind);
     }
     try testing.expect(compared > 3 * 150);
     try testing.expect(found > 40);
@@ -3151,7 +3165,7 @@ test "the matcher runs for one object at a time, never while children are walked
     try testing.expect(!p.busy);
 }
 
-test "a file hash decides an object a body signature matched first, and the dropped pass raises nothing" {
+test "body reports before file hash, and an allowlisted object drops its unfinished pass with no events" {
     const gpa = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -3159,9 +3173,8 @@ test "a file hash decides an object a body signature matched first, and the drop
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    // The body signature's match is in the first sub-block, so the fused loop has it before
-    // the hash is known. Without it, a PCRE subsig that runs out of regex steps ends the body
-    // pass limited, were it finished: `pcre` is hashed too, and its pass is dropped unfinished.
+    // Under libclamav's reporting order (P6.26, #113), raw body reports before whole-file hash;
+    // an allowlisted file drops its unfinished fused body pass before `finish` notes any limits.
     const data = try filler(a, 3 * bodyscan.sub_block + 17, 11, &.{ .{ 100, fused_body }, .{ 200, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } });
     const pcre = try filler(a, 2 * bodyscan.sub_block + 5, 12, &.{.{ 200, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }});
     var md5: [16]u8 = undefined;
@@ -3169,9 +3182,10 @@ test "a file hash decides an object a body signature matched first, and the drop
     var md5_pcre: [16]u8 = undefined;
     std.crypto.hash.Md5.hash(pcre, &md5_pcre, .{});
     const hdb = try std.fmt.allocPrint(a, "{s}:{d}:Test.Fused.Hash\n{s}:{d}:Test.Fused.HashPcre\n", .{ std.fmt.bytesToHex(md5, .lower), data.len, std.fmt.bytesToHex(md5_pcre, .lower), pcre.len });
+    const fp = try std.fmt.allocPrint(a, "{s}:{d}:Allow.Pcre\n", .{ std.fmt.bytesToHex(md5_pcre, .lower), pcre.len });
     const ndb = try std.fmt.allocPrint(a, "Test.Fused.Body:0:*:{x}\n", .{fused_body});
     const ldb = "Test.Pcre;Engine:81-255,Target:0;0&1;6161;0/[ab]*[ab]*[ab]*c/\n";
-    var engine = try testEngine(tmp.dir, "hb.zavdb", false, &.{ .{ "t.hdb", hdb }, .{ "t.ndb", ndb }, .{ "t.ldb", ldb } });
+    var engine = try testEngine(tmp.dir, "hb.zavdb", false, &.{ .{ "t.hdb", hdb }, .{ "t.fp", fp }, .{ "t.ndb", ndb }, .{ "t.ldb", ldb } });
     defer engine.close(gpa);
     const fused = try Pipeline.init(gpa, io, &engine);
     defer fused.deinit();
@@ -3183,21 +3197,18 @@ test "a file hash decides an object a body signature matched first, and the drop
         q.regex.?.setStepBudget(1);
     }
     const r = fused.scanSource(.{ .memory = data }, "h.bin");
-    try testing.expectEqual(result_mod.Kind.file_hash, r.kind);
-    try testing.expectEqualStrings("Test.Fused.Hash", r.nameText());
+    try testing.expectEqual(result_mod.Kind.body, r.kind);
+    try testing.expectEqualStrings("Test.Fused.Body", r.nameText());
+    try testing.expectEqual(@as(u64, 100), r.offset);
     try testing.expectEqual(@as(u32, 0), r.events);
     try testing.expect(try sameResults(fused, seal, data, "h.bin", &.{ container.block_len, 1000, std.math.maxInt(usize) }));
     const hp = fused.scanSource(.{ .memory = pcre }, "p.bin");
-    try testing.expectEqualStrings("Test.Fused.HashPcre", hp.nameText());
+    try testing.expectEqual(result_mod.Verdict.clean, hp.verdict);
     try testing.expectEqual(@as(u32, 0), hp.events);
     try testing.expect(try sameResults(fused, seal, pcre, "p.bin", &.{ container.block_len, 1000 }));
-    // Without the hash the body signature decides; a byte changed and neither does.
+    // Without the body match or allowlist, the PCRE limit decides.
     var other = try a.dupe(u8, data);
     other[other.len - 1] ^= 1;
-    const body = fused.scanSource(.{ .memory = other }, "h.bin");
-    try testing.expectEqualStrings("Test.Fused.Body", body.nameText());
-    try testing.expectEqual(@as(u64, 100), body.offset);
-    try testing.expect(try sameResults(fused, seal, other, "h.bin", &.{ container.block_len, 1000 }));
     @memset(other[100..][0..fused_body.len], 'q');
     const limited_r = fused.scanSource(.{ .memory = other }, "h.bin");
     try testing.expectEqual(result_mod.Verdict.limited, limited_r.verdict);
@@ -3312,6 +3323,12 @@ test "an HTML page or a GIF decided before its forms are used raises nothing the
     const ftm_lines = "0:0:474946:GIF:CL_TYPE_ANY:CL_TYPE_GIF\n1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML\n";
     var engine = try testEngine(tmp.dir, "dec.zavdb", false, &.{ .{ "t.hdb", hdb }, .{ "t.ndb", ndb }, .{ "t.ftm", ftm_lines } });
     defer engine.close(gpa);
+    // ASCII text matched raw in its first sub-block, re-typed to HTML past byte 1024.
+    const late_html_tail = "<html><body>" ++ rep('w', 200) ++ "</body></html>";
+    const late_html = try a.alloc(u8, 2000 + late_html_tail.len);
+    @memset(late_html, 'a');
+    @memcpy(late_html[100..][0..fused_body.len], fused_body);
+    @memcpy(late_html[2000..], late_html_tail);
     // A GIF matched raw in its first sub-block, with HTML past it.
     const gif_html = "<html><body>" ++ rep('w', 200) ++ "</body></html>";
     const gif = try a.alloc(u8, 70_000 + gif_html.len);
@@ -3332,10 +3349,15 @@ test "an HTML page or a GIF decided before its forms are used raises nothing the
     }
     const feeds = [_]usize{ container.block_len, 1000, std.math.maxInt(usize) };
     fused.feed_block = container.block_len;
-    const hashed = fused.scanSource(.{ .memory = page }, "p.html");
-    try testing.expectEqualStrings("Test.Probe.Hash", hashed.nameText());
-    try testing.expectEqual(@as(u32, 0), hashed.events);
+    // An HTML page typed from its head is never matched against whole-file hashes (P6.26, #113).
+    const html_head = fused.scanSource(.{ .memory = page }, "p.html");
+    try testing.expectEqual(result_mod.Verdict.clean, html_head.verdict);
     try testing.expect(try sameResults(fused, seal, page, "p.html", &feeds));
+    // Re-typed ASCII->HTML decided by raw pass raises no HTML form events.
+    const late_raw = fused.scanSource(.{ .memory = late_html }, "late.txt");
+    try testing.expectEqualStrings("Test.Fused.Body", late_raw.nameText());
+    try testing.expectEqual(@as(u32, 0), late_raw.events);
+    try testing.expect(try sameResults(fused, seal, late_html, "late.txt", &feeds));
     const raw = fused.scanSource(.{ .memory = gif }, "x.gif");
     try testing.expectEqualStrings("Test.Fused.Body", raw.nameText());
     try testing.expectEqual(@as(u32, 0), raw.events);
@@ -3734,9 +3756,10 @@ test "a root that cannot be mapped safely nor read into scratch has only its has
     defer p.deinit();
     p.limits = .{ .max_scan_time_ms = 0 };
     p.seams.unguarded = true;
-    // Read into scratch instead: scanned whole, the hash slot first.
+    // Read into scratch instead: scanned whole, raw body before whole-file hash (P6.26, #113).
     const read = try scanWritten(p, tmp.dir, "a.bin", data);
-    try testing.expectEqual(result_mod.Kind.file_hash, read.kind);
+    try testing.expectEqual(result_mod.Kind.body, read.kind);
+    try testing.expectEqualStrings("Test.Unmapped.Body", read.nameText());
     try testing.expectEqual(@as(u32, 0), read.events);
     // No room either: the hash alone decides it, and the budget is noted.
     p.seams.no_room = true;

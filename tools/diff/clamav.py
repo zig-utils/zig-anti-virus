@@ -51,12 +51,12 @@ class Clamscan:
             return False, (r.stderr.decode("utf-8", "replace").strip().splitlines() or [""])[0]
         return True, ""
 
-    def scan(self, dbs, files):
-        """{file: set(names)} with clamscan --allmatch over `dbs`."""
+    def scan(self, dbs, files, allmatch=True):
+        """{file: set(names)} with clamscan over `dbs`."""
         out = {f: set() for f in files}
         if not dbs:
             return out
-        cmd = list(self.base)
+        cmd = [a for a in self.base if allmatch or a != "--allmatch"]
         for d in dbs:
             cmd += ["-d", d]
         r = run(cmd + files)
@@ -75,11 +75,15 @@ class Clamscan:
 
 
 def read_manifest(path):
-    sigs, samples = [], []
+    sigs, samples, dbs, first = [], [], [], False
     with open(path) as f:
         for line in f:
             parts = line.rstrip("\n").split(" ", 5)
-            if parts[0] == "sig":
+            if parts[0] == "mode" and len(parts) > 1 and parts[1] == "first":
+                first = True
+            elif parts[0] == "db" and len(parts) > 1:
+                dbs.append(parts[1])
+            elif parts[0] == "sig":
                 # sig N FILE LINE loads|rejects NAME
                 ext = parts[2].rsplit(".", 1)[-1]
                 sigs.append({"n": int(parts[1]), "file": parts[2], "line": int(parts[3]), "loads": parts[4] == "loads",
@@ -89,7 +93,7 @@ def read_manifest(path):
                 rest = line.rstrip("\n").split(" ", 4)
                 want = rest[4].split() if len(rest) > 4 else []
                 samples.append({"n": int(rest[1]), "file": rest[2], "line": int(rest[3]), "want": sorted(set(w for w in want if w != "OK"))})
-    return sigs, samples
+    return sigs, samples, dbs, first
 
 
 def fmt(names):
@@ -142,7 +146,7 @@ def main():
         index = [line.rstrip("\n").split("\t") for line in f if line.strip()]
     for case, case_file in index:
         d = os.path.join(args.work, case)
-        sigs, samples = read_manifest(os.path.join(d, "manifest"))
+        sigs, samples, dbs, first = read_manifest(os.path.join(d, "manifest"))
         sig_edits, sample_edits = edits.setdefault(case_file, ({}, {}))
         loaded, context = [], []
         for s in sigs:
@@ -156,13 +160,18 @@ def main():
             if ok:
                 (context if s["context"] else loaded).append(os.path.join(d, s["file"]))
         files = [os.path.join(d, "s%d" % s["n"]) for s in samples]
-        # One clamscan per signature, as zav-diff compiles one database per signature: patterns
-        # sharing a matcher can change each other's results inside libclamav, and the suite is
-        # about each signature's own semantics.
         got = {}
-        for db in loaded:
-            for path, names in clam.scan([db] + context, files).items():
+        if first:
+            all_dbs = [os.path.join(d, f) for f in dbs]
+            for path, names in clam.scan(all_dbs, files, allmatch=False).items():
                 got.setdefault(path, set()).update(names)
+        else:
+            # One clamscan per signature, as zav-diff compiles one database per signature: patterns
+            # sharing a matcher can change each other's results inside libclamav, and the suite is
+            # about each signature's own semantics.
+            for db in loaded:
+                for path, names in clam.scan([db] + context, files).items():
+                    got.setdefault(path, set()).update(names)
         for s, path in zip(samples, files):
             checks += 1
             have = sorted(got.get(path, set()))
