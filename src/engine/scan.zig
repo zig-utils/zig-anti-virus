@@ -42,10 +42,11 @@
 //!   hit (a logical verdict can rest on any subsig, or on one being absent), and anything found
 //!   in a form, decoded child or other object made from a view that was hit, where the bytes
 //!   cannot be traced back. A body match wholly before the first zero page stands.
-//! - A scan cache (engine/scan_cache.zig) is asked about a root file after the caller's stat
-//!   and before its first byte is read; a hit is clean and `cached`, with nothing read. Only a
-//!   clean result with no event, not environmental, of a file whose closing stat matches its
-//!   opening one in size, modification time and change time, is inserted.
+//! - A scan cache (engine/scan_cache.zig) is asked about a root file after its descriptor's
+//!   own stat and before its first byte is read; a hit is clean and `cached`, with nothing read.
+//!   On a miss the cache may refuse, still before the read, to take this scan's result. Only an
+//!   admitted clean result with no event, not environmental, of a file whose closing stat
+//!   matches its opening one in size, modification time and change time, is inserted.
 //!
 //! `init` is the only call that allocates: the worker's 64 MiB scratch reservation, with a
 //! fixed region below every scan for the bodyscan scratch, the logical state, the regex
@@ -515,6 +516,11 @@ const Seams = if (builtin.is_test) struct {
     no_room: bool = false,
     /// The root's closing stat fails.
     stat_fails: bool = false,
+    /// Make cache queries on macOS and Windows too (`scan_cache.queryAnywhere`), where only
+    /// Linux makes them otherwise (P6.04 decision D1).
+    platform: bool = false,
+    /// Stats of a root file the pipeline made: its opening stat or query, and its closing stat.
+    stats: u32 = 0,
 } else struct {};
 
 /// An extracted script fed as a derived stream (an OLE2 VBA module), collected while it is fed
@@ -611,6 +617,9 @@ pub const Pipeline = struct {
     /// time: what the scan cache needs to insert a result. The change time is not compared for
     /// `file_changed`, which stays as it was without a cache.
     root_unchanged: bool = false,
+    /// The scan cache admitted the root on its miss (`scan_cache.Cache.admit`), or has no
+    /// admission rule.
+    root_admitted: bool = false,
     /// The root's mapping while it is mapped, as addresses.
     root_map: ?struct { lo: usize, hi: usize } = null,
     /// Where in the root's file the detection's bytes are, when they are in its mapping.
@@ -696,28 +705,92 @@ pub const Pipeline = struct {
         return p.scanFileCached(file, stat, name, null);
     }
 
-    /// `scanFile` through a scan cache. The cache is asked once `stat`, the caller's, is
-    /// known and before the file is read: a hit is a clean result with `flags.cached` and
-    /// nothing read, mapped or fed. A clean result is inserted when nothing kept it from being
-    /// one (`scan_cache.insertable`). A file whose device cannot be found is scanned as if
-    /// there were no cache. Null is `scanFile`, the same result byte for byte.
+    /// `scanFile` through a scan cache. The cache is asked about the file once its descriptor's
+    /// own stat (`scan_cache.queryOf`) is known and before the file is read: a hit is a clean
+    /// result with `flags.cached` and nothing read, mapped or fed. On a miss it is asked, still
+    /// before the read, whether this scan may be inserted (`Cache.admit`); a clean result is
+    /// inserted when it was and nothing kept it from being one (`scan_cache.insertable`). A
+    /// file with no query, or whose descriptor's stat is not the version `stat` names (another
+    /// inode, size, modification or change time: a name replaced between the caller's stat and
+    /// its open), is scanned as if there were no cache. Null is `scanFile`, the same result
+    /// byte for byte.
     pub fn scanFileCached(p: *Pipeline, file: Io.File, stat: Io.File.Stat, name: []const u8, cache: ?scan_cache.Cache) Result {
+        const q: ?scan_cache.Query = blk: {
+            if (cache == null) break :blk null;
+            const qd = p.cacheQuery(file) catch break :blk null;
+            break :blk if (scan_cache.sameVersion(qd.stat, stat)) qd.q else null;
+        };
+        return p.scanQueried(file, stat, q, name, cache);
+    }
+
+    /// `scanFileCached` with the opening stat and the cache's query from one stat of the
+    /// descriptor, where the caller has no stat of its own.
+    pub fn scanFileStat(p: *Pipeline, file: Io.File, name: []const u8, cache: ?scan_cache.Cache) Io.File.StatError!Result {
+        if (cache == null) return p.scanQueried(file, try p.openingStat(file), null, name, null);
+        const qd = try p.cacheQuery(file);
+        return p.scanQueried(file, qd.stat, qd.q, name, cache);
+    }
+
+    /// `scanFileCached` with `q`, the query of `file`'s descriptor at `stat` (or null for no
+    /// query), already made: the cache is asked about it, and on a miss the file is scanned as
+    /// `scanMissed` scans it.
+    pub fn scanQueried(p: *Pipeline, file: Io.File, stat: Io.File.Stat, q: ?scan_cache.Query, name: []const u8, cache: ?scan_cache.Cache) Result {
         p.beginRoot();
-        const key: ?scan_cache.CacheKey = if (cache != null) p.cacheKey(file, stat) else null;
-        if (cache) |c| if (key) |*k| if (c.probe(c.ctx, k)) return .{ .flags = .{ .cached = true } };
+        if (cache) |c| if (q) |*x| if (c.probe(c.ctx, x)) return .{ .flags = .{ .cached = true } };
+        return p.scanUnprobed(file, stat, q, null, name, cache);
+    }
+
+    /// `scanQueried` for a caller that asked the cache about `q` itself and was told it missed
+    /// (`cache.ScanCache.scanFileWithDelta`): the cache is not asked again. `admitted` is the
+    /// cache's answer to `admit` for this miss when the caller asked it, before its own first
+    /// read of the file; null asks it here. The file is read, and a clean result is inserted
+    /// under `q` as `scanFileCached` inserts it.
+    pub fn scanMissed(p: *Pipeline, file: Io.File, stat: Io.File.Stat, q: ?scan_cache.Query, admitted: ?bool, name: []const u8, cache: ?scan_cache.Cache) Result {
+        p.beginRoot();
+        return p.scanUnprobed(file, stat, q, admitted, name, cache);
+    }
+
+    fn scanUnprobed(p: *Pipeline, file: Io.File, stat: Io.File.Stat, q: ?scan_cache.Query, admitted: ?bool, name: []const u8, cache: ?scan_cache.Cache) Result {
+        if (cache) |c| if (q) |*x| {
+            p.root_admitted = admitted orelse if (c.admit) |admit| admit(c.ctx, file, x) else true;
+        };
         p.root_file = file;
         p.root_stat = stat;
         p.walker.scan(.{ .file = .{ .file = file, .len = stat.size } }, name) catch {};
         const r = p.endRoot(name);
-        if (cache) |c| if (key) |*k| if (scan_cache.insertable(&r, p.root_unchanged)) c.insert(c.ctx, k);
+        if (cache) |c| if (q) |*x| if (p.root_admitted and scan_cache.insertable(&r, p.root_unchanged)) c.insert(c.ctx, x);
         return r;
     }
 
-    /// The scan-cache key of `file` under this pipeline's database and options.
-    pub fn cacheKey(p: *const Pipeline, file: Io.File, stat: Io.File.Stat) ?scan_cache.CacheKey {
-        const e = p.engine;
-        const opts = scan_cache.options(p.limits, e.body.detect_pua, e.hashes.detect_pua, layerscan.max_depth);
-        return scan_cache.key(file, stat, e.database.header().db_version, opts);
+    /// The root's descriptor's stat and its scan-cache query under this pipeline's database
+    /// and options: one system call.
+    pub fn cacheQuery(p: *Pipeline, file: Io.File) Io.File.StatError!scan_cache.Queried {
+        const opts = p.cacheOptions(p.engine);
+        const id = p.engine.database.identity();
+        if (builtin.is_test) {
+            p.seams.stats += 1;
+            if (p.seams.platform) return scan_cache.queryAnywhere(p.io, file, id, opts);
+        }
+        return scan_cache.queryOf(p.io, file, id, opts);
+    }
+
+    /// The scan-cache options (`scan_cache.options`) of a scan by this pipeline under `engine`:
+    /// its limits and the engine's PUA reporting.
+    pub fn cacheOptions(p: *const Pipeline, engine: *const Engine) u64 {
+        return scan_cache.options(p.limits, engine.body.detect_pua, engine.hashes.detect_pua, layerscan.max_depth);
+    }
+
+    /// The scan-cache key of `file`'s descriptor under this pipeline's database and options,
+    /// when the file has one and the descriptor is the version `stat` names (`sameVersion`).
+    pub fn cacheKey(p: *Pipeline, file: Io.File, stat: Io.File.Stat) ?scan_cache.CacheKey {
+        const qd = p.cacheQuery(file) catch return null;
+        if (!scan_cache.sameVersion(qd.stat, stat)) return null;
+        return if (qd.q) |q| q.key else null;
+    }
+
+    fn openingStat(p: *Pipeline, file: Io.File) Io.File.StatError!Io.File.Stat {
+        if (builtin.is_test) p.seams.stats += 1;
+        return file.stat(p.io);
     }
 
     fn beginRoot(p: *Pipeline) void {
@@ -734,6 +807,7 @@ pub const Pipeline = struct {
         p.result = .{};
         p.root_file = null;
         p.root_unchanged = false;
+        p.root_admitted = false;
         p.root_map = null;
         p.root_span = null;
         const e = p.engine;
@@ -1184,7 +1258,8 @@ pub const Pipeline = struct {
         return rt_vm.mapGuarded(handle, len);
     }
 
-    fn statAgain(p: *const Pipeline, file: Io.File) Io.File.StatError!Io.File.Stat {
+    fn statAgain(p: *Pipeline, file: Io.File) Io.File.StatError!Io.File.Stat {
+        if (builtin.is_test) p.seams.stats += 1;
         if (builtin.is_test and p.seams.stat_fails) return error.Unexpected;
         return file.stat(p.io);
     }

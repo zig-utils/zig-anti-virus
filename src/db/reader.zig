@@ -66,6 +66,19 @@ pub const Database = struct {
         return null;
     }
 
+    /// What names this database's contents for a scan cache (`scan_cache.CacheKey.db_id`):
+    /// XxHash3 with seed 0 over `db_version` and `section_table_xxh3`, each 8 bytes little
+    /// endian. `db_version` alone is whatever the compiling caller chose (`zav compile` draws a
+    /// random one, library callers and tests often pass 1), so two databases can share it;
+    /// the section table's hash covers every section's hash and bounds, and `open` checks it.
+    pub fn identity(db: Database) u64 {
+        const h = db.header();
+        var b: [16]u8 = undefined;
+        std.mem.writeInt(u64, b[0..8], h.db_version, .little);
+        std.mem.writeInt(u64, b[8..16], h.section_table_xxh3, .little);
+        return std.hash.XxHash3.hash(0, &b);
+    }
+
     pub fn close(db: Database) void {
         vm.unmapFile(db.mapping);
     }
@@ -138,6 +151,29 @@ pub fn open(io: Io, dir: Io.Dir, sub_path: []const u8, options: OpenOptions) !Da
         _ = vm.lockRegion(mapping);
     }
     return db_val;
+}
+
+test "identity: db_version and the section table's hash, each moving it; nothing else does" {
+    var bytes: [format.header_size]u8 align(std.heap.page_size_min) = @splat(0);
+    const h: *format.Header = @ptrCast(&bytes);
+    h.* = .{ .db_version = 1, .section_table_xxh3 = 0x5eed_7ab1e };
+    const db: Database = .{ .mapping = &bytes };
+    const base = db.identity();
+    // Pinned: a scan-cache entry is keyed by it, so a change to the formula is a deliberate one
+    // that leaves every entry a cache holds behind.
+    try std.testing.expectEqual(@as(u64, 0x377e_b5be_9268_9fc9), base);
+    h.build_unix_time +%= 1;
+    h.total_size +%= 1;
+    h.blake3_root[0] ^= 1;
+    try std.testing.expectEqual(base, db.identity());
+    // Two databases with one `db_version` stay apart.
+    h.section_table_xxh3 +%= 1;
+    const other_table = db.identity();
+    try std.testing.expect(other_table != base);
+    h.section_table_xxh3 -%= 1;
+    h.db_version = 2;
+    try std.testing.expect(db.identity() != base);
+    try std.testing.expect(db.identity() != other_table);
 }
 
 /// Identity of a file version for the sidecar: a changed file never matches an old record.

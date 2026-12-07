@@ -54,6 +54,9 @@ pub const Cache = struct {
         c.engine_cache = sc;
     }
 
+    /// The engine-cache key of a host check of `st`: no birth time and no database (`db_id`
+    /// 0), the check named by `options`. Host entries stay apart from malware ones by their flag
+    /// bits and by `options`.
     pub fn hostCacheKey(st: sys.Stat, check_tag: u64) scan_cache.CacheKey {
         return .{
             .dev = st.dev,
@@ -61,7 +64,8 @@ pub const Cache = struct {
             .size = st.size,
             .mtime_ns = clampNs(st.mtime_ns),
             .ctime_ns = clampNs(st.ctime_ns),
-            .db_version = 0,
+            .btime_ns = 0,
+            .db_id = 0,
             .options = check_tag,
         };
     }

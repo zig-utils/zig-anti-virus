@@ -451,16 +451,21 @@ pub fn main(init: std.process.Init) !void {
     var cache_mid: MemSample = .{};
     const total_inserts: usize = 500_000;
     for (0..total_inserts) |k| {
-        const key: zav.engine.scan_cache.CacheKey = .{
-            .dev = 1,
-            .ino = k + 1,
-            .size = 4096,
-            .mtime_ns = 1_700_000_000_000_000_000,
-            .ctime_ns = 1_700_000_000_000_000_000,
-            .db_version = 1,
-            .options = 42,
+        const q: zav.engine.scan_cache.Query = .{
+            .key = .{
+                .dev = 1,
+                .ino = k + 1,
+                .size = 4096,
+                .mtime_ns = 1_700_000_000_000_000_000,
+                .ctime_ns = 1_700_000_000_000_000_000,
+                .btime_ns = 0,
+                .db_id = 1,
+                .options = 42,
+            },
+            .mount = 0,
+            .mount_unique = false,
         };
-        iface.insert(iface.ctx, &key);
+        iface.insert(iface.ctx, &q);
         if (k == total_inserts / 2) cache_mid = samplePid(io, self_pid);
     }
     const cache_after = samplePid(io, self_pid);

@@ -51,7 +51,9 @@ fn buildRulesBuf(gpa: std.mem.Allocator, count: usize, extra_line: ?[]const u8) 
 }
 
 pub fn runFaultSuite(gpa: std.mem.Allocator, io: Io) !void {
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return;
+    // Only Linux makes scan-cache keys (P6.04 decision D1). A test build runs the suite on macOS
+    // too, through the pipeline's `platform` seam.
+    if (builtin.os.tag != .linux and !(builtin.is_test and builtin.os.tag == .macos)) return;
 
     const cwd = Io.Dir.cwd();
     var nonce: [8]u8 = undefined;
@@ -77,6 +79,7 @@ pub fn runFaultSuite(gpa: std.mem.Allocator, io: Io) !void {
     defer engine.close(gpa);
     const pipe = try scan_mod.Pipeline.init(gpa, io, &engine);
     defer pipe.deinit();
+    if (builtin.is_test and builtin.os.tag != .linux) pipe.seams.platform = true;
 
     var clock: ClockCtx = .{ .now_ns = 1_700_000_000 * std.time.ns_per_s };
     var sc = try cache_mod.ScanCache.open(io, dir, "fault.zavc", .{
@@ -147,7 +150,8 @@ pub fn runFaultSuite(gpa: std.mem.Allocator, io: Io) !void {
         .size = 4096,
         .mtime_ns = 1_700_000_100 * std.time.ns_per_s,
         .ctime_ns = 1_700_000_100 * std.time.ns_per_s,
-        .db_version = 100,
+        .btime_ns = 0,
+        .db_id = engine.database.identity(),
         .options = 1,
     };
     clock.now_ns = 1_700_000_050 * std.time.ns_per_s; // 50s behind mtime (backward NTP step)
@@ -192,6 +196,11 @@ pub fn main(init: std.process.Init) !void {
     var out_buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writer(io, &out_buf);
     const out = &stdout.interface;
+    if (builtin.os.tag != .linux) {
+        try out.writeAll("E10 needs Linux: only Linux makes scan-cache keys (P6.04 decision D1)\n");
+        try out.flush();
+        return;
+    }
 
     // 1. Run all fault-injection checks first (hard fail on any stale CLEAN).
     try runFaultSuite(gpa, io);
@@ -320,7 +329,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Delta rescan v1 -> v2.
     const steps = [_]cache_mod.DeltaStep{
-        .{ .from_version = 1, .to_version = 2, .engine = &eng_d12 },
+        .{ .from_id = eng_v1.database.identity(), .to_id = eng_v2.database.identity(), .engine = &eng_d12 },
     };
     var chain: cache_mod.DeltaChain = .{ .steps = &steps };
     const t_delta0 = Io.Clock.awake.now(io).nanoseconds;
