@@ -40,6 +40,10 @@ pub const OpenOptions = struct {
     trusted_keys: []const TrustedKey = &.{},
     /// Accept a database with no signature (local development only).
     allow_unsigned: bool = false,
+    /// On Linux, advise transparent huge pages (`MADV_HUGEPAGE`) for 2 MiB-aligned hot sections.
+    advise_huge_pages: bool = true,
+    /// Opt-in `mlock` of the hot prefilter/hash region under memory pressure (off by default).
+    lock_hot_region: bool = false,
 };
 
 pub const Database = struct {
@@ -126,7 +130,14 @@ pub fn open(io: Io, dir: Io.Dir, sub_path: []const u8, options: OpenOptions) !Da
     const mapping = try vm.mapFile(file.handle, std.math.cast(usize, st.size) orelse return error.TooLarge);
     errdefer vm.unmapFile(mapping);
     try validate(mapping, options);
-    return .{ .mapping = mapping };
+    const db_val: Database = .{ .mapping = mapping };
+    if (options.advise_huge_pages) {
+        _ = vm.adviseHugePages(mapping);
+    }
+    if (options.lock_hot_region) {
+        _ = vm.lockRegion(mapping);
+    }
+    return db_val;
 }
 
 /// Identity of a file version for the sidecar: a changed file never matches an old record.

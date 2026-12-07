@@ -408,9 +408,9 @@ Database pages are clean and reclaimable, so RSS and PSS are reported but never 
 - Nominal mixed load: about 30-45 MB.
 - The big-window budget is reported separately as peak.
 
-**Huge pages:** the 2 MiB alignment makes file-backed huge pages possible; E12 decides whether they help. Scratch arenas never use them.
+**Huge pages (E12):** `db/reader.zig` advises Linux file-backed transparent huge pages (`MADV_HUGEPAGE` via `vm.adviseHugePages`) on 2 MiB-aligned spans of the read-only `.zavdb` mapping (zero private-dirty cost, silent no-op where unsupported). Optional `mlock` (`OpenOptions.lock_hot_region`) stays off by default for memory-pressure deployments. Scratch arenas never use huge pages.
 
-**Cache lines:** layouts are padded to 128 bytes where false sharing matters, to cover Apple's 128-byte lines.
+**Cache lines (E12):** mutable per-worker synchronization slots (such as `epoch.Slot`) stay padded to 128 bytes to prevent false sharing on Apple silicon. Read-only bucket/Bloom layouts stay at 64 bytes: E12 measured 128-byte buckets at -0.73% (32 MiB) and -1.04% (64 MiB) on Apple silicon, below the +5% adoption bar (`docs/experiments/E12-hugepages.md`).
 
 ## 9. Interfaces
 

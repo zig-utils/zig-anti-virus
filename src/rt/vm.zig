@@ -240,6 +240,43 @@ pub fn discard(range: Region) void {
     posix.madvise(range.ptr, range.len, posix.MADV.DONTNEED) catch {};
 }
 
+pub const huge_page_size: usize = 2 * 1024 * 1024;
+
+/// Advise Linux to back any 2 MiB-aligned interior span of a read-only mapping with transparent
+/// huge pages (`MADV_HUGEPAGE`). File-backed THP stays shared/clean and adds zero private-dirty
+/// memory. Returns true when the advisory call succeeded on at least one 2 MiB span.
+pub fn adviseHugePages(bytes: []const u8) bool {
+    if (builtin.os.tag != .linux) return false;
+    const start = @intFromPtr(bytes.ptr);
+    const end = start + bytes.len;
+    const aligned_start = std.mem.alignForward(usize, start, huge_page_size);
+    const aligned_end = std.mem.alignBackward(usize, end, huge_page_size);
+    if (aligned_end <= aligned_start) return false;
+    const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(aligned_start);
+    posix.madvise(ptr, aligned_end - aligned_start, posix.MADV.HUGEPAGE) catch return false;
+    return true;
+}
+
+/// Optional `mlock` for a read-only hot database region under memory pressure (opt-in so normal
+/// deployments stay inside default RLIMIT_MEMLOCK). Returns true on success.
+pub fn lockRegion(bytes: []const u8) bool {
+    if (is_windows or bytes.len == 0) return false;
+    const page = std.heap.pageSize();
+    const start = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
+    const end = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
+    if (end <= start) return false;
+    return std.c.mlock(@ptrFromInt(start), end - start) == 0;
+}
+
+pub fn unlockRegion(bytes: []const u8) void {
+    if (is_windows or bytes.len == 0) return;
+    const page = std.heap.pageSize();
+    const start = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
+    const end = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
+    if (end <= start) return;
+    _ = std.c.munlock(@ptrFromInt(start), end - start);
+}
+
 test "a file mapping sees the file's bytes" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

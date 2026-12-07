@@ -1,0 +1,24 @@
+{
+  "experiment": "E12",
+  "os": "macos",
+  "arch": "aarch64",
+  "probes_per_round": 8000000,
+  "table_32mib": {
+    "block64_mops": 36.33,
+    "block128_mops": 36.06,
+    "delta_pct": -0.73
+  },
+  "table_64mib": {
+    "block64_mops": 36.94,
+    "block128_mops": 36.56,
+    "delta_pct": -1.04
+  },
+  "adopt_128b_bucket": false,
+  "thp_madv_hugepage_applied": false,
+  "mlock_supported": true,
+  "chosen_settings": {
+    "bucket_layout": "64-byte",
+    "linux_madv_hugepage": "enabled_on_2mib_aligned_ro_mapping",
+    "hot_region_mlock": "opt_in_default_off"
+  }
+}

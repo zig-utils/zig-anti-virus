@@ -563,6 +563,26 @@ pub fn build(b: *std.Build) void {
         e6_step.dependOn(&b.addInstallArtifact(e6_exe, .{}).step);
         e6_step.dependOn(&run_e6.step);
     }
+
+    // E12: huge pages for the hot region and 128-byte vs 64-byte bucket layouts (P6.19, #77).
+    {
+        const e12_mod = b.createModule(.{
+            .root_source_file = b.path("bench/e12_layout.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zav", .module = zav }},
+        });
+        e12_mod.link_libc = true;
+        const e12_exe = b.addExecutable(.{
+            .name = "e12-layout",
+            .root_module = e12_mod,
+        });
+        const run_e12 = b.addRunArtifact(e12_exe);
+        run_e12.addPassthruArgs();
+        const e12_step = b.step("e12-layout", "Run E12 huge-page and 64B vs 128B bucket layout benchmark");
+        e12_step.dependOn(&b.addInstallArtifact(e12_exe, .{}).step);
+        e12_step.dependOn(&run_e12.step);
+    }
 }
 
 /// The engine module built ReleaseFast, for the benchmarks, whatever -Doptimize says.
