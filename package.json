@@ -1,6 +1,6 @@
 {
   "name": "@zig-utils/anti-virus",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Low-memory anti-malware engine, clamd-compatible daemon, and Bun FFI binding in Zig",
   "license": "MIT",
   "repository": {

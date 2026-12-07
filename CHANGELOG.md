@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.2 - 2026-12-07
+
+- fix(build): guard zig-bench behind -Dbench and bump zig-mime to v0.1.2 (613af99)
+- fix(simd,compile): drop variant TLS bloat, support Zig 0.17.1 HWCAP, and tolerate unverified CLD extras (4e61180)
+- feat(cache): harden persisted scan cache (P6.40): descriptor keys, engine identity, Linux-only gate, trusted file open, CAS seqlock, mount-class gate, and writer admission (30c1c71)
+- feat(rt,cli): add global detachable SIGBUS fault guard and zavd LocalSocketMode chmod (4d5b5e1)
+- fix(host): key host integrity cache from opened descriptor and record integrity only on digest match (e47ccad)
+- fix(compile): include PUA extensions in delta builder and reject unsound allowlist/ftm deltas (47d6e78)
+
 ## v0.5.1 - 2026-12-07
 
 - fix(zon): point zig-xml and zig-mime tarballs at registry.pantry.dev (f6b32d0)
