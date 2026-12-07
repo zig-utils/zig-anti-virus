@@ -1,0 +1,72 @@
+# Body (.ndb) and logical (.ldb) signature differentials for every target type beyond 0, PE (1),
+# mail (4) and ELF (6): OLE2 (2), HTML (3), graphics (5), text (7), Mach-O (9), PDF (10),
+# SWF (11) and Java (12) (P6.29, #116).
+
+case target-ole2
+ftm 0:0:d0cf11e0a1b11ae1:OLE2:CL_TYPE_ANY:CL_TYPE_MSOLE2
+ndb Diff.Target.Ole2.Ndb:2:*:57006f007200640044006f00630075006d0065006e007400
+ldb Diff.Target.Ole2.Ldb;Engine:51-255,Target:2;0&1;57006f0072006400;564241
+sample fixture(archive-macro.doc) => Diff.Target.Ole2.Ldb Diff.Target.Ole2.Ndb
+sample bin x"57006f007200640044006f00630075006d0065006e007400" "VBA" bin => OK
+
+case target-html
+ftm 1:*:3c68746d6c3e:HTML data:CL_TYPE_ANY:CL_TYPE_HTML
+ndb Diff.Target.Html.Ndb:3:*:7a617668746d6c70726f6265
+ldb Diff.Target.Html.Ldb;Engine:51-255,Target:3;0&1;7a617668746d6c70726f6265;616c657274283129
+sample "<html><body><!-- c -->ZAVHTMLPROBE<script>alert(1)</script></body></html>" => Diff.Target.Html.Ldb Diff.Target.Html.Ndb
+sample "<html><body>ZAVHTMLPROBE</body></html>" => Diff.Target.Html.Ndb
+sample "plain text zavhtmlprobe alert(1)" => OK
+
+case target-graphics
+ftm 0:0:474946:GIF:CL_TYPE_ANY:CL_TYPE_GIF
+ftm 0:0:89504e47:PNG:CL_TYPE_ANY:CL_TYPE_PNG
+ftm 0:0:ffd8ffe0:JPEG:CL_TYPE_ANY:CL_TYPE_JPEG
+ndb Diff.Target.Graphics.Ndb:5:*:5a41564746583031
+ldb Diff.Target.Graphics.Ldb;Engine:51-255,Target:5;0&1;5a41564746583031;5a41564746583032
+sample "GIF89a" 16*"\0" "ZAVGFX01" 8*"\0" "ZAVGFX02" 16*"\0" => Diff.Target.Graphics.Ldb Diff.Target.Graphics.Ndb
+sample x"89504e470d0a1a0a" 16*"\0" "ZAVGFX01" 8*"\0" "ZAVGFX02" 16*"\0" => Diff.Target.Graphics.Ldb Diff.Target.Graphics.Ndb
+sample x"ffd8ffe00010" 16*"\0" "ZAVGFX01" 16*"\0" => Diff.Target.Graphics.Ndb
+sample bin "ZAVGFX01" "ZAVGFX02" bin => OK
+
+case target-text
+ndb Diff.Target.Text.Ndb:7:*:7a617620746578742070726f6265
+ldb Diff.Target.Text.Ldb;Engine:51-255,Target:7;0&1;7a61762074657874;70726f6265
+sample "hello   ZAV\t\tTEXT\r\n  PROBE   world" => Diff.Target.Text.Ldb Diff.Target.Text.Ndb
+sample x"fffe" "Z\0A\0V\0 \0T\0E\0X\0T\0 \0P\0R\0O\0B\0E\0" => Diff.Target.Text.Ldb Diff.Target.Text.Ndb
+sample bin "zav text probe" bin => OK
+
+case target-macho
+ftm 0:0:cffaedfe:Mach-O 64 LE:CL_TYPE_ANY:CL_TYPE_MACHO
+ftm 0:0:cefaedfe:Mach-O 32 LE:CL_TYPE_ANY:CL_TYPE_MACHO
+ndb Diff.Target.Macho.Any:9:*:554889e531c05dc3
+ndb Diff.Target.Macho.Ep:9:EP+0:554889e531c05dc3
+ndb Diff.Target.Macho.Sec0:9:S0+0:554889e531c05dc3
+ldb Diff.Target.Macho.Ldb;Engine:51-255,Target:9,EntryPoint:768-768;0&1;EP+0:554889e5;S0+4:31c05dc3
+sample fixture(exe-i386-thread.macho, 31) => Diff.Target.Macho.Any Diff.Target.Macho.Ep Diff.Target.Macho.Ldb Diff.Target.Macho.Sec0
+sample fixture(exe-x86_64-main.macho, 31) => Diff.Target.Macho.Any Diff.Target.Macho.Sec0
+sample bin x"554889e531c05dc3" bin => OK
+
+case target-pdf
+ftm 0:0:255044462d:PDF:CL_TYPE_ANY:CL_TYPE_PDF
+ndb Diff.Target.Pdf.Ndb:10:*:2f4a617661536372697074
+ldb Diff.Target.Pdf.Ldb;Engine:51-255,Target:10;0&1;2f4f70656e416374696f6e;2f4a617661536372697074
+sample fixture(docs/js-embedded.pdf) => Diff.Target.Pdf.Ldb Diff.Target.Pdf.Ndb
+sample "%PDF-1.4\n/JavaScript test\n" => Diff.Target.Pdf.Ndb
+sample bin "/OpenAction /JavaScript" bin => OK
+
+case target-swf
+ftm 0:0:465753:SWF:CL_TYPE_ANY:CL_TYPE_SWF
+ftm 0:0:435753:SWF compressed:CL_TYPE_ANY:CL_TYPE_SWF
+ndb Diff.Target.Swf.Ndb:11:*:5a41565357463031
+ldb Diff.Target.Swf.Ldb;Engine:51-255,Target:11;0&1;5a41565357463031;5a41565357463032
+sample "FWS\x09" 16*"\0" "ZAVSWF01" 8*"\0" "ZAVSWF02" 16*"\0" => Diff.Target.Swf.Ldb Diff.Target.Swf.Ndb
+sample "CWS\x09" 16*"\0" "ZAVSWF01" 16*"\0" => Diff.Target.Swf.Ndb
+sample bin "ZAVSWF01" "ZAVSWF02" bin => OK
+
+case target-java
+ftm 0:0:cafebabe:Java class:CL_TYPE_ANY:CL_TYPE_JAVA
+ndb Diff.Target.Java.Ndb:12:*:5a41564a41564131
+ldb Diff.Target.Java.Ldb;Engine:51-255,Target:12;0&1;5a41564a41564131;5a41564a41564132
+sample x"cafebabe00000034" 16*"\0" "ZAVJAVA1" 8*"\0" "ZAVJAVA2" 16*"\0" => Diff.Target.Java.Ldb Diff.Target.Java.Ndb
+sample x"cafebabe00000034" 16*"\0" "ZAVJAVA1" 16*"\0" => Diff.Target.Java.Ndb
+sample bin "ZAVJAVA1" "ZAVJAVA2" bin => OK

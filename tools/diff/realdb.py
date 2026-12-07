@@ -421,9 +421,163 @@ def body_bytes(body):
 
 BIN = b"\xde\xad\xbe\xef\x00\x00\x00\x00"
 
+# Prefix and trailer per ClamAV target type so `realdb.py gate --targets` can build typed
+# samples for non-zero targets (P6.29, #116).
+TARGET_WRAPPERS = {
+    0: (BIN, BIN),
+    2: (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 504, BIN),
+    3: (b"<html><body>", b"</body></html>"),
+    5: (b"GIF89a\x00\x00", BIN),
+    7: (b"text ", b" end\n"),
+    9: (b"\xcf\xfa\xed\xfe\x07\x00\x00\x01", BIN),
+    10: (b"%PDF-1.4\n", b"\n%%EOF\n"),
+    11: (b"FWS\x09\x00\x00\x00\x00", BIN),
+    12: (b"\xca\xfe\xba\xbe\x00\x00\x00\x34", BIN),
+}
+
+
+def _parse_ldb_expr(expr):
+    """Parse a ClamAV logical expression into an AST of ('or', [...]), ('and', [...]),
+    or ('leaf', idx, want_present)."""
+    tokens = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        c = expr[i]
+        if c in " \t":
+            i += 1
+        elif c in "()|&":
+            tokens.append(c)
+            i += 1
+        elif c.isdigit():
+            j = i
+            while j < n and expr[j] not in "()|& \t":
+                j += 1
+            tokens.append(expr[i:j])
+            i = j
+        else:
+            i += 1
+    pos = [0]
+
+    def peek():
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def parse_or():
+        node = parse_and()
+        items = [node]
+        while peek() == "|":
+            pos[0] += 1
+            items.append(parse_and())
+        return ("or", items) if len(items) > 1 else node
+
+    def parse_and():
+        node = parse_atom()
+        items = [node]
+        while peek() == "&":
+            pos[0] += 1
+            items.append(parse_atom())
+        return ("and", items) if len(items) > 1 else node
+
+    def parse_atom():
+        tok = peek()
+        if tok == "(":
+            pos[0] += 1
+            node = parse_or()
+            if peek() == ")":
+                pos[0] += 1
+            # Consume optional group modifier like >2 or =1,2
+            while peek() and peek()[0] in "=<>":
+                pos[0] += 1
+            return node
+        if tok is None or tok in ")|&":
+            return ("and", [])
+        pos[0] += 1
+        # Leaf: DIGITS with optional =0 / <1 / ==0 negation or >N / =N count.
+        num = ""
+        k = 0
+        while k < len(tok) and tok[k].isdigit():
+            num += tok[k]
+            k += 1
+        rest = tok[k:]
+        if not num:
+            return ("and", [])
+        want = not (rest.startswith(("=0", "==0", "<1")))
+        return ("leaf", int(num), want)
+
+    return parse_or()
+
+
+def _pick_ldb_indices(expr, sub_map):
+    """Choose one satisfying set of subsig indices from `expr`, picking a single alternative
+    for each OR group so alternatives anchored at the same offset do not collide (P6.29, #116)."""
+    def collect(node):
+        kind = node[0]
+        if kind == "leaf":
+            _, idx, want = node
+            if not want or idx not in sub_map:
+                return [[]]
+            return [[idx]]
+        if kind == "or":
+            out = []
+            for child in node[1]:
+                out.extend(collect(child))
+                if len(out) >= 16:
+                    break
+            return out or [[]]
+        if kind == "and":
+            acc = [[]]
+            for child in node[1]:
+                rhs = collect(child)
+                nxt = []
+                for a in acc:
+                    for b in rhs:
+                        merged = list(a)
+                        for x in b:
+                            if x not in merged:
+                                merged.append(x)
+                        nxt.append(merged)
+                        if len(nxt) >= 16:
+                            break
+                    if len(nxt) >= 16:
+                        break
+                acc = nxt or acc
+            return acc
+        return [[]]
+
+    candidates = collect(_parse_ldb_expr(expr))
+    # Prefer the first candidate whose anchored offsets do not collide.
+    for cand in candidates:
+        seen_at = set()
+        clash = False
+        for idx in cand:
+            off, _ = sub_map[idx]
+            if off.isdigit():
+                at = int(off)
+                if at in seen_at:
+                    clash = True
+                    break
+                seen_at.add(at)
+        if not clash and cand:
+            return cand
+    return candidates[0] if candidates and candidates[0] else list(sub_map.keys())
+
+
+def _ldb_target(tdb):
+    for part in tdb.split(","):
+        part = part.strip()
+        if part.startswith("Target:"):
+            val = part[7:].strip()
+            if val.isdigit():
+                return int(val)
+    return None
+
 
 def gen_gate(args):
     os.makedirs(args.out, exist_ok=True)
+    if args.targets == "all":
+        want_targets = set(TARGET_WRAPPERS.keys())
+    else:
+        want_targets = {int(t.strip()) for t in args.targets.split(",") if t.strip().isdigit()}
     made = skipped = other = 0
     rng = random.Random(1)
     lines = list(db_lines(args.db, ("ndb", "ndu", "ldb", "ldu")))
@@ -432,32 +586,43 @@ def gen_gate(args):
     for name, line_no, line in lines:
         if name.endswith(("ndb", "ndu")):
             f = line.split(":")
-            if len(f) < 4 or f[1] != "0":
+            if len(f) < 4 or not f[1].isdigit():
+                other += 1
+                continue
+            target = int(f[1])
+            if target not in want_targets:
                 other += 1
                 continue
             subs = [(f[2], f[3])]
         else:
             f = ldb_fields(line)
-            if len(f) < 4 or ",Target:0" not in "," + f[1] and not f[1].startswith("Target:0"):
+            if len(f) < 4:
                 other += 1
                 continue
-            subs = []
-            for sub in f[3:]:
+            target = _ldb_target(f[1])
+            if target is None or target not in want_targets:
+                other += 1
+                continue
+            sub_map = {}
+            for idx, sub in enumerate(f[3:]):
                 if is_pcre(sub) or is_byte_compare(sub) or sub.startswith(("${", "fuzzy_img#")):
                     continue
                 body = sub.split("::")[0]
                 off = "*"
                 if ":" in body:
                     off, body = body.rsplit(":", 1)
-                subs.append((off, body))
+                sub_map[idx] = (off, body)
+            chosen = _pick_ldb_indices(f[2], sub_map)
+            subs = [sub_map[i] for i in chosen if i in sub_map]
         # Absolute bodies first, by offset, then the others in their order: a body listed after
         # one at a larger offset, or after a `*` one, still gets its place.
         subs = sorted(subs, key=lambda s: (0, int(s[0])) if s[0].isdigit() else (1, 0))
-        # The prefix keeps a sample binary, but a body at an absolute offset under its length
-        # (mostly file magics at 0) starts the sample instead.
-        low = any(off.isdigit() and int(off) < len(BIN) for off, _ in subs)
-        data = bytearray() if low else bytearray(BIN)
-        trailer = bytearray(BIN)
+        prefix, suffix = TARGET_WRAPPERS.get(target, (BIN, BIN))
+        # The prefix keeps a sample typed, but a body at an absolute offset under its length
+        # (mostly file magics at 0) starts the sample instead for target 0.
+        low = target == 0 and any(off.isdigit() and int(off) < len(prefix) for off, _ in subs)
+        data = bytearray() if low else bytearray(prefix)
+        trailer = bytearray(suffix)
         ok = True
         for off, body in subs:
             b = body_bytes(body)
@@ -487,7 +652,7 @@ def gen_gate(args):
         made += 1
         with open(os.path.join(args.out, "g%06d" % made), "wb") as fh:
             fh.write(bytes(data) + bytes(trailer))
-    print("realdb.py: %d gate samples, %d target-0 signatures skipped (offsets or bodies the generator does not build), %d signatures of other targets not in the gate" % (made, skipped, other))
+    print("realdb.py: %d gate samples (targets %s), %d signatures skipped (offsets or bodies the generator does not build), %d signatures of other targets not in the gate" % (made, sorted(want_targets), skipped, other))
 
 
 def main():
@@ -504,6 +669,7 @@ def main():
     g.add_argument("--db", action="append", required=True)
     g.add_argument("--out", required=True)
     g.add_argument("--limit", type=int, default=0)
+    g.add_argument("--targets", default="0", help="comma-separated target numbers or 'all' (0,2,3,5,7,9,10,11,12)")
     c = sub.add_parser("corpus")
     c.add_argument("--db", action="append", default=[])
     c.add_argument("--yara", action="append", default=[])

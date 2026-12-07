@@ -127,13 +127,23 @@ check (`zav-diff rejects`) lists only the three unsupported `.ldb` features (202
 ## Follow-ups
 
 Two reviews probed the scan model black-box beyond what the gate builds. The raw-file gate
-does not reach any of these, and each is now an issue:
-- **P6.25 (#112):** a re-type by a magic past the head (text with HTML, MHTML or ISO 9660 later on),
-  or by a UDF magic, keeps the original type's raw pass in libclamav.
-- **P6.26 (#113):** libclamav never hashes an object typed HTML from its head. It reports a body
-  match before a hash match, and a target-specific signature before a target-0 one.
-- **P6.27 (#114):** archives appended to images, text and binary data have their members scanned.
-- **P6.28 (#115):** HandlerType has no differential case. The GIF and HTML handlers differ.
-- **P6.29 (#116):** signature differentials for the targets listed above.
+does not reach any of these, and each was tracked as a follow-up issue:
+- **P6.25 (#112):** resolved in commit `6b20be9` (pre-retype raw/text passes kept for stage-4
+  HTML/MHTML/ISO 9660 and UDF re-types; GIF+HTML+UDF typed UDF with no HTML pass).
+- **P6.26 (#113):** resolved in commit `22fd5a0` (HTML typed from head skips whole-file hashes;
+  reporting order without `--allmatch` places body and container members ahead of whole-file
+  hashes, and target-specific matches ahead of target-0 matches in the same buffer).
+- **P6.27 (#114):** resolved in commit `732ded3` (ZIP, CAB and 7z archives appended to or
+  embedded in GIF, PNG, JPEG, text and binary data are unpacked and scanned).
+- **P6.28 (#115):** resolved in commit `13a29bc` (HandlerType differentials in `ldb.case`;
+  `HandlerType:CL_TYPE_HTML` never alerts on its own, and `HandlerType:CL_TYPE_GIF` alerts on
+  the HTML forms of a GIF or an HTML file re-scanned as a GIF).
+- **P6.29 (#116):** resolved. `tests/differential/cases/targets.case` now covers body (`.ndb`)
+  and logical (`.ldb`) signatures for all eight additional targets: OLE2 (2), HTML (3),
+  graphics (5), text (7), Mach-O (9, including `EP+0`, `S0+0` and `EntryPoint` TDB), PDF (10),
+  SWF (11) and Java (12), alongside the existing target-0, PE (1), mail (4) and ELF (6) suites.
+  `tools/diff/realdb.py gate` now picks one non-colliding alternative per OR group in logical
+  expressions (recovering same-offset OR-group signatures) and accepts `--targets` (default `0`,
+  or `all` for targets `0,2,3,5,7,9,10,11,12`).
 - **P6.30 (#117):** a `.cdb` regex with an unmatched `)` loads in libclamav and is refused by zav. No
   database line has one.
