@@ -17,6 +17,13 @@ pub const JavascriptFile = struct {
     tail: [9]u8 = @splat(0),
     tail_len: usize = 0,
 
+    pub fn initInPlace(j: *JavascriptFile, out: html_norm.Output) void {
+        j.out = out;
+        j.scripts = 0;
+        @memset(&j.tail, 0);
+        j.tail_len = 0;
+    }
+
     pub fn pieces(j: *JavascriptFile) html_norm.Pieces {
         return .{ .ctx = j, .begin = begin, .data = data, .end = end, .boundary = boundary };
     }
@@ -44,9 +51,8 @@ pub const JavascriptFile = struct {
         j.scripts += 1;
         j.tail_len = 0;
         try j.put("<script>");
-        // `js_norm.Normalizer.initHtml`, written in place: the normaliser is about 700 KiB, and
-        // a Debug build copies a returned one through the stack, more than a worker's 256 KiB.
-        j.js = .{ .out = .{ .ctx = j, .write = sink }, .html_output = true };
+        // Initialize `js_norm.Normalizer` in place so no temporary lands on the stack.
+        j.js.initInPlace(.{ .ctx = j, .write = sink }, true);
     }
 
     fn data(ctx: *anyopaque, bytes: []const u8) error{Stop}!void {

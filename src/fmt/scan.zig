@@ -89,20 +89,9 @@ fn walkFormat(w: *Walker, obj: *Object, src: Source) Error!void {
     checkName(w, obj);
     checkEntropy(w, obj.format, src);
     switch (obj.format) {
-        .gzip, .bzip2, .xz, .zstd => {
-            const buf = w.alloc(u8, container.block_len) orelse return;
-            var sr: container.SourceReader = .init(w.io, src, buf);
-            const size_hint: ?u64 = if (obj.format == .gzip) gzip.trailerSize(w.io, src) else null;
-            try decompressWithSize(w, obj, &sr.interface, &sr.pulled, size_hint, size_hint != null);
-        },
-        .tar => {
-            var cursor: archive.Cursor = .{ .w = w, .positional = src };
-            try tar.walk(w, &cursor);
-        },
-        .cpio => {
-            var cursor: archive.Cursor = .{ .w = w, .positional = src };
-            try cpio.walk(w, &cursor);
-        },
+        .gzip, .bzip2, .xz, .zstd => try walkCompressed(w, obj, src),
+        .tar => try walkTarPositional(w, src),
+        .cpio => try walkCpioPositional(w, src),
         .zip => try zip.walk(w, src),
         .pe => {
             try pe.walk(w, src);
@@ -126,25 +115,46 @@ fn walkFormat(w: *Walker, obj: *Object, src: Source) Error!void {
         .mail => try mime.walk(w, src),
         .pdf => try pdf.walk(w, src),
         .sevenzip => try sevenzip.walk(w, src),
-        .rtf => {
-            const buf = w.alloc(u8, container.block_len) orelse return;
-            var sr: container.SourceReader = .init(w.io, src, buf);
-            try rtf.walk(w, &sr.interface);
-        },
+        .rtf => try walkRtfPositional(w, src),
         .html => {
             if (derived) try normalizeHtml(w, src);
             try walkEmbeddedArchives(w, src);
         },
         .binary, .text => {
-            if (obj.format == .text and derived) {
-                const buf = w.alloc(u8, container.block_len) orelse return;
-                var sr: container.SourceReader = .init(w.io, src, buf);
-                try normalizeText(w, &sr.interface);
-            }
+            if (obj.format == .text and derived) try walkTextPositional(w, src);
             try walkEmbeddedArchives(w, src);
         },
     }
     if (derived and obj.kind == .script and (obj.format == .text or obj.format == .binary or obj.format == .html)) try normalizeJs(w, src);
+}
+
+noinline fn walkCompressed(w: *Walker, obj: *Object, src: Source) Error!void {
+    const buf = w.alloc(u8, container.block_len) orelse return;
+    var sr: container.SourceReader = .init(w.io, src, buf);
+    const size_hint: ?u64 = if (obj.format == .gzip) gzip.trailerSize(w.io, src) else null;
+    try decompressWithSize(w, obj, &sr.interface, &sr.pulled, size_hint, size_hint != null);
+}
+
+noinline fn walkTarPositional(w: *Walker, src: Source) Error!void {
+    var cursor: archive.Cursor = .{ .w = w, .positional = src };
+    try tar.walk(w, &cursor);
+}
+
+noinline fn walkCpioPositional(w: *Walker, src: Source) Error!void {
+    var cursor: archive.Cursor = .{ .w = w, .positional = src };
+    try cpio.walk(w, &cursor);
+}
+
+noinline fn walkRtfPositional(w: *Walker, src: Source) Error!void {
+    const buf = w.alloc(u8, container.block_len) orelse return;
+    var sr: container.SourceReader = .init(w.io, src, buf);
+    try rtf.walk(w, &sr.interface);
+}
+
+noinline fn walkTextPositional(w: *Walker, src: Source) Error!void {
+    const buf = w.alloc(u8, container.block_len) orelse return;
+    var sr: container.SourceReader = .init(w.io, src, buf);
+    try normalizeText(w, &sr.interface);
 }
 
 /// Whether `data` holds an appended or embedded ZIP, CAB or 7z archive past offset 0
@@ -192,7 +202,7 @@ fn normalizeJs(w: *Walker, src: Source) Error!void {
     var sink: JsSink = .{ .w = w };
     try w.beginDerived(&sink.obj, "js", .normalized_js);
     defer w.endDerived(&sink.obj);
-    j.* = .init(.{ .ctx = &sink, .write = JsSink.write });
+    j.initInPlace(.{ .ctx = &sink, .write = JsSink.write }, false);
     const max = w.tracker.limits.max_script_normalize;
     var off: u64 = 0;
     while (off < total) {
@@ -412,6 +422,7 @@ fn normalizeHtml(w: *Walker, src: Source) Error!void {
     const total = src.len() orelse return;
     const Pass = enum { nocomment, notags, js };
     const norm = w.scratch.allocator().create(html_norm.Normalizer) catch return w.limit(.memory);
+    const js = w.scratch.allocator().create(js_file.JavascriptFile) catch return w.limit(.memory);
     const buf = w.alloc(u8, container.block_len) orelse return;
     defer w.free(buf);
     const max = w.tracker.limits.max_html_normalize;
@@ -421,7 +432,7 @@ fn normalizeHtml(w: *Walker, src: Source) Error!void {
         try w.beginDerived(&sink.obj, @tagName(pass), kind);
         defer w.endDerived(&sink.obj);
         const out: html_norm.Output = .{ .ctx = &sink, .write = HtmlSink.write };
-        var js: js_file.JavascriptFile = .{ .out = out };
+        js.initInPlace(out);
         norm.* = .init(switch (pass) {
             .nocomment => .{ .nocomment = out },
             .notags => .{ .notags = out },

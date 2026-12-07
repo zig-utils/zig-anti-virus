@@ -182,6 +182,57 @@ pub const Normalizer = struct {
         return .{ .out = out, .html_output = true };
     }
 
+    /// Initialize a scratch- or heap-allocated `Normalizer` directly in place so callers never
+    /// construct a ~200-700 KiB temporary value on the stack.
+    pub fn initInPlace(n: *Normalizer, out: Output, html_output: bool) void {
+        n.out = out;
+        n.html_output = html_output;
+        n.dlen = 0;
+        n.olen = 0;
+        n.last_out = .punct;
+        n.last_char = 0;
+        n.lex = .start;
+        n.word_len = 0;
+        n.html_number = .integer;
+        n.quote = 0;
+        n.esc = 0;
+        n.esc_val = 0;
+        n.esc_digits = 0;
+        n.slen = 0;
+        n.regex_escape = false;
+        n.soft_space = false;
+        n.raw_prev = 0;
+        n.open_parens = 0;
+        n.prev = .none;
+        n.pend_len = 0;
+        n.have_pend = false;
+        n.pend_plus = false;
+        n.call = .idle;
+        n.call_dot = false;
+        n.call_str_len = 0;
+        n.eval_open = false;
+        n.held_entry = 0;
+        n.held_inner = 0;
+        n.drop_semicolon = false;
+        n.expanding = false;
+        n.eval_lex = .start;
+        n.eval_number = .integer;
+        n.eval_word_len = 0;
+        n.nargs = 0;
+        n.nnames = 0;
+        @memset(&n.slots, 0);
+        n.name_used = 0;
+        n.next_number = 0;
+        n.name_dot = false;
+        n.empty_name = false;
+        n.decl = .none;
+        n.curly = 0;
+        n.square = 0;
+        n.var_level = 0;
+        n.function_count = 0;
+        n.rename_disabled = false;
+    }
+
     pub fn feed(n: *Normalizer, data: []const u8) Error!void {
         for (data) |c| try n.byte(c);
     }

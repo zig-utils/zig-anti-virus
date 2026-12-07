@@ -231,7 +231,7 @@ pub fn main(init: std.process.Init) !void {
             .limits = limits,
             .worker_id = wid,
         };
-        threads[wid] = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{&args_arr[wid]});
+        threads[wid] = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, workerMain, .{&args_arr[wid]});
         spawned += 1;
     }
 

@@ -1202,10 +1202,14 @@ fn linuxCheckMountClass(fd: posix.fd_t, has_subvol: bool) bool {
 fn isFixedInternalBlockDevice(major: u32, minor: u32) bool {
     if (builtin.os.tag != .linux) return false;
     var path_buf: [128]u8 = undefined;
-    const direct = std.fmt.bufPrintZ(&path_buf, "/sys/dev/block/{d}:{d}/removable", .{ major, minor }) catch return false;
-    if (readSysfsFlag(direct)) |rem| return rem == 0;
-    const parent = std.fmt.bufPrintZ(&path_buf, "/sys/dev/block/{d}:{d}/../removable", .{ major, minor }) catch return false;
-    if (readSysfsFlag(parent)) |rem| return rem == 0;
+    if (std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/sys/dev/block/{d}:{d}/removable", .{ major, minor })) |direct| {
+        path_buf[direct.len] = 0;
+        if (readSysfsFlag(path_buf[0..direct.len :0])) |rem| return rem == 0;
+    } else |_| {}
+    if (std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/sys/dev/block/{d}:{d}/../removable", .{ major, minor })) |parent| {
+        path_buf[parent.len] = 0;
+        if (readSysfsFlag(path_buf[0..parent.len :0])) |rem| return rem == 0;
+    } else |_| {}
     return false;
 }
 

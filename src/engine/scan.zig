@@ -410,6 +410,17 @@ const Raw = struct {
     html_on: bool = false,
     html: Forms = undefined,
 
+    fn initInPlace(r: *Raw, obj: *const container.Object, view: []const u8) void {
+        r.obj = obj;
+        r.view = view;
+        r.fed = 0;
+        r.hashes = null;
+        r.matching = false;
+        r.budget = .{};
+        r.text_on = false;
+        r.html_on = false;
+    }
+
     fn begin(r: *Raw, p: *Pipeline, plan: Plan) void {
         const view = r.view;
         const t = plan.type;
@@ -1087,16 +1098,21 @@ pub const Pipeline = struct {
             return p.passes(obj, view, plan, null);
         }
         // The raw pass runs as the view is fed: the walker accounts for every byte
-        // (MaxScanSize, the deadline) and hands each block to `onData`.
-        var raw: Raw = .{ .obj = obj, .view = view };
+        // (MaxScanSize, the deadline) and hands each block to `onData`. Allocate `Raw` in the
+        // worker's scratch arena so it does not repeat on every recursive stack frame (up to 17 deep).
+        const raw = w.scratch.allocator().create(Raw) catch {
+            try p.feedView(obj, view);
+            return p.passes(obj, view, plan, null);
+        };
+        raw.initInPlace(obj, view);
         defer raw.deinit(p);
         raw.begin(p, plan);
-        p.raw = &raw;
+        p.raw = raw;
         const fed = p.feedView(obj, view);
         p.raw = null;
         try fed;
         raw.endFeed();
-        return p.passes(obj, view, plan, &raw);
+        return p.passes(obj, view, plan, raw);
     }
 
     /// Stream a large sequential archive (`.tar` or `.cpio`) whose uncompressed size is known

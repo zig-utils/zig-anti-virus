@@ -946,6 +946,9 @@ test "parseProcStat extracts minor/major faults and CPU ticks" {
 test "samplePid matches live process memory within 1% on Linux and macOS" {
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
     const pid: i32 = @intCast(c.getpid());
+    // Warm the read path once so initial page faults on a small test binary do not skew
+    // the back-to-back RSS comparison.
+    _ = samplePid(testing.io, pid);
     const s = samplePid(testing.io, pid) orelse return error.TestUnexpectedResult;
     try testing.expect(s.phys_footprint > 0);
     try testing.expect(s.rss > 0);
