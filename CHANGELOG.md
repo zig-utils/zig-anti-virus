@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.3 - 2026-12-07
+
+- fix(fmt,daemon,cache): eliminate ReleaseFast walkFormat 838 KiB stack overflow (38.4x reduction to 21.8 KiB), raise zavd worker stack to 2 MiB, fix Zig 0.17 Linux cache.zig bufPrintZ, and warm Linux samplePid test (cbf2914, closes #129)
+
 ## v0.5.2 - 2026-12-07
 
 - fix(build): guard zig-bench behind -Dbench and bump zig-mime to v0.1.2 (613af99)
