@@ -27,6 +27,42 @@ const flag_prev = 1;
 const flag_next = 2;
 const flag_reserve = 4;
 
+/// Find a Microsoft Cabinet header (`MSCF\0\0\0\0`) embedded past offset 0 in `data`, validated
+/// against the fixed CFHEADER invariants so random bytes do not trigger a walk.
+pub fn findEmbedded(data: []const u8) ?usize {
+    if (data.len < header_len + 1) return null;
+    var pos: usize = 1;
+    while (std.mem.indexOfPos(u8, data, pos, "MSCF\x00\x00\x00\x00")) |off| : (pos = off + 4) {
+        if (off + header_len > data.len) break;
+        const cb_cabinet = Le.u32at(data, off + 8);
+        const reserved2 = Le.u32at(data, off + 12);
+        const coff_files = Le.u32at(data, off + 16);
+        const reserved3 = Le.u32at(data, off + 20);
+        const ver_minor = data[off + 24];
+        const ver_major = data[off + 25];
+        const nfolders = Le.u16at(data, off + 26);
+        const nfiles = Le.u16at(data, off + 28);
+        if (reserved2 != 0 or reserved3 != 0) continue;
+        if (ver_minor != 3 or ver_major != 1) continue;
+        if (nfolders == 0 or nfiles == 0) continue;
+        if (cb_cabinet < header_len or cb_cabinet > data.len - off) continue;
+        if (coff_files < header_len or coff_files >= cb_cabinet) continue;
+        return off;
+    }
+    return null;
+}
+
+pub fn findEmbeddedSource(w: *Walker, src: Source) ?u64 {
+    if (src == .memory) return if (findEmbedded(src.memory)) |off| @as(u64, off) else null;
+    const total = src.len() orelse return null;
+    if (total < header_len + 1) return null;
+    const scan_len: usize = @intCast(@min(total, 1024 * 1024));
+    const buf = w.alloc(u8, scan_len) orelse return null;
+    defer w.free(buf);
+    src.readAllAt(w.io, 0, buf) catch return null;
+    return if (findEmbedded(buf)) |off| @as(u64, off) else null;
+}
+
 const Folder = struct {
     data_off: u32,
     blocks: u16,

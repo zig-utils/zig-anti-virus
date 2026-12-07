@@ -31,6 +31,36 @@ pub const max_folders = 1024;
 pub const max_coders = 4;
 const max_names = 64 * 1024;
 
+/// Find a 7z SignatureHeader embedded past offset 0 in `data`, verified by its StartHeaderCRC
+/// (CRC-32 over the 20-byte NextHeader descriptor) so random bytes never trigger a walk.
+pub fn findEmbedded(data: []const u8) ?usize {
+    if (data.len < 33) return null;
+    var pos: usize = 1;
+    while (std.mem.indexOfPos(u8, data, pos, signature)) |off| : (pos = off + signature.len) {
+        if (off + 32 > data.len) break;
+        if (data[off + 6] != 0) continue;
+        const stored_crc = std.mem.readInt(u32, data[off + 8 ..][0..4], .little);
+        if (std.hash.Crc32.hash(data[off + 12 ..][0..20]) != stored_crc) continue;
+        const next_off = std.mem.readInt(u64, data[off + 12 ..][0..8], .little);
+        const next_size = std.mem.readInt(u64, data[off + 20 ..][0..8], .little);
+        const avail: u64 = data.len - (off + 32);
+        if (next_off > avail or next_size > avail - next_off) continue;
+        return off;
+    }
+    return null;
+}
+
+pub fn findEmbeddedSource(w: *Walker, src: Source) ?u64 {
+    if (src == .memory) return if (findEmbedded(src.memory)) |off| @as(u64, off) else null;
+    const total = src.len() orelse return null;
+    if (total < 33) return null;
+    const scan_len: usize = @intCast(@min(total, 1024 * 1024));
+    const buf = w.alloc(u8, scan_len) orelse return null;
+    defer w.free(buf);
+    src.readAllAt(w.io, 0, buf) catch return null;
+    return if (findEmbedded(buf)) |off| @as(u64, off) else null;
+}
+
 const Id = enum(u8) {
     end = 0x00,
     header = 0x01,

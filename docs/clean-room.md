@@ -244,6 +244,11 @@ From `--allmatch` verdicts of signatures for every target type over files of eac
     report before target-0 ones even when the target-0 match appears at an earlier offset),
     container members, and finally the object's whole-file hash.
 - A GIF with an HTML magic anywhere in it: raw as a GIF with targets 5 and 0, then as HTML.
+- Appended or embedded archives in non-containers (P6.27, #114): ZIP, CAB, and 7z archives
+  appended to or embedded inside images (GIF, PNG, JPEG, TIFF, BMP), text (ASCII, UTF-16), or
+  binary data are unpacked via `fmt/scan.zig` and their members scanned while preserving the
+  carrier's own type and raw pass (RAR unpacking remains deferred pending licence review per
+  `docs/DESIGN.md`).
 - HandlerType: a matching signature does not alert; the file is scanned again as that type
   (re-scanned as HTML: normalised forms matched, raw not), and in a scan as that type the
   signature alerts (a HandlerType equal to the file's own type alerts at once).

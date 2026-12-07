@@ -93,6 +93,36 @@ sample x"504b03041400000000000000215c66f16c38210000002100000009000000636c65616e2
 sample "GIF89a\0\0EARLYT0" 49*"\0" "LATET5" 16*"\0" => Diff.Order.Target5Late
 sample "GIF89a\0\0EARLYT0" 49*"\0" "LDBLATE5" 16*"\0" => Diff.Order.LdbTarget5
 
+# Archives (ZIP, CAB, 7z) appended to or embedded in non-container carriers (GIF, PNG, JPEG,
+# ASCII text, binary data) have their members unpacked and scanned (P6.27, #114). The member
+# hash matches only the 68-byte eicar.com member, never the outer carrier bytes.
+case scan-appended-archives
+ftm 0:0:474946:GIF:CL_TYPE_ANY:CL_TYPE_GIF
+ftm 0:0:89504e47:PNG:CL_TYPE_ANY:CL_TYPE_PNG
+ftm 0:0:ffd8ffe0:JPEG:CL_TYPE_ANY:CL_TYPE_JPEG
+ftm 1:*:504b0304:ZIP SFX:CL_TYPE_ANY:CL_TYPE_ZIPSFX
+ftm 1:*:4d53434600000000:CAB SFX:CL_TYPE_ANY:CL_TYPE_CABSFX
+ftm 1:*:377abcaf271c:7Z SFX:CL_TYPE_ANY:CL_TYPE_7ZSFX
+hdb 44d88612fea8a8f36de82e1278abb02f:68:Diff.Appended.Eicar
+sample "GIF89a" 32*"\0" fixture(archive-eicar_com.zip) => Diff.Appended.Eicar
+sample x"89504e470d0a1a0a" 32*"\0" fixture(archive-eicar_com.zip) => Diff.Appended.Eicar
+sample x"ffd8ffe00010" 32*"\0" fixture(archive-eicar_com.zip) => Diff.Appended.Eicar
+sample 1050*"a" fixture(archive-eicar_com.zip) => Diff.Appended.Eicar
+sample bin 32*"\0" fixture(archive-eicar_com.zip) => Diff.Appended.Eicar
+sample "GIF89a" 32*"\0" fixture(archive-eicar_com.zip) "TRAIL" 16*"\0" => Diff.Appended.Eicar
+sample "GIF89a" 32*"\0" fixture(archive-stored.cab) => Diff.Appended.Eicar
+sample x"89504e470d0a1a0a" 32*"\0" fixture(archive-stored.cab) => Diff.Appended.Eicar
+sample x"ffd8ffe00010" 32*"\0" fixture(archive-stored.cab) => Diff.Appended.Eicar
+sample 1050*"a" fixture(archive-stored.cab) => Diff.Appended.Eicar
+sample bin 32*"\0" fixture(archive-stored.cab) => Diff.Appended.Eicar
+sample "GIF89a" 32*"\0" fixture(docs/lzma.7z) => Diff.Appended.Eicar
+sample x"89504e470d0a1a0a" 32*"\0" fixture(docs/lzma.7z) => Diff.Appended.Eicar
+sample x"ffd8ffe00010" 32*"\0" fixture(docs/lzma.7z) => Diff.Appended.Eicar
+sample 1050*"a" fixture(docs/lzma.7z) => Diff.Appended.Eicar
+sample bin 32*"\0" fixture(docs/lzma.7z) => Diff.Appended.Eicar
+sample "GIF89a" 64*"\0" => OK
+sample 1050*"a" => OK
+
 # Nested containers are followed to libclamav's default MaxRecursion = 17 (P6.35, #122):
 # nests of 9..17 levels across gzip, zip, tar and mail detect the leaf; 18 levels stop at 17.
 case scan-max-depth

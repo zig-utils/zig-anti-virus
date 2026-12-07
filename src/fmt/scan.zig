@@ -131,21 +131,56 @@ fn walkFormat(w: *Walker, obj: *Object, src: Source) Error!void {
             var sr: container.SourceReader = .init(w.io, src, buf);
             try rtf.walk(w, &sr.interface);
         },
-        .html => if (derived) try normalizeHtml(w, src),
+        .html => {
+            if (derived) try normalizeHtml(w, src);
+            try walkEmbeddedArchives(w, src);
+        },
         .binary, .text => {
             if (obj.format == .text and derived) {
                 const buf = w.alloc(u8, container.block_len) orelse return;
                 var sr: container.SourceReader = .init(w.io, src, buf);
                 try normalizeText(w, &sr.interface);
             }
-            if (zip.hasTrailer(w, src)) {
-                // Data with a zip appended (a self-extractor stub, a polyglot): walk the zip too.
-                w.notice(.mismatch, "zip: archive appended to other data");
-                try zip.walk(w, src);
-            }
+            try walkEmbeddedArchives(w, src);
         },
     }
     if (derived and obj.kind == .script and (obj.format == .text or obj.format == .binary or obj.format == .html)) try normalizeJs(w, src);
+}
+
+/// Whether `data` holds an appended or embedded ZIP, CAB or 7z archive past offset 0
+/// (P6.27, #114). Cheap enough to call on every non-container object.
+pub fn hasEmbeddedArchive(data: []const u8) bool {
+    return zip.hasTrailerBytes(data) or
+        zip.findEmbedded(data) != null or
+        cab.findEmbedded(data) != null or
+        sevenzip.findEmbedded(data) != null;
+}
+
+/// Walk archives (ZIP, CAB, 7z) appended to or embedded in a non-container object (P6.27, #114).
+fn walkEmbeddedArchives(w: *Walker, src: Source) Error!void {
+    const total = src.len() orelse return;
+    if (zip.hasTrailer(w, src)) {
+        // Data with a zip appended (a self-extractor stub, a polyglot): walk the zip too.
+        w.notice(.mismatch, "zip: archive appended to other data");
+        try zip.walk(w, src);
+    } else if (zip.findEmbeddedSource(w, src)) |off| {
+        if (src.slice(off, total - off)) |sub| {
+            w.notice(.mismatch, "zip: archive appended to other data");
+            try zip.walk(w, sub);
+        } else |_| {}
+    }
+    if (cab.findEmbeddedSource(w, src)) |off| {
+        if (src.slice(off, total - off)) |sub| {
+            w.notice(.mismatch, "cab: archive appended to other data");
+            try cab.walk(w, sub);
+        } else |_| {}
+    }
+    if (sevenzip.findEmbeddedSource(w, src)) |off| {
+        if (src.slice(off, total - off)) |sub| {
+            w.notice(.mismatch, "7z: archive appended to other data");
+            try sevenzip.walk(w, sub);
+        } else |_| {}
+    }
 }
 
 /// The normalised JavaScript of an extracted script (a PDF /JS value), as a derived child "js".

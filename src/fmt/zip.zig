@@ -144,20 +144,64 @@ fn findDirectory(w: *Walker, src: Source, total: u64, tail: []u8) ?Directory {
     return null;
 }
 
+/// Whether the last 4 KiB of `data` hold an end-of-central-directory record whose comment
+/// reaches the end exactly: a cheap, zero-I/O test for a zip appended to other data.
+pub fn hasTrailerBytes(data: []const u8) bool {
+    if (data.len < eocd_len) return false;
+    const n = @min(data.len, 4096);
+    const tail = data[data.len - n ..];
+    var i: usize = n - eocd_len + 1;
+    while (i > 0) {
+        i -= 1;
+        if (Le.u32at(tail, i) == sig_eocd and i + eocd_len + Le.u16at(tail, i + 20) == n) return true;
+    }
+    return false;
+}
+
 /// Whether the last 4 KiB hold an end-of-central-directory record whose comment reaches the end
 /// exactly: a cheap test for a zip appended to other data.
 pub fn hasTrailer(w: *Walker, src: Source) bool {
+    if (src == .memory) return hasTrailerBytes(src.memory);
     const total = src.len() orelse return false;
     if (total < eocd_len) return false;
     var tail: [4096]u8 = undefined;
     const n: usize = @intCast(@min(total, tail.len));
     src.readAllAt(w.io, total - n, tail[0..n]) catch return false;
-    var i: usize = n - eocd_len + 1;
-    while (i > 0) {
-        i -= 1;
-        if (Le.u32at(&tail, i) == sig_eocd and i + eocd_len + Le.u16at(&tail, i + 20) == n) return true;
+    return hasTrailerBytes(tail[0..n]);
+}
+
+/// Find a ZIP local file header embedded past offset 0 when the archive is followed by trailing
+/// data (so `hasTrailerBytes` did not see an EOCD at EOF). Checks that a plausible local header
+/// and an EOCD record both exist after it.
+pub fn findEmbedded(data: []const u8) ?usize {
+    if (data.len < 30 + eocd_len + 1) return null;
+    var pos: usize = 1;
+    while (std.mem.indexOfPos(u8, data, pos, "PK\x03\x04")) |off| : (pos = off + 4) {
+        if (off + 30 + eocd_len > data.len) break;
+        const ver = Le.u16at(data, off + 4);
+        const method = Le.u16at(data, off + 8);
+        const name_len = Le.u16at(data, off + 26);
+        const extra_len = Le.u16at(data, off + 28);
+        if (ver > 63 or name_len == 0) continue;
+        switch (method) {
+            0, 8, 9, 12, 14, 93, 95 => {},
+            else => continue,
+        }
+        if (off + 30 + @as(usize, name_len) + @as(usize, extra_len) > data.len) continue;
+        if (std.mem.indexOfPos(u8, data, off + 30, "PK\x05\x06") != null) return off;
     }
-    return false;
+    return null;
+}
+
+pub fn findEmbeddedSource(w: *Walker, src: Source) ?u64 {
+    if (src == .memory) return if (findEmbedded(src.memory)) |off| @as(u64, off) else null;
+    const total = src.len() orelse return null;
+    if (total < 30 + eocd_len + 1) return null;
+    const scan_len: usize = @intCast(@min(total, 1024 * 1024));
+    const buf = w.alloc(u8, scan_len) orelse return null;
+    defer w.free(buf);
+    src.readAllAt(w.io, 0, buf) catch return null;
+    return if (findEmbedded(buf)) |off| @as(u64, off) else null;
 }
 
 fn sigAt(w: *Walker, src: Source, off: u64) u32 {

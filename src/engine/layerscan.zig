@@ -636,11 +636,27 @@ pub fn isContainer(t: types.ClType) bool {
     };
 }
 
+/// Whether a non-container type may carry an appended or embedded archive (images, text,
+/// binary data, or an explicit SFX type) whose members are scanned (P6.27, #114).
+pub fn mayCarryArchive(t: types.ClType) bool {
+    return switch (t) {
+        .gif, .png, .jpeg, .tiff, .graphics => true,
+        .text_ascii, .text_utf8, .text_utf16le, .text_utf16be => true,
+        .binary_data, .any, .script => true,
+        .zipsfx, .cabsfx, .@"7zsfx", .rarsfx, .arjsfx => true,
+        else => false,
+    };
+}
+
 /// Whether `data`, typed `t`, is walked for children. zstd is keyed on zav's detection
 /// because ClamAV has no type for it (an invented CL_TYPE would also be accepted in
-/// databases clamscan refuses).
+/// databases clamscan refuses). Non-container carriers (images, text, binary data) are walked
+/// when they carry an appended or embedded ZIP, CAB or 7z archive (P6.27, #114).
 pub fn hasChildren(t: types.ClType, data: []const u8) bool {
-    return isContainer(t) or detect.detect(data[0..@min(data.len, detect.head_len)]) == .zstd;
+    if (isContainer(t)) return true;
+    if (detect.detect(data[0..@min(data.len, detect.head_len)]) == .zstd) return true;
+    if (mayCarryArchive(t) and scan_fmt.hasEmbeddedArchive(data)) return true;
+    return false;
 }
 
 /// The archive type of a PE overlay or resource whose members are scanned, or null when the
