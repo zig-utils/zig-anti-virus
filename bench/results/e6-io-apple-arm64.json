@@ -1,0 +1,29 @@
+{
+  "experiment": "E6",
+  "os": "macos",
+  "arch": "aarch64",
+  "small_file_count": 10000,
+  "small_file_bytes": 4096,
+  "large_file_count": 8,
+  "large_file_bytes": 16777216,
+  "small_us_per_file": {
+    "pread_1t": 22.640,
+    "mmap_1t": 26.322,
+    "pread_16t": 6.974,
+    "mmap_16t": 7.268,
+    "mmap_vs_pread_16t_ratio": 1.04,
+    "io_uring_1t": null
+  },
+  "large_mb_per_s": {
+    "pread_cached": 7591.7,
+    "mmap": 5475.6,
+    "pread_cache_hygiene": 6474.7,
+    "pread_reread_after_hygiene": 6153.0
+  },
+  "chosen_defaults": {
+    "small_file_io": "pread_into_scratch",
+    "file_in_memory_max_bytes": 1048576,
+    "stream_block_bytes": 262144,
+    "cache_hygiene_default": "keep_on_small_opt_in_discard_on_bulk"
+  }
+}

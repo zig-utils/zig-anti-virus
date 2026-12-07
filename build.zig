@@ -543,6 +543,26 @@ pub fn build(b: *std.Build) void {
         e5_step.dependOn(&b.addInstallArtifact(e5_exe, .{}).step);
         e5_step.dependOn(&run_e5.step);
     }
+
+    // E6: pread vs mmap vs io_uring, 16-thread munmap shootdown, and page-cache hygiene (P6.17, #75).
+    {
+        const e6_mod = b.createModule(.{
+            .root_source_file = b.path("bench/e6_io.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zav", .module = zav }},
+        });
+        e6_mod.link_libc = true;
+        const e6_exe = b.addExecutable(.{
+            .name = "e6-io",
+            .root_module = e6_mod,
+        });
+        const run_e6 = b.addRunArtifact(e6_exe);
+        run_e6.addPassthruArgs();
+        const e6_step = b.step("e6-io", "Run E6 I/O comparison benchmark (pread vs mmap vs io_uring)");
+        e6_step.dependOn(&b.addInstallArtifact(e6_exe, .{}).step);
+        e6_step.dependOn(&run_e6.step);
+    }
 }
 
 /// The engine module built ReleaseFast, for the benchmarks, whatever -Doptimize says.
