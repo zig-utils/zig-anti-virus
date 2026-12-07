@@ -6,6 +6,19 @@ const std = @import("std");
 const Io = std.Io;
 const inflate = @import("inflate.zig");
 const container = @import("../engine/container.zig");
+const Source = @import("../engine/source.zig").Source;
+
+/// Read the RFC 1952 trailing ISIZE (uncompressed length mod 2^32) from a positional gzip source.
+/// Returns null for streams, truncated inputs, or zero-length trailers.
+pub fn trailerSize(io: Io, src: Source) ?u64 {
+    if (src == .stream) return null;
+    const total = src.len() orelse return null;
+    if (total < 18) return null;
+    var tail: [4]u8 = undefined;
+    src.readAllAt(io, total - 4, &tail) catch return null;
+    const raw_len: u32 = std.mem.readInt(u32, &tail, .little);
+    return if (raw_len == 0) null else raw_len;
+}
 
 /// Caller memory a decoder needs: the inflater's output buffer and tables.
 pub const window_len = inflate.work_len;

@@ -86,7 +86,7 @@ pub const Cursor = struct {
         const limited_buf = c.w.alloc(u8, container.block_len) orelse return false;
         defer c.w.free(limited_buf);
         var limited = r.limited(.limited64(size), limited_buf);
-        try c.w.child(name, .{ .stream = .{ .reader = &limited.interface, .len_hint = size } }, kind);
+        try c.w.child(name, .{ .stream = .{ .reader = &limited.interface, .len_hint = size, .size_known = true } }, kind);
         // Skip what the child did not read (a skipped member, a limit hit); buffered bytes first.
         limited.interface.tossBuffered();
         const unread = @backingInt(limited.remaining);

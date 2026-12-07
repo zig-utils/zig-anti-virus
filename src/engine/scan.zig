@@ -65,6 +65,9 @@ const budget_mod = @import("budget.zig");
 const ftm = @import("../fmt/ftm.zig");
 const types = @import("../fmt/types.zig");
 const scan_fmt = @import("../fmt/scan.zig");
+const archive = @import("../fmt/archive.zig");
+const tar_fmt = @import("../fmt/tar.zig");
+const cpio_fmt = @import("../fmt/cpio.zig");
 const collect = @import("../fmt/collect.zig");
 const pe = @import("../fmt/pe.zig");
 const elf = @import("../fmt/elf.zig");
@@ -916,6 +919,17 @@ pub const Pipeline = struct {
         var read_whole = false;
         if (src == .stream) {
             const st = src.stream;
+            // Large sequential archives (.tar, .cpio) whose decoded size is known stream directly
+            // through a Tee + archive.Cursor instead of materialising to an unlinked spill file
+            // and mapping it back (#124 / P6.37). `.cdb` container-size pins receive `known_size`
+            // directly, and whole-file hashes run inline on the streamed bytes.
+            if (mode == .object and d < layerscan.max_depth) {
+                if (st.knownLen()) |known_size| {
+                    if (known_size > w.options.memory_child_max and known_size <= p.tracker.limits.max_file_size) {
+                        if (try p.tryStreamKnownSizeArchive(obj, st, known_size)) return;
+                    }
+                }
+            }
             const trips = p.meter_trips;
             mat = try w.materialize(st.reader, st.len_hint) orelse return w.drain(st.reader);
             try w.drain(st.reader);
@@ -987,6 +1001,120 @@ pub const Pipeline = struct {
         try fed;
         raw.endFeed();
         return p.passes(obj, view, plan, &raw);
+    }
+
+    /// Stream a large sequential archive (`.tar` or `.cpio`) whose uncompressed size is known
+    /// without materialising it to a spill file (#124). Returns `true` when the stream was
+    /// consumed and scanned here, or `false` (leaving all bytes unread in `st.reader`) when the
+    /// object needs random access or non-archive handling.
+    fn tryStreamKnownSizeArchive(p: *Pipeline, obj: *container.Object, st: Source.Stream, known_size: u64) Error!bool {
+        const w = &p.walker;
+        const r = st.reader;
+        const probe_len = @min(detect.head_len, r.buffer.len);
+        if (probe_len < 16) return false;
+        r.fill(probe_len) catch |e| switch (e) {
+            error.EndOfStream => {},
+            error.ReadFailed => return if (w.halt != null) error.Halted else false,
+        };
+        const head = r.buffered();
+        if (head.len < limits.min_scan_size) return false;
+        const fmt = detect.detect(head);
+        if (fmt != .tar and fmt != .cpio) return false;
+
+        var budget: vm.Budget = .{};
+        const classified = p.engine.classifyWith(head, &budget);
+        const t = layerscan.objectType(classified, head);
+        switch (t) {
+            .posix_tar, .old_tar, .cpio_newc, .cpio_crc, .cpio_odc, .cpio_old => {},
+            else => return false,
+        }
+
+        const d = p.tracker.depth;
+        const frame = &p.frames[d];
+        frame.size = known_size;
+        frame.view = &.{};
+        frame.derived = true;
+        obj.format = fmt;
+        try w.begin(obj);
+        if (budget.exhausted) p.tracker.note(.verify_steps);
+
+        const tee_buf = w.alloc(u8, container.block_len) orelse return false;
+        defer w.free(tee_buf);
+
+        const HashTee = struct {
+            w: *Walker,
+            obj: *const container.Object,
+            inner: *Io.Reader,
+            hashes: ?hashscan.FileHashes,
+            seen: u64 = 0,
+            interface: Io.Reader,
+
+            pub fn fill(self: *@This(), dest: []u8) Io.Reader.Error!usize {
+                const n = container.readSome(self.inner, dest) catch |e| switch (e) {
+                    error.EndOfStream => return 0,
+                    error.ReadFailed => return error.ReadFailed,
+                };
+                self.seen +|= n;
+                if (self.hashes) |*fh| fh.update(dest[0..n]);
+                self.w.feed(self.obj, dest[0..n]) catch return error.ReadFailed;
+                return n;
+            }
+        };
+
+        var hash_tee: HashTee = .{
+            .w = w,
+            .obj = obj,
+            .inner = r,
+            .hashes = hashscan.FileHashes.init(&p.engine.hashes, known_size),
+            .interface = .{ .vtable = container.fillVTable(HashTee), .buffer = tee_buf, .seek = 0, .end = 0 },
+        };
+
+        p.probe.walks += 1;
+        frame.child_type = t;
+        frame.cdb_type = layerscan.cdbRootType(t);
+        frame.walking = true;
+        var cursor: archive.Cursor = .{
+            .w = w,
+            .reader = &hash_tee.interface,
+            .container_type = t,
+            .container_size = known_size,
+        };
+        const walked = switch (fmt) {
+            .tar => tar_fmt.walk(w, &cursor),
+            .cpio => cpio_fmt.walk(w, &cursor),
+            else => unreachable,
+        };
+        frame.walking = false;
+        walked catch |err| {
+            if (p.settled) return err;
+        };
+        if (frame.window_refused) return p.limited(.big_window_budget, t, .raw);
+        if (p.settled) return true;
+        if (w.halt != null) return error.Halted;
+
+        // Drain any remaining tar/cpio trailer bytes so MaxScanSize and whole-file hashes see
+        // the complete decompressed stream.
+        try w.drain(&hash_tee.interface);
+        if (p.settled) return true;
+
+        if (hash_tee.hashes) |*fh| {
+            if (hash_tee.seen == known_size) {
+                switch (fh.finish(&p.engine.hashes)) {
+                    .infected => |sig| return p.found(.{
+                        .kind = .file_hash,
+                        .sig = sig,
+                        .start = 0,
+                        .end = known_size,
+                        .type = t,
+                        .bytes = &.{},
+                    }),
+                    .allowed => return true,
+                    .limited => |ev| p.tracker.note(ev),
+                    .clean => {},
+                }
+            }
+        }
+        return true;
     }
 
     /// Feed `view` to the walker in `feed_block` pieces.
@@ -2117,6 +2245,124 @@ test "a decompressed tar or cpio is checked with its decoded size (cdb.case pins
         try testing.expectEqual(result_mod.Kind.container_meta, r.kind);
         try testing.expectEqualStrings(case.path, r.pathText());
         try testing.expect(!r.hasEvent(.container_size_unknown));
+    }
+}
+
+test "large known-size tar.gz scans through a stream without spilling, keeping cdb size pins and detections (#124)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Build a 10 MiB ustar tar containing 20 x 512 KiB clean members + an EICAR member, then
+    // wrap it in a single-member stored-block gzip stream with an exact RFC 1952 ISIZE trailer.
+    const member_count: usize = 20;
+    const member_len: usize = 512 * 1024;
+    const eicar = builtin_rules.eicar;
+    const eicar_padded = (eicar.len + 511) & ~@as(usize, 511);
+    const tar_len: usize = member_count * (512 + member_len) + 512 + eicar_padded + 1024;
+
+    const tar_buf = try gpa.alloc(u8, tar_len);
+    defer gpa.free(tar_buf);
+    @memset(tar_buf, 0);
+    var tar_off: usize = 0;
+    for (0..member_count) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "part-{d:0>2}.bin", .{i}) catch unreachable;
+        tarHeader(tar_buf[tar_off..][0..512], name, member_len);
+        @memset(tar_buf[tar_off + 512 ..][0..member_len], 'A');
+        tar_off += 512 + member_len;
+    }
+    tarHeader(tar_buf[tar_off..][0..512], "eicar.com", eicar.len);
+    @memcpy(tar_buf[tar_off + 512 ..][0..eicar.len], eicar);
+
+    // Valid RFC 1952 gzip wrapping stored deflate blocks (10 MiB compresses cleanly in microseconds).
+    const max_block: usize = 65535;
+    const n_blocks = (tar_len + max_block - 1) / max_block;
+    const gz = try gpa.alloc(u8, 10 + n_blocks * 5 + tar_len + 8);
+    defer gpa.free(gz);
+    @memcpy(gz[0..10], &[_]u8{ 0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3 });
+    var pos: usize = 10;
+    var off: usize = 0;
+    var crc = std.hash.Crc32.init();
+    crc.update(tar_buf);
+    while (off < tar_len) {
+        const chunk = @min(max_block, tar_len - off);
+        const last: u8 = if (off + chunk == tar_len) 1 else 0;
+        gz[pos] = last;
+        std.mem.writeInt(u16, gz[pos + 1 ..][0..2], @intCast(chunk), .little);
+        std.mem.writeInt(u16, gz[pos + 3 ..][0..2], ~@as(u16, @intCast(chunk)), .little);
+        pos += 5;
+        @memcpy(gz[pos..][0..chunk], tar_buf[off..][0..chunk]);
+        pos += chunk;
+        off += chunk;
+    }
+    std.mem.writeInt(u32, gz[pos..][0..4], crc.final(), .little);
+    std.mem.writeInt(u32, gz[pos + 4 ..][0..4], @intCast(tar_len), .little);
+
+    // 1. EICAR inside the 10 MiB tar.gz is detected with ZERO spill files created.
+    {
+        var engine = try testEngine(tmp.dir, "targz_eicar.zavdb", true, &.{});
+        defer engine.close(gpa);
+        const p = try Pipeline.init(gpa, io, &engine);
+        defer p.deinit();
+        p.spill_dir = tmp.dir;
+        const spills_before = @import("source.zig").Spill.counts.created.load(.monotonic);
+        const r = p.scanSource(.{ .memory = gz }, "big.tar.gz");
+        const spills_after = @import("source.zig").Spill.counts.created.load(.monotonic);
+        try testing.expectEqual(result_mod.Verdict.found, r.verdict);
+        try testing.expectEqualStrings("big.tar.gz/big.tar/eicar.com", r.pathText());
+        try testing.expectEqual(@as(u32, 0), p.walker.spills);
+        try testing.expectEqual(spills_before, spills_after);
+    }
+
+    // 2. `.cdb` container-size pin on the 10 MiB tar.gz matches without spilling or raising container_size_unknown.
+    {
+        var cdb_line_buf: [160]u8 = undefined;
+        const cdb_line = std.fmt.bufPrint(&cdb_line_buf, "Big.TarGz.Cdb:CL_TYPE_POSIX_TAR:{d}:^eicar\\.com$:*:*:*:*:*:*\n", .{tar_len}) catch unreachable;
+        var engine = try testEngine(tmp.dir, "targz_cdb.zavdb", false, &.{.{ "t.cdb", cdb_line }});
+        defer engine.close(gpa);
+        const p = try Pipeline.init(gpa, io, &engine);
+        defer p.deinit();
+        p.spill_dir = tmp.dir;
+        const spills_before = @import("source.zig").Spill.counts.created.load(.monotonic);
+        const r = p.scanSource(.{ .memory = gz }, "big.tar.gz");
+        const spills_after = @import("source.zig").Spill.counts.created.load(.monotonic);
+        try testing.expectEqual(result_mod.Verdict.found, r.verdict);
+        try testing.expectEqualStrings("Big.TarGz.Cdb", r.nameText());
+        try testing.expectEqual(result_mod.Kind.container_meta, r.kind);
+        try testing.expect(!r.hasEvent(.container_size_unknown));
+        try testing.expectEqual(@as(u32, 0), p.walker.spills);
+        try testing.expectEqual(spills_before, spills_after);
+    }
+
+    // 3. Compare known-size streaming (0 spills) against unknown-size spill (1 spill) on the
+    //    same 10 MiB tar.gz payload and verify identical verdicts.
+    {
+        var engine = try testEngine(tmp.dir, "targz_cmp.zavdb", true, &.{});
+        defer engine.close(gpa);
+        const p = try Pipeline.init(gpa, io, &engine);
+        defer p.deinit();
+        p.spill_dir = tmp.dir;
+
+        const t0 = Io.Clock.awake.now(io);
+        const streamed = p.scanSource(.{ .memory = gz }, "big.tar.gz");
+        const stream_us: u64 = @intCast(@divTrunc(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds, 1000));
+        try testing.expectEqual(result_mod.Verdict.found, streamed.verdict);
+        try testing.expectEqual(@as(u32, 0), p.walker.spills);
+
+        // Zero ISIZE to simulate the pre-#124 unknown-size spill path.
+        const saved_isize = gz[gz.len - 4 ..][0..4].*;
+        defer gz[gz.len - 4 ..][0..4].* = saved_isize;
+        @memset(gz[gz.len - 4 ..][0..4], 0);
+
+        const t1 = Io.Clock.awake.now(io);
+        const spilled = p.scanSource(.{ .memory = gz }, "big.tar.gz");
+        const spill_us: u64 = @intCast(@divTrunc(t1.durationTo(Io.Clock.awake.now(io)).nanoseconds, 1000));
+        try testing.expectEqual(result_mod.Verdict.found, spilled.verdict);
+        try testing.expectEqualStrings(streamed.pathText(), spilled.pathText());
+        try testing.expectEqual(@as(u32, 1), p.walker.spills);
+        std.debug.print("tar.gz 10 MiB: stream={d}us (0 spills, 0 spill bytes) vs spill={d}us (1 spill, {d} spill bytes)\n", .{ stream_us, spill_us, tar_len });
     }
 }
 
@@ -3338,6 +3584,9 @@ test "a container record (.cdb) parsed from a spill a cut made partly zero is li
     binaryFill(tar[1536..][0..big]);
     const gz = try gzipStored(gpa, tar);
     defer gpa.free(gz);
+    // Clear ISIZE so the stream's size is unknown and `Pipeline` materialises to a spill
+    // (known-size tar.gz streams directly without spilling since #124).
+    std.mem.writeInt(u32, gz[gz.len - 4 ..][0..4], 0, .little);
 
     const whole = try scanWritten(p, tmp.dir, "meta.tar.gz", gz);
     try testing.expectEqual(result_mod.Verdict.found, whole.verdict);

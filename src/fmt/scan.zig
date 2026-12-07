@@ -19,6 +19,7 @@ const Error = container.Error;
 const detect = @import("detect.zig");
 const Format = detect.Format;
 const decode = @import("decode.zig");
+const gzip = @import("gzip.zig");
 const archive = @import("archive.zig");
 const tar = @import("tar.zig");
 const cpio = @import("cpio.zig");
@@ -91,7 +92,8 @@ fn walkFormat(w: *Walker, obj: *Object, src: Source) Error!void {
         .gzip, .bzip2, .xz, .zstd => {
             const buf = w.alloc(u8, container.block_len) orelse return;
             var sr: container.SourceReader = .init(w.io, src, buf);
-            try decompress(w, obj, &sr.interface, &sr.pulled);
+            const size_hint: ?u64 = if (obj.format == .gzip) gzip.trailerSize(w.io, src) else null;
+            try decompressWithSize(w, obj, &sr.interface, &sr.pulled, size_hint, size_hint != null);
         },
         .tar => {
             var cursor: archive.Cursor = .{ .w = w, .positional = src };
@@ -445,6 +447,10 @@ fn innerName(name: []const u8, format: Format) []const u8 {
 
 /// Decode a compression wrapper read from `in` and scan its output as one stream child.
 fn decompress(w: *Walker, obj: *const Object, in: *Io.Reader, pulled: *const u64) Error!void {
+    return decompressWithSize(w, obj, in, pulled, null, false);
+}
+
+fn decompressWithSize(w: *Walker, obj: *const Object, in: *Io.Reader, pulled: *const u64, size_hint: ?u64, size_known: bool) Error!void {
     const codec: decode.Codec = switch (obj.format) {
         .gzip => .gzip,
         .bzip2 => .bzip2,
@@ -452,7 +458,7 @@ fn decompress(w: *Walker, obj: *const Object, in: *Io.Reader, pulled: *const u64
         .zstd => .zstd,
         else => unreachable,
     };
-    try decode.childFrom(w, codec, in, pulled, innerName(obj.name, obj.format), null, .decompressed);
+    try decode.childFromKnown(w, codec, in, pulled, innerName(obj.name, obj.format), size_hint, size_known, .decompressed);
 }
 
 // ---------------------------------------------------------------------------------------------

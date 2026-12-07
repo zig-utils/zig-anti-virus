@@ -43,8 +43,23 @@ pub fn childFrom(
     size_hint: ?u64,
     kind: container.Kind,
 ) Error!void {
+    return childFromKnown(w, codec, in, pulled, name, size_hint, false, kind);
+}
+
+/// Like `childFrom`, also marking whether `size_hint` is a known container size carried into
+/// sequential stream cursors (`.tar`, `.cpio`) so large children can stream without spilling.
+pub fn childFromKnown(
+    w: *Walker,
+    codec: Codec,
+    in: *Io.Reader,
+    pulled: *const u64,
+    name: []const u8,
+    size_hint: ?u64,
+    size_known: bool,
+    kind: container.Kind,
+) Error!void {
     const meter_buf = w.alloc(u8, container.block_len) orelse return;
-    const c: Child = .{ .w = w, .in = in, .pulled = pulled, .meter_buf = meter_buf, .name = name, .size_hint = size_hint, .kind = kind };
+    const c: Child = .{ .w = w, .in = in, .pulled = pulled, .meter_buf = meter_buf, .name = name, .size_hint = size_hint, .size_known = size_known, .kind = kind };
     // One frame per codec, each never inlined: this frame recurs once per decoded level of a
     // nest, and holding every codec's decoder at once (as one function's locals do in Debug,
     // where they do not share stack slots) would put each level's whole set on the stack.
@@ -66,6 +81,7 @@ const Child = struct {
     meter_buf: []u8,
     name: []const u8,
     size_hint: ?u64,
+    size_known: bool = false,
     kind: container.Kind,
 };
 
@@ -75,7 +91,7 @@ noinline fn gzipChild(c: Child) Error!void {
     const window = w.alloc(u8, gzip.window_len) orelse return;
     var dec = gzip.Decoder.init(in, window);
     var meter: container.Meter = .init(w, &dec.interface, c.pulled, c.meter_buf);
-    try emit(w, c.name, &meter, c.size_hint, c.kind);
+    try emit(w, c.name, &meter, c.size_hint, c.size_known, c.kind);
     if (dec.err) |e| if (meter.tripped == null) w.notice(.malformed, @errorName(e));
 }
 
@@ -85,7 +101,7 @@ noinline fn deflateChild(c: Child) Error!void {
     const window = w.alloc(u8, gzip.window_len) orelse return;
     var dec = inflate.Inflate.init(in, .raw, window);
     var meter: container.Meter = .init(w, &dec.interface, c.pulled, c.meter_buf);
-    try emit(w, c.name, &meter, c.size_hint, c.kind);
+    try emit(w, c.name, &meter, c.size_hint, c.size_known, c.kind);
     if (dec.err) |e| if (meter.tripped == null) w.notice(.malformed, @errorName(e));
 }
 
@@ -102,7 +118,7 @@ noinline fn bzip2Child(c: Child) Error!void {
     const tables = w.scratch.allocator().create(bzip2.Decoder.TablesType) catch return w.limit(.memory);
     var dec = bzip2.Decoder.init(in, tt, tables, &.{}) catch |e| return w.notice(.malformed, @errorName(e));
     var meter: container.Meter = .init(w, &dec.interface, c.pulled, c.meter_buf);
-    try emit(w, c.name, &meter, c.size_hint, c.kind);
+    try emit(w, c.name, &meter, c.size_hint, c.size_known, c.kind);
     if (dec.err) |e| if (meter.tripped == null) switch (e) {
         error.Randomised => w.notice(.unsupported, "bzip2: randomised block"),
         else => w.notice(.malformed, @errorName(e)),
@@ -125,7 +141,7 @@ noinline fn xzChild(c: Child) Error!void {
     const probs = w.alloc(u16, lzma.Lzma2.probs_len) orelse return;
     var dec = xz.Decoder.init(in, dict, probs, &.{}, &.{});
     var meter: container.Meter = .init(w, &dec.interface, c.pulled, c.meter_buf);
-    try emit(w, c.name, &meter, c.size_hint, c.kind);
+    try emit(w, c.name, &meter, c.size_hint, c.size_known, c.kind);
     if (dec.err) |e| if (meter.tripped == null) switch (e) {
         error.Unsupported => w.notice(.unsupported, "xz: filter chain"),
         error.DictTooLarge => w.limit(.window_size),
@@ -147,7 +163,7 @@ noinline fn zstdChild(c: Child) Error!void {
     const buffer = w.alloc(u8, s.buffer_len) orelse return;
     var dec = zstd.decode.Decoder.init(in, buffer, s.window_len);
     var meter: container.Meter = .init(w, &dec.interface, c.pulled, c.meter_buf);
-    try emit(w, c.name, &meter, c.size_hint, c.kind);
+    try emit(w, c.name, &meter, c.size_hint, c.size_known, c.kind);
     if (dec.err) |e| if (meter.tripped == null) switch (e) {
         error.WindowOversize => w.limit(.window_size),
         error.DictionaryIdFlagUnsupported => w.notice(.unsupported, "zstd: dictionary"),
@@ -174,10 +190,10 @@ noinline fn lzmaZipChild(c: Child) Error!void {
     var dict: lzma.Dict = .{ .buf = dict_buf };
     var dec = lzma.Alone.init(in, header, c.size_hint, probs, &dict, &.{}) catch |e| return w.notice(.malformed, @errorName(e));
     var meter: container.Meter = .init(w, &dec.interface, c.pulled, c.meter_buf);
-    try emit(w, c.name, &meter, c.size_hint, c.kind);
+    try emit(w, c.name, &meter, c.size_hint, c.size_known, c.kind);
     if (dec.err) |e| if (meter.tripped == null) w.notice(.malformed, @errorName(e));
 }
 
-fn emit(w: *Walker, name: []const u8, meter: *container.Meter, size_hint: ?u64, kind: container.Kind) Error!void {
-    try w.child(name, .{ .stream = .{ .reader = &meter.interface, .len_hint = size_hint } }, kind);
+fn emit(w: *Walker, name: []const u8, meter: *container.Meter, size_hint: ?u64, size_known: bool, kind: container.Kind) Error!void {
+    try w.child(name, .{ .stream = .{ .reader = &meter.interface, .len_hint = size_hint, .size_known = size_known } }, kind);
 }

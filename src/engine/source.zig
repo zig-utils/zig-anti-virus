@@ -21,6 +21,13 @@ pub const Source = union(enum) {
         reader: *Io.Reader,
         /// Declared length if known (an untrusted header value; treat as a hint).
         len_hint: ?u64 = null,
+        /// True when `len_hint` comes from a container header/trailer whose declared size
+        /// lets sequential archive cursors (`.tar`, `.cpio`) stream without materialising.
+        size_known: bool = false,
+
+        pub fn knownLen(st: Stream) ?u64 {
+            return if (st.size_known) st.len_hint else null;
+        }
     };
 
     pub const ReadError = error{NotSeekable} || Io.File.ReadPositionalError;
