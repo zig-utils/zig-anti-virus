@@ -145,10 +145,11 @@ fn detectAarch64() Features {
             // With libc linked, glibc's startup runs instead of Zig's, which never records the
             // auxiliary vector, so `std.os.linux.getauxval` answers 0 for everything and every
             // CPU looked like it had no crypto extensions. Ask libc in that case.
+            const at_hwcap = if (@hasDecl(std.elf, "AT_HWCAP")) std.elf.AT_HWCAP else std.elf.AT.HWCAP;
             const hwcap: usize = if (builtin.link_libc)
-                @intCast(std.c.getauxval(std.elf.AT_HWCAP))
+                @intCast(std.c.getauxval(at_hwcap))
             else
-                std.os.linux.getauxval(std.elf.AT_HWCAP);
+                std.os.linux.getauxval(at_hwcap);
             return .{
                 .aarch64_aes = hwcap & (1 << 3) != 0, // HWCAP_AES
                 .aarch64_sha1 = hwcap & (1 << 5) != 0, // HWCAP_SHA1

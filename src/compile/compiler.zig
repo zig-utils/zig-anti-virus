@@ -408,8 +408,9 @@ pub const Compiler = struct {
         var buf: [64 * 1024]u8 = undefined;
         var r = file.reader(io, &buf);
         try r.seekTo(cvd.header_len);
-        var visitor: IgnoreVisitor = .{ .compiler = c };
-        cvd.walk(c.gpa, header, &r.interface, .{}, &visitor) catch |err| switch (err) {
+        const walk_opts: cvd.WalkOptions = .{ .require_info = !(options.kind == .cld and options.allow_unverified) };
+        var visitor: IgnoreVisitor = .{ .compiler = c, .stop_from_info = walk_opts.require_info };
+        cvd.walk(c.gpa, header, &r.interface, walk_opts, &visitor) catch |err| switch (err) {
             error.WalkDone => {},
             else => |e| return e,
         };
@@ -419,8 +420,10 @@ pub const Compiler = struct {
     const IgnoreVisitor = struct {
         compiler: *Compiler,
         remaining: usize = 0,
+        stop_from_info: bool = true,
 
         pub fn infoListed(v: *IgnoreVisitor, info: *const cvd.Info) !void {
+            if (!v.stop_from_info) return;
             for (info.entries) |e| {
                 if (eql(extension(e.name), "ign2")) v.remaining += 1;
             }
@@ -432,8 +435,10 @@ pub const Compiler = struct {
             const c = v.compiler;
             const text = try reader.allocRemaining(c.arena.allocator(), .limited(small_source_limit));
             try c.addIgnoreList(text);
-            v.remaining -= 1;
-            if (v.remaining == 0) return error.WalkDone;
+            if (v.stop_from_info) {
+                v.remaining -= 1;
+                if (v.remaining == 0) return error.WalkDone;
+            }
         }
     };
 
@@ -448,8 +453,9 @@ pub const Compiler = struct {
         var buf: [64 * 1024]u8 = undefined;
         var r = file.reader(io, &buf);
         try r.seekTo(cvd.header_len);
+        const walk_opts: cvd.WalkOptions = .{ .require_info = !(options.kind == .cld and options.allow_unverified) };
         var visitor: MemberVisitor = .{ .compiler = c };
-        try cvd.walk(c.gpa, header, &r.interface, .{}, &visitor);
+        try cvd.walk(c.gpa, header, &r.interface, walk_opts, &visitor);
 
         const stem = std.fs.path.stem(sub_path);
         if (std.mem.startsWith(u8, stem, "main")) c.sources.clamav_main = header.version;
