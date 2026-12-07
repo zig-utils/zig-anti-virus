@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.1 - 2026-12-07
+
+- fix(zon): point zig-xml and zig-mime tarballs at registry.pantry.dev (f6b32d0)
+
 ## v0.5.0 - 2026-12-07
 
 - docs: add daemon/migration, C ABI, and measured benchmark README for zav release (35fc8f5)

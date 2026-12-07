@@ -1,6 +1,6 @@
 .{
     .name = .zig_anti_virus,
-    .version = "0.5.0",
+    .version = "0.5.1",
     .fingerprint = 0x4aecc9211b719be1, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.0-dev.1857",
 
