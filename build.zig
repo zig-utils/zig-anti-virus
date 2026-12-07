@@ -583,6 +583,26 @@ pub fn build(b: *std.Build) void {
         e12_step.dependOn(&b.addInstallArtifact(e12_exe, .{}).step);
         e12_step.dependOn(&run_e12.step);
     }
+
+    // E14: 1,000 concurrent 1 MiB INSTREAM connections and 256 concurrent mixed streams (P6.20, #78).
+    {
+        const e14_mod = b.createModule(.{
+            .root_source_file = b.path("bench/e14_concurrency.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zav", .module = zav }},
+        });
+        e14_mod.link_libc = true;
+        const e14_exe = b.addExecutable(.{
+            .name = "e14-concurrency",
+            .root_module = e14_mod,
+        });
+        const run_e14 = b.addRunArtifact(e14_exe);
+        run_e14.addPassthruArgs();
+        const e14_step = b.step("e14-concurrency", "Run E14 1000-connection INSTREAM concurrency benchmark against zavd");
+        e14_step.dependOn(&b.addInstallArtifact(e14_exe, .{}).step);
+        e14_step.dependOn(&run_e14.step);
+    }
 }
 
 /// The engine module built ReleaseFast, for the benchmarks, whatever -Doptimize says.

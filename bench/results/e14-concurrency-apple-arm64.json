@@ -1,0 +1,32 @@
+{
+  "experiment": "E14",
+  "os": "macos",
+  "arch": "aarch64",
+  "workers": 16,
+  "single_stream_mixed": { "count": 64, "p50_ms": 0.949, "p99_ms": 9.055 },
+  "concurrent_256_mixed": {
+    "total": 256,
+    "ok": 240,
+    "found": 16,
+    "failed": 0,
+    "p50_ms": 104.119,
+    "p95_ms": 209.454,
+    "p99_ms": 281.280,
+    "p99_vs_single_ratio": 31.06,
+    "wall_ms": 314.2,
+    "peak_private_dirty_bytes": 29852440,
+    "peak_rss_bytes": 30867456
+  },
+  "concurrent_1000_1mib": {
+    "total": 1000,
+    "ok": 1000,
+    "failed": 0,
+    "p50_ms": 8811.165,
+    "p95_ms": 12967.447,
+    "p99_ms": 13120.619,
+    "wall_ms": 13149.1,
+    "peak_private_dirty_bytes": 32932632,
+    "peak_rss_bytes": 33947648
+  },
+  "stream_limit_error_compat": true
+}
