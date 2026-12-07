@@ -85,6 +85,22 @@ pub const Cache = struct {
         sc.insertHost(&key, engine_cache.flag_host_check_clean);
     }
 
+    /// Record a verified package/integrity digest match for `st` into the shared persisted
+    /// engine cache. Callers MUST only invoke this after the computed digest matches the
+    /// expected reference digest.
+    pub fn markHostIntegrityOk(c: *Cache, st: sys.Stat, check_tag: u64) void {
+        const sc = c.engine_cache orelse return;
+        const key = hostCacheKey(st, check_tag);
+        sc.insertHost(&key, engine_cache.flag_host_check_clean | engine_cache.flag_host_integrity_ok);
+    }
+
+    /// Ask whether `st` was previously verified as integrity-ok under `check_tag`.
+    pub fn isHostIntegrityOk(c: *const Cache, st: sys.Stat, check_tag: u64) bool {
+        const sc = c.engine_cache orelse return false;
+        const key = hostCacheKey(st, check_tag);
+        return sc.probeHost(&key, engine_cache.flag_host_integrity_ok);
+    }
+
     pub fn deinit(c: *Cache) void {
         c.map.deinit(c.gpa);
     }
@@ -171,17 +187,75 @@ pub fn digestLen(algo: Algo) usize {
     };
 }
 
-/// Hash a file under the host root with `algo`, through the cache when given. Returns the digest
-/// in `out` and whether it came from the cache.
+/// Stat an already-opened file descriptor into `sys.Stat` so cache keys come from the opened
+/// file itself rather than a pre-open path stat that could race a replacement.
+fn fstatOpened(io: std.Io, file: std.Io.File) !sys.Stat {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        const mask = linux.STATX{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .GID = true, .INO = true, .SIZE = true, .MTIME = true, .CTIME = true };
+        while (true) {
+            switch (linux.errno(linux.statx(file.handle, "", linux.AT.EMPTY_PATH, mask, &stx))) {
+                .SUCCESS => return .{
+                    .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
+                    .ino = stx.ino,
+                    .nlink = stx.nlink,
+                    .mode = stx.mode,
+                    .uid = stx.uid,
+                    .gid = stx.gid,
+                    .size = stx.size,
+                    .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec,
+                    .ctime_ns = @as(i128, stx.ctime.sec) * std.time.ns_per_s + stx.ctime.nsec,
+                },
+                .INTR => continue,
+                else => break,
+            }
+        }
+    } else if (builtin.os.tag == .macos) {
+        var raw: std.c.Stat = undefined;
+        if (std.c.fstat(file.handle, &raw) == 0) {
+            const st = std.Io.Threaded.statFromPosix(&raw);
+            return .{
+                .dev = @bitCast(@as(i64, raw.dev)),
+                .ino = @intCast(st.inode),
+                .nlink = @intCast(raw.nlink),
+                .mode = @intCast(raw.mode),
+                .uid = raw.uid,
+                .gid = raw.gid,
+                .size = st.size,
+                .mtime_ns = st.mtime.nanoseconds,
+                .ctime_ns = st.ctime.nanoseconds,
+            };
+        }
+    }
+    const st = try file.stat(io);
+    return .{
+        .dev = 0,
+        .ino = @intCast(st.inode),
+        .nlink = st.nlink,
+        .mode = 0o100644,
+        .uid = 0,
+        .gid = 0,
+        .size = st.size,
+        .mtime_ns = st.mtime.nanoseconds,
+        .ctime_ns = st.ctime.nanoseconds,
+    };
+}
+
+/// Hash a file under the host root with `algo`, through the cache when given. Opens the file
+/// first and keys the cache from the opened descriptor's own stat (P6.40), verifying the
+/// closing stat matches before storing. Never records `flag_host_integrity_ok` here; callers
+/// call `Cache.markHostIntegrityOk` only after the digest matches the expected value.
 pub fn digestFile(h: Host, path: []const u8, algo: Algo, cache: ?*Cache, out: *[64]u8) !struct { digest: []const u8, cached: bool, stat: sys.Stat } {
-    const st = try h.stat(path, true);
+    var file = try h.root.openFile(h.io, Host.rel(path), .{});
+    defer file.close(h.io);
+    const st = try fstatOpened(h.io, file);
     if (cache) |c| if (c.lookup(st, algo)) |d| {
         c.bytes_skipped +|= st.size;
         @memcpy(out[0..d.len], d);
         return .{ .digest = out[0..d.len], .cached = true, .stat = st };
     };
-    var file = try h.root.openFile(h.io, Host.rel(path), .{});
-    defer file.close(h.io);
     var read_buf: [64 * 1024]u8 = undefined;
     var reader = file.reader(h.io, &read_buf);
     var total_read: u64 = 0;
@@ -208,12 +282,13 @@ pub fn digestFile(h: Host, path: []const u8, algo: Algo, cache: ?*Cache, out: *[
             hasher.final(out[0..H.digest_length]);
         },
     }
+    const end_st = fstatOpened(h.io, file) catch st;
+    const unchanged = end_st.ino == st.ino and end_st.size == st.size and
+        end_st.mtime_ns == st.mtime_ns and end_st.ctime_ns == st.ctime_ns;
     if (cache) |c| {
         c.bytes_read +|= total_read;
-        try c.store(st, algo, out[0..len]);
-        if (c.engine_cache) |sc| {
-            const key = Cache.hostCacheKey(st, @backingInt(algo));
-            sc.insertHost(&key, engine_cache.flag_host_check_clean | engine_cache.flag_host_integrity_ok);
+        if (unchanged) {
+            try c.store(st, algo, out[0..len]);
         }
     }
     return .{ .digest = out[0..len], .cached = false, .stat = st };
@@ -295,6 +370,8 @@ test "host_cache P7.10: shared engine scan cache isolates host vs malware verdic
         .bucket_count = 64,
         .now_ns_fn = Clock.now,
         .now_ns_ctx = &future_now,
+        .allow_non_linux_for_test = true,
+        .allow_mount_for_test = true,
     });
     defer sc.close();
 
@@ -320,6 +397,10 @@ test "host_cache P7.10: shared engine scan cache isolates host vs malware verdic
         const host_key = Cache.hostCacheKey(st0, 0x7001);
         try std.testing.expect(sc.probeHost(&host_key, engine_cache.flag_host_check_clean));
         try std.testing.expect(!sc.probe(&host_key));
+        // digestFile alone MUST NOT mark flag_host_integrity_ok before the caller verifies a digest match.
+        try std.testing.expect(!c1.isHostIntegrityOk(st0, @backingInt(Algo.sha256)));
+        c1.markHostIntegrityOk(st0, @backingInt(Algo.sha256));
+        try std.testing.expect(c1.isHostIntegrityOk(st0, @backingInt(Algo.sha256)));
         // Inserting malware-clean for the same key preserves both verdict bits.
         sc.insert(&host_key);
         try std.testing.expect(sc.probe(&host_key));

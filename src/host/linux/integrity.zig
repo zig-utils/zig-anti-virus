@@ -84,7 +84,10 @@ fn checkPackageFiles(s: *scan.Scan) !void {
             else => continue,
         };
         verified += 1;
-        if (std.mem.eql(u8, got.digest, want)) continue;
+        if (std.mem.eql(u8, got.digest, want)) {
+            s.file_cache.markHostIntegrityOk(got.stat, @backingInt(algo));
+            continue;
+        }
         const pkg = db.packages.items[ref.pkg];
         try s.add(.{
             .severity = .high,
