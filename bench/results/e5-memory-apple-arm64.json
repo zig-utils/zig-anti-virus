@@ -1,0 +1,33 @@
+{
+  "experiment": "E5",
+  "os": "macos",
+  "arch": "aarch64",
+  "workers": 16,
+  "reloads": 100,
+  "reloads_ok": 100,
+  "targets_bytes": {
+    "idle_private_dirty": 25165824,
+    "nominal_private_dirty": 67108864,
+    "reload_delta": 2097152
+  },
+  "idle": { "private_dirty_bytes": 5473048, "rss_bytes": 6242304, "pss_bytes": 5473048, "pass": true },
+  "nominal": { "private_dirty_bytes": 23184152, "rss_bytes": 24199168, "pss_bytes": 23184152, "scans_ok": 8892, "scans_err": 0, "pass": true },
+  "peak_pressure": { "private_dirty_bytes": 32375624, "rss_bytes": 51937280, "pss_bytes": 32375624, "scans_ok": 445, "scans_err": 0 },
+  "reload_under_load": {
+    "pre_private_dirty_bytes": 32359216,
+    "peak_private_dirty_bytes": 33883000,
+    "post_private_dirty_bytes": 33883000,
+    "post_delta_bytes": 1523784,
+    "peak_delta_bytes": 1523784,
+    "scans_ok": 56,
+    "scans_err": 0,
+    "pass": true
+  },
+  "scan_cache": {
+    "inserts": 500000,
+    "before_private_dirty_bytes": 4112840,
+    "mid_private_dirty_bytes": 4112840,
+    "after_private_dirty_bytes": 4112840,
+    "private_dirty_delta_bytes": 0
+  }
+}

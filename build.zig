@@ -523,6 +523,26 @@ pub fn build(b: *std.Build) void {
         harness_step.dependOn(&b.addInstallArtifact(harness_exe, .{}).step);
         harness_step.dependOn(&run_harness.step);
     }
+
+    // E5: idle/nominal/peak memory, 100x live reload delta, and scan-cache dirty-page stability (P6.16, #74).
+    {
+        const e5_mod = b.createModule(.{
+            .root_source_file = b.path("bench/e5_memory.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zav", .module = zav }},
+        });
+        e5_mod.link_libc = true;
+        const e5_exe = b.addExecutable(.{
+            .name = "e5-memory",
+            .root_module = e5_mod,
+        });
+        const run_e5 = b.addRunArtifact(e5_exe);
+        run_e5.addPassthruArgs();
+        const e5_step = b.step("e5-memory", "Run E5 memory and 100x reload benchmark against zavd");
+        e5_step.dependOn(&b.addInstallArtifact(e5_exe, .{}).step);
+        e5_step.dependOn(&run_e5.step);
+    }
 }
 
 /// The engine module built ReleaseFast, for the benchmarks, whatever -Doptimize says.

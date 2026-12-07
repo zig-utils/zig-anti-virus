@@ -143,6 +143,17 @@ pub fn main(init: std.process.Init) !void {
     }
     if (!clamd.is_posix) return error.UnsupportedPlatform;
 
+    // Ignore SIGPIPE so abruptly closed client sockets return EPIPE instead of killing zavd.
+    const ign_action: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(posix.SIG.PIPE, &ign_action, null);
+
+    const worker_count: usize = @max(1, @min(@as(usize, cfg.max_threads), 64));
+    const queue_cap: usize = @max(@as(usize, cfg.max_connection_queue_length), 2048);
+
     const store = try zav.rt.epoch.EngineStore.open(
         gpa,
         io,
@@ -150,9 +161,11 @@ pub fn main(init: std.process.Init) !void {
         db_file,
         .{ .allow_unsigned = allow_unsigned },
         false,
-        1,
+        worker_count,
     );
     defer store.deinit();
+
+    var shared_budget = zav.engine.budget.Budget.init(cfg.big_window_budget_bytes);
 
     var version_buf: [32]u8 = undefined;
     const version_text = try std.fmt.bufPrint(&version_buf, "{f}", .{zav.version});
@@ -165,14 +178,8 @@ pub fn main(init: std.process.Init) !void {
         .db_path = db_file,
         .version_text = version_text,
         .stream_max_length = stream_max_length,
-        .max_threads = cfg.max_threads,
+        .max_threads = @intCast(worker_count),
     };
-
-    const g0 = store.enter(0);
-    const pipeline = try zav.engine.scan.Pipeline.init(gpa, io, g0.engine);
-    g0.leave();
-    defer pipeline.deinit();
-    pipeline.limits = cfg.toLimits();
 
     const listen_fd = if (effective_unix) |path|
         try openUnixListener(path)
@@ -180,15 +187,179 @@ pub fn main(init: std.process.Init) !void {
         try openTcpListener(effective_tcp.?);
     defer _ = c.close(listen_fd);
 
+    var queue = try ConnQueue.init(gpa, queue_cap);
+    defer queue.deinit(gpa);
+
+    const limits = cfg.toLimits();
+
+    if (worker_count == 1) {
+        const g0 = store.enter(0);
+        const pipeline = try zav.engine.scan.Pipeline.init(gpa, io, g0.engine);
+        g0.leave();
+        defer pipeline.deinit();
+        pipeline.limits = limits;
+        pipeline.budget = &shared_budget;
+
+        while (!server.isShuttingDown()) {
+            const client_fd = acceptWithShutdown(listen_fd, &server) orelse continue;
+            if (client_fd < 0) break;
+            defer _ = c.close(client_fd);
+            _ = server.active_threads.fetchAdd(1, .acq_rel);
+            defer _ = server.active_threads.fetchSub(1, .acq_rel);
+            clamd.handleConnection(&server, client_fd, 0, pipeline) catch {};
+        }
+        return;
+    }
+
+    const threads = try gpa.alloc(std.Thread, worker_count);
+    defer gpa.free(threads);
+    const args_arr = try gpa.alloc(WorkerArgs, worker_count);
+    defer gpa.free(args_arr);
+
+    var spawned: usize = 0;
+    errdefer {
+        queue.close(io);
+        for (threads[0..spawned]) |t| t.join();
+    }
+    for (0..worker_count) |wid| {
+        args_arr[wid] = .{
+            .gpa = gpa,
+            .io = io,
+            .server = &server,
+            .queue = &queue,
+            .shared_budget = &shared_budget,
+            .limits = limits,
+            .worker_id = wid,
+        };
+        threads[wid] = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{&args_arr[wid]});
+        spawned += 1;
+    }
+
     while (!server.isShuttingDown()) {
-        const client_fd = c.accept(listen_fd, null, null);
-        if (client_fd < 0) {
-            if (posix.errno(client_fd) == .INTR) continue;
+        const client_fd = acceptWithShutdown(listen_fd, &server) orelse continue;
+        if (client_fd < 0) break;
+        if (!queue.push(io, client_fd, &server)) {
+            _ = c.close(client_fd);
             break;
         }
-        defer _ = c.close(client_fd);
-        clamd.handleConnection(&server, client_fd, 0, pipeline) catch {};
     }
+
+    queue.close(io);
+    for (threads[0..spawned]) |t| t.join();
+}
+
+const WorkerArgs = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    server: *clamd.Server,
+    queue: *ConnQueue,
+    shared_budget: *zav.engine.budget.Budget,
+    limits: zav.engine.limits.Limits,
+    worker_id: usize,
+};
+
+fn workerMain(a: *const WorkerArgs) void {
+    const g0 = a.server.store.enter(a.worker_id);
+    const pipeline = zav.engine.scan.Pipeline.init(a.gpa, a.io, g0.engine) catch {
+        g0.leave();
+        return;
+    };
+    g0.leave();
+    defer pipeline.deinit();
+    pipeline.limits = a.limits;
+    pipeline.budget = a.shared_budget;
+
+    while (a.queue.pop(a.io, a.server)) |client_fd| {
+        defer _ = c.close(client_fd);
+        _ = a.server.active_threads.fetchAdd(1, .acq_rel);
+        defer _ = a.server.active_threads.fetchSub(1, .acq_rel);
+        clamd.handleConnection(a.server, client_fd, a.worker_id, pipeline) catch {};
+        if (a.server.isShuttingDown()) {
+            a.queue.close(a.io);
+            break;
+        }
+    }
+}
+
+const ConnQueue = struct {
+    mu: std.Io.Mutex = .init,
+    not_empty: std.Io.Condition = .init,
+    not_full: std.Io.Condition = .init,
+    ring: []posix.fd_t,
+    head: usize = 0,
+    tail: usize = 0,
+    len: usize = 0,
+    closed: bool = false,
+
+    fn init(gpa: std.mem.Allocator, cap: usize) !ConnQueue {
+        return .{ .ring = try gpa.alloc(posix.fd_t, @max(cap, 16)) };
+    }
+
+    fn deinit(q: *ConnQueue, gpa: std.mem.Allocator) void {
+        while (q.len > 0) {
+            const fd = q.ring[q.head];
+            q.head = (q.head + 1) % q.ring.len;
+            q.len -= 1;
+            _ = c.close(fd);
+        }
+        gpa.free(q.ring);
+    }
+
+    fn push(q: *ConnQueue, io: std.Io, fd: posix.fd_t, server: *clamd.Server) bool {
+        q.mu.lockUncancelable(io);
+        defer q.mu.unlock(io);
+        while (q.len == q.ring.len and !q.closed and !server.isShuttingDown()) {
+            q.not_full.waitUncancelable(io, &q.mu);
+        }
+        if (q.closed or server.isShuttingDown()) return false;
+        q.ring[q.tail] = fd;
+        q.tail = (q.tail + 1) % q.ring.len;
+        q.len += 1;
+        server.queue_items.store(@intCast(q.len), .release);
+        q.not_empty.signal(io);
+        return true;
+    }
+
+    fn pop(q: *ConnQueue, io: std.Io, server: *clamd.Server) ?posix.fd_t {
+        q.mu.lockUncancelable(io);
+        defer q.mu.unlock(io);
+        while (q.len == 0 and !q.closed and !server.isShuttingDown()) {
+            q.not_empty.waitUncancelable(io, &q.mu);
+        }
+        if (q.len == 0) return null;
+        const fd = q.ring[q.head];
+        q.head = (q.head + 1) % q.ring.len;
+        q.len -= 1;
+        server.queue_items.store(@intCast(q.len), .release);
+        q.not_full.signal(io);
+        return fd;
+    }
+
+    fn close(q: *ConnQueue, io: std.Io) void {
+        q.mu.lockUncancelable(io);
+        q.closed = true;
+        q.not_empty.broadcast(io);
+        q.not_full.broadcast(io);
+        q.mu.unlock(io);
+    }
+};
+
+fn acceptWithShutdown(listen_fd: posix.fd_t, server: *clamd.Server) ?posix.fd_t {
+    var pfd = [_]posix.pollfd{.{ .fd = listen_fd, .events = posix.POLL.IN, .revents = 0 }};
+    const prc = c.poll(&pfd, 1, 50);
+    if (prc == 0) return null;
+    if (prc < 0) {
+        if (posix.errno(prc) == .INTR) return null;
+        return -1;
+    }
+    if (server.isShuttingDown()) return -1;
+    const client_fd = c.accept(listen_fd, null, null);
+    if (client_fd < 0) {
+        const e = posix.errno(client_fd);
+        if (e == .INTR or e == .AGAIN or e == .CONNABORTED) return null;
+        return -1;
+    }
+    return client_fd;
 }
 
 fn openUnixListener(path: []const u8) !posix.fd_t {
@@ -205,7 +376,7 @@ fn openUnixListener(path: []const u8) !posix.fd_t {
     addr.family = posix.AF.UNIX;
     @memcpy(addr.path[0..path.len], path);
     if (c.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) != 0) return error.BindFailed;
-    if (c.listen(fd, 128) != 0) return error.ListenFailed;
+    if (c.listen(fd, 4096) != 0) return error.ListenFailed;
     return fd;
 }
 
@@ -236,6 +407,6 @@ fn openTcpListener(spec: []const u8) !posix.fd_t {
     addr.port = std.mem.nativeToBig(u16, port);
     addr.addr = @bitCast(octets);
     if (c.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) return error.BindFailed;
-    if (c.listen(fd, 128) != 0) return error.ListenFailed;
+    if (c.listen(fd, 4096) != 0) return error.ListenFailed;
     return fd;
 }
