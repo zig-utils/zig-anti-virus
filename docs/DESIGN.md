@@ -371,11 +371,15 @@ using `fallback` mode. On macOS (arm64), both `bulk` and `pread` modes verified
 the entire corpus.
 
 **Scan cache (`scan-cache.zavc`):**
-- 8-way buckets of 32-byte entries, each `{ino, meta_fp, db_ver, dev, verdict, flags, seq, crc}`.
-- Seqlock writers, CRC-checked readers. Only CLEAN verdicts are cached.
-- Racy-timestamp rule: a file modified within 2 s is not cached. Caching is off on filesystems with coarse timestamps.
-- Dirty pages are written back periodically.
-- **Delta rescan:** a file clean under database version v can only be detected under v' by signatures added since v. So a cache hit from an older version is rescanned against a small delta filter instead of the full database.
+- Linux-only persisted cache (never created on macOS or Windows; non-Linux test seam available for the file layer).
+- 8-way buckets of 32-byte entries, each `{seq, crc, ino, fingerprint, db_version, verdict, flags}`. Format version stays at 1; reserved header words at offsets 24 and 28 carry `retired` and `open_count`.
+- Keys come from the open descriptor's own `statx` (device with btrfs subvolume folded in, inode, size, mtime, ctime, btime, full `Database.identity()` = `db_version` + section table hash, and scan options), used only when the descriptor's stat matches the caller's version, and never for non-regular or DAX files or Linux kernels before 5.8.
+- Build-time engine identity (hash of engine/db/fmt/hash/match/simd sources and `package.json`) is mixed into the fingerprint seed so entries written by one engine build miss under another.
+- Mount class gate (memoised per mount, checked at probe and admission): only ext4, XFS, and btrfs (with subvolume IDs) on fixed non-removable, non-loop internal block devices are admitted.
+- Admission (`admit`, asked before the first byte is read): refuses whole-second ctimes (A1), timestamps within 2 s of the read clock or in the future (A2), open writers via `F_SETLEASE` read lease (A3), dirty/writeback pages via `cachestat` (A4), and files within the kernel's derived writeback window (`dirty_expire_centisecs + dirty_writeback_centisecs`, inserts off if > 600 s, A5).
+- Trusted file handling: verifies parent directory ownership/mode, opens with `O_NOFOLLOW`, verifies regular file / owner / `0600` mode / `nlink == 1`, creates via 0600 temp file + `fsync` + `linkat`, validates header via `pread` before `mmap` (refusing corrupt headers without mapping, never touching newer formats, keeping other geometries, retiring via reserved header word), guards the mapping under a process-wide detachable SIGBUS range (`rt/fault.zig`), and bounds dirty pages via `sync_file_range` + `posix_fadvise` every 1 MiB of inserts.
+- Hardened seqlock: CAS slot claim (`even -> odd`), release payload stores and acquire reads, non-blocking `flock` sweep of abandoned odd slots on open, CRC-32 verification, and separate bucket slots for host vs malware entries on the same inode. Only CLEAN verdicts are cached.
+- **Delta rescan:** keyed by `Database.identity()` rather than version order; includes PUA variant files (`.hdu`/`.hsu`/`.mdu`/`.msu`/`.imu`/`.ndu`/`.ldu`/`.cdu`) and refuses delta builds when allowlists/ignores are removed or file typing (`.ftm`) changes so callers fall back to a full scan.
 
 **Reload:**
 1. mmap the new file and validate its header.

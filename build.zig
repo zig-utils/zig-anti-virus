@@ -5,12 +5,18 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Build-time engine identity (P6.40): hash of package.json + all engine/db/fmt/hash/match/simd
+    // sources, mixed into ScanCache's fingerprint seed so an entry written by one engine build
+    // misses under another.
+    const engine_id_mod = engineIdModule(b);
+
     // The engine as a Zig module: `@import("zav")`.
     const zav = b.addModule("zav", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+    zav.addImport("engine_id", engine_id_mod);
     addHashVariants(b, zav, target, optimize);
     // zig-xml's incremental tokenizer reads OOXML package parts (src/fmt/ooxml.zig).
     const xml = b.dependency("xml", .{ .target = target, .optimize = optimize }).module("xml");
@@ -65,6 +71,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     addHashVariants(b, tree_tests, target, optimize);
+    tree_tests.addImport("engine_id", engine_id_mod);
     tree_tests.addImport("xml", xml);
     tree_tests.addImport("regex", regex);
     tree_tests.addImport("mime", mime);
@@ -632,6 +639,7 @@ fn fastEngine(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module
         .target = target,
         .optimize = .fast,
     });
+    zav_fast.addImport("engine_id", engineIdModule(b));
     addHashVariants(b, zav_fast, target, .fast);
     zav_fast.addImport("xml", b.dependency("xml", .{ .target = target, .optimize = .fast }).module("xml"));
     zav_fast.addImport("regex", b.dependency("regex", .{ .target = target, .optimize = .fast }).module("regex"));
@@ -712,4 +720,67 @@ fn addHashVariants(b: *std.Build, module: *std.Build.Module, target: std.Build.R
 fn cpuFeatureIndex(arch: std.Target.Cpu.Arch, variant: []const u8, name: []const u8) std.Target.Cpu.Feature.Set.Index {
     for (arch.allFeaturesList()) |f| if (std.mem.eql(u8, f.name, name)) return f.index;
     std.debug.panic("hash variant {s}: unknown CPU feature {s}", .{ variant, name });
+}
+
+fn engineIdModule(b: *std.Build) *std.Build.Module {
+    const opts = b.addOptions();
+    opts.addOption(u64, "engine_identity", computeEngineIdentity(b));
+    return opts.createModule();
+}
+
+fn computeEngineIdentity(b: *std.Build) u64 {
+    const gpa = b.allocator;
+    const io = b.graph.io;
+    const root_path = b.root;
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(gpa);
+
+    const static_files = [_][]const u8{ "package.json", "src/root.zig" };
+    for (static_files) |rel| {
+        const joined = root_path.join(gpa, rel) catch continue;
+        if (joined.root_dir.handle.statFile(io, joined.sub_path, .{})) |_| {
+            paths.append(gpa, rel) catch {};
+        } else |_| {}
+    }
+
+    const dirs = [_][]const u8{
+        "src/engine",
+        "src/db",
+        "src/fmt",
+        "src/hash",
+        "src/match",
+        "src/simd",
+    };
+    for (dirs) |dir_rel| {
+        const joined_dir = root_path.join(gpa, dir_rel) catch continue;
+        var d = joined_dir.root_dir.handle.openDir(io, joined_dir.sub_path, .{ .iterate = true }) catch continue;
+        defer d.close(io);
+        var walker = d.walk(gpa) catch continue;
+        defer walker.deinit();
+        while (walker.next(io) catch null) |ent| {
+            if (ent.kind != .file) continue;
+            if (!std.mem.endsWith(u8, ent.path, ".zig")) continue;
+            const joined = b.fmt("{s}/{s}", .{ dir_rel, ent.path });
+            paths.append(gpa, joined) catch {};
+        }
+    }
+
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, c_path: []const u8) bool {
+            return std.mem.order(u8, a, c_path) == .lt;
+        }
+    }.lessThan);
+
+    var hasher: std.hash.XxHash3 = .init(0x5a41_5645_4944_0001);
+    for (paths.items) |rel| {
+        hasher.update(rel);
+        hasher.update(&[_]u8{0});
+        const joined = root_path.join(gpa, rel) catch continue;
+        const data = joined.root_dir.handle.readFileAlloc(io, joined.sub_path, gpa, .limited(8 * 1024 * 1024)) catch continue;
+        defer gpa.free(data);
+        hasher.update(data);
+        hasher.update(&[_]u8{0});
+    }
+    return hasher.final();
 }

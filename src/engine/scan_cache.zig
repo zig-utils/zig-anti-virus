@@ -57,6 +57,8 @@ pub const Query = struct {
     /// kernel may reuse once the mount is gone.
     mount: u64,
     mount_unique: bool,
+    /// True when `statx` reported `STATX_SUBVOL` (required for btrfs mounts, Linux 6.10+).
+    has_subvol: bool = false,
 };
 
 pub const Cache = struct {
@@ -195,6 +197,7 @@ pub fn fromStatx(stx: *const std.os.linux.Statx, db_id: u64, opts: u64) ?Query {
         },
         .mount = stx.mnt_id,
         .mount_unique = m.MNT_ID_UNIQUE,
+        .has_subvol = m.SUBVOL,
     };
 }
 

@@ -444,7 +444,10 @@ pub fn main(init: std.process.Init) !void {
     // 5. Scan-cache dirty-page stability: 500,000 inserts into MAP_SHARED ScanCache.
     const self_pid: c_int = @intCast(if (builtin.os.tag == .linux) std.os.linux.getpid() else c.getpid());
     const cache_dir = try Io.Dir.cwd().openDir(io, work_dir, .{});
-    var sc = try zav.engine.cache.ScanCache.open(io, cache_dir, "scan-cache.zavc", .{});
+    var sc = try zav.engine.cache.ScanCache.open(io, cache_dir, "scan-cache.zavc", .{
+        .allow_non_linux_for_test = true,
+        .allow_mount_for_test = true,
+    });
     defer sc.close();
     const iface = sc.asScanCache();
     const cache_before = samplePid(io, self_pid);

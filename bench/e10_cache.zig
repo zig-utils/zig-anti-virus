@@ -86,6 +86,8 @@ pub fn runFaultSuite(gpa: std.mem.Allocator, io: Io) !void {
         .bucket_count = 32,
         .now_ns_fn = ClockCtx.now,
         .now_ns_ctx = &clock,
+        .allow_non_linux_for_test = true,
+        .allow_mount_for_test = true,
     });
     defer sc.close();
 
@@ -286,6 +288,8 @@ pub fn main(init: std.process.Init) !void {
         .bucket_count = 1024,
         .now_ns_fn = ClockCtx.now,
         .now_ns_ctx = &future_clock,
+        .allow_non_linux_for_test = true,
+        .allow_mount_for_test = true,
     });
     defer sc.close();
 
