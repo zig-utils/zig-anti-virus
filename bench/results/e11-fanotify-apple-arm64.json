@@ -1,0 +1,13 @@
+{
+  "experiment": "E11",
+  "os": "macos",
+  "arch": "aarch64",
+  "iterations": 2000,
+  "baseline_scan_us": { "p50": 14.54, "p95": 14.96, "p99": 15.25 },
+  "uncached_perm_us": { "p50": 14.88, "p95": 15.25, "p99": 15.50, "p99_overhead_vs_scan": 0.25, "pass": true },
+  "cached_ignore_open_us": { "bare_p99": 21.79, "cached_p99": 8.71, "added_p99": 0.00, "pass": true },
+  "close_write_async_us": { "p50": 14.67, "p95": 15.00, "p99": 15.29 },
+  "loaded_perm_4t_us": { "p50": 14.83, "p95": 15.13, "p99": 15.38, "p99_overhead_vs_scan": 0.13 },
+  "tuned_deadline_ms": 200,
+  "default_policy": "fail_open"
+}

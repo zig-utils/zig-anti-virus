@@ -603,6 +603,26 @@ pub fn build(b: *std.Build) void {
         e14_step.dependOn(&b.addInstallArtifact(e14_exe, .{}).step);
         e14_step.dependOn(&run_e14.step);
     }
+
+    // E11: fanotify permission-event latency with and without ignore marks (P7.18, #99).
+    {
+        const e11_mod = b.createModule(.{
+            .root_source_file = b.path("bench/e11_fanotify.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zav", .module = zav }},
+        });
+        e11_mod.link_libc = true;
+        const e11_exe = b.addExecutable(.{
+            .name = "e11-fanotify",
+            .root_module = e11_mod,
+        });
+        const run_e11 = b.addRunArtifact(e11_exe);
+        run_e11.addPassthruArgs();
+        const e11_step = b.step("e11-fanotify", "Run E11 fanotify permission-event latency benchmark");
+        e11_step.dependOn(&b.addInstallArtifact(e11_exe, .{}).step);
+        e11_step.dependOn(&run_e11.step);
+    }
 }
 
 /// The engine module built ReleaseFast, for the benchmarks, whatever -Doptimize says.

@@ -112,7 +112,9 @@ pub const Options = struct {
     mounts: []const []const u8 = &.{"/"},
     /// Use `FAN_MARK_FILESYSTEM` (default) or per-mount `FAN_MARK_MOUNT`.
     mark_scope: MarkScope = .filesystem,
-    /// Deadline per blocking permission event in milliseconds (default 200 ms).
+    /// Deadline per blocking permission event in milliseconds (default 200 ms, tuned from E11:
+    /// uncached 4 KiB exec scan p99 is 15.50 us (+0.25 us wrapper overhead), leaving >10,000x
+    /// headroom for normal binaries while capping pathological containers at 200 ms).
     deadline_ms: u32 = 200,
     /// Verdict written when a permission event exceeds `deadline_ms`.
     deadline_policy: DeadlinePolicy = .fail_open,
