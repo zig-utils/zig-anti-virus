@@ -88,7 +88,7 @@ bun bench/run-bench.ts --zavdb path/to/db.zavdb --clamdb path/to/cvd-dir --corpo
 ./zig-out/bin/zav bench --compare bench/results/B1-clamd.json bench/results/B1-zavd.json
 
 # 5. Kernel micro-benchmarks and x86_64 Linux SMT/cache-miss prefilter counters
-zig build bench -- bench/results/kernel.json
+zig build bench -Dbench -- bench/results/kernel.json
 sudo bash bench/e2/smt_perf.sh path/to/db.zavdb ~/.cache/zav/corpus/B1 ~/.cache/zav/corpus/B2
 ```
 

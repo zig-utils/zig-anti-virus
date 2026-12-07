@@ -30,11 +30,11 @@ jobs:
 
       - name: Run kernel benchmarks on base
         working-directory: base
-        run: zig build bench -- ../base-kernels.json
+        run: zig build bench -Dbench -- ../base-kernels.json
 
       - name: Run kernel benchmarks on PR
         working-directory: pr
-        run: zig build bench -- ../pr-kernels.json
+        run: zig build bench -Dbench -- ../pr-kernels.json
 
       - name: Compare against 10% regression gate
         working-directory: pr

@@ -24,8 +24,8 @@
             .hash = "zig_xml-0.2.0-Lvy3xeipAgCUrrv8lGeXgv0isfW9cht6cYZgdeNoi8zx",
         },
         .mime = .{
-            .url = "https://registry.pantry.dev/zig/packages/zig-mime/0.1.0/tarball",
-            .hash = "zig_mime-0.1.0-Hf4nP-Y7AgC8Q-HbcHTUNNDK14bs0dXTxEkeKsRR-AY1",
+            .url = "git+https://github.com/zig-utils/zig-mime.git#v0.1.2",
+            .hash = "zig_mime-0.1.2-Hf4nPyQ-AgAf1OKHwzIgE4ofvn152FROc2fkoH4TzYw8",
         },
     },
 

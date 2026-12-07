@@ -460,9 +460,12 @@ pub fn build(b: *std.Build) void {
     // Its comparison of the two scans.
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = adversarial_mem.root_module })).step);
 
-    // Kernel benchmarks (zig-bench is a lazy dependency, fetched only by this step).
+    // Kernel benchmarks (zig-bench is fetched only when -Dbench is passed).
+    const bench = b.option(bool, "bench", "Build the kernel benchmarks (fetches zig-bench)") orelse false;
     const bench_step = b.step("bench", "Run kernel benchmarks and write a JSON result file");
-    if (b.lazyDependency("bench", .{ .target = target, .optimize = .fast })) |bench_dep| {
+    if (!bench) {
+        bench_step.dependOn(&b.addFail("the bench step needs -Dbench, which fetches zig-bench").step);
+    } else if (b.lazyDependency("bench", .{ .target = target, .optimize = .fast })) |bench_dep| {
         // The engine itself is built optimised for benchmarks, whatever -Doptimize says.
         const zav_fast = fastEngine(b, target);
         const bench_exe = b.addExecutable(.{
