@@ -182,7 +182,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const listen_fd = if (effective_unix) |path|
-        try openUnixListener(path)
+        try openUnixListener(path, cfg.local_socket_mode)
     else
         try openTcpListener(effective_tcp.?);
     defer _ = c.close(listen_fd);
@@ -362,7 +362,7 @@ fn acceptWithShutdown(listen_fd: posix.fd_t, server: *clamd.Server) ?posix.fd_t 
     return client_fd;
 }
 
-fn openUnixListener(path: []const u8) !posix.fd_t {
+fn openUnixListener(path: []const u8, socket_mode: ?u32) !posix.fd_t {
     if (path.len >= 104) return error.PathTooLong;
     var path_z: [108]u8 = @splat(0);
     @memcpy(path_z[0..path.len], path);
@@ -376,6 +376,9 @@ fn openUnixListener(path: []const u8) !posix.fd_t {
     addr.family = posix.AF.UNIX;
     @memcpy(addr.path[0..path.len], path);
     if (c.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) != 0) return error.BindFailed;
+    if (socket_mode) |mode| {
+        _ = c.chmod(@ptrCast(&path_z), @intCast(mode & 0o0777));
+    }
     if (c.listen(fd, 4096) != 0) return error.ListenFailed;
     return fd;
 }

@@ -56,6 +56,11 @@ pub const max_guards = 64;
 /// A guard held by the calling thread, from `guard` until `unguard`.
 pub const Token = u8;
 
+/// Process-wide detachable fault ranges (e.g. a shared persisted scan-cache mapping read by
+/// many threads). Checked by the SIGBUS handler alongside the faulting thread's own table.
+pub const max_global_guards = 16;
+pub const GlobalToken = u8;
+
 const none = std.math.maxInt(usize);
 
 const Slot = struct {
@@ -76,6 +81,10 @@ threadlocal var table: Table = .{};
 
 /// Guards held across all threads: the handler goes straight to the previous one when none is.
 var active: std.atomic.Value(usize) = .init(0);
+
+var global_slots: [max_global_guards]Slot = @splat(.{});
+var global_live: std.atomic.Value(u32) = .init(0);
+var global_lock: std.atomic.Value(bool) = .init(false);
 
 var key: if (keyed_lookup) std.c.pthread_key_t else void = undefined;
 /// The handler is installed (with libc, the key was made first). Until then nothing is guarded.
@@ -154,6 +163,46 @@ pub fn unguard(t: Token) ?usize {
     return zeroed;
 }
 
+/// Guard `[lo, lo + len)` across every thread in the process (for a shared mapping such as
+/// the persisted scan cache). A SIGBUS anywhere inside the range maps read-only zero pages
+/// over the truncated tail and records the first zeroed page without killing the process.
+pub fn guardGlobal(lo: usize, len: usize) ?GlobalToken {
+    if (!supported or len == 0) return null;
+    install();
+    if (!ready) return null;
+    while (global_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer global_lock.store(false, .release);
+
+    const live = global_live.load(.monotonic);
+    const full_mask: u32 = (@as(u32, 1) << max_global_guards) - 1;
+    if ((live & full_mask) == full_mask) return null;
+    const i: GlobalToken = @intCast(@ctz(~live));
+    const s = &global_slots[i];
+    s.lo.store(lo, .monotonic);
+    s.hi.store(lo + std.mem.alignForward(usize, len, std.heap.pageSize()), .monotonic);
+    s.first.store(none, .monotonic);
+    _ = active.fetchAdd(1, .monotonic);
+    global_live.store(live | (@as(u32, 1) << @intCast(i)), .release);
+    return i;
+}
+
+/// The offset of the first byte zero-filled in a process-wide guarded range, or null.
+pub fn globalZeroedFrom(t: GlobalToken) ?usize {
+    const s = &global_slots[t];
+    const first = s.first.load(.acquire);
+    return if (first == none) null else first - s.lo.load(.monotonic);
+}
+
+/// Release a process-wide guard before unmapping its range.
+pub fn unguardGlobal(t: GlobalToken) ?usize {
+    const zeroed = globalZeroedFrom(t);
+    while (global_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+    _ = global_live.fetchAnd(~(@as(u32, 1) << @intCast(t)), .release);
+    global_lock.store(false, .release);
+    _ = active.fetchSub(1, .monotonic);
+    return zeroed;
+}
+
 /// A range the calling thread guards.
 pub const Range = struct {
     lo: usize,
@@ -201,6 +250,18 @@ fn zeroFill(lo: usize, hi: usize) bool {
     return rc != std.c.MAP_FAILED;
 }
 
+/// Map private RW zero pages over `[lo, hi)` for a global RW mapping (such as a shared scan
+/// cache) so neither a reader nor a racing writer faults after truncation.
+fn zeroFillRw(lo: usize, hi: usize) bool {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const rc = linux.mmap(@ptrFromInt(lo), hi - lo, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true }, -1, 0);
+        return linux.errno(rc) == .SUCCESS;
+    }
+    const rc = std.c.mmap(@ptrFromInt(lo), hi - lo, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true }, -1, 0);
+    return rc != std.c.MAP_FAILED;
+}
+
 /// The faulting thread's table, as the handler may read it: null on a thread that never guarded.
 fn current() ?*Table {
     if (!keyed_lookup) return &table;
@@ -209,21 +270,35 @@ fn current() ?*Table {
 }
 
 fn handle(sig: posix.SIG, info: *const posix.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
-    if (active.load(.monotonic) != 0) if (current()) |t| {
+    if (active.load(.monotonic) != 0) {
         const addr = faultAddress(info);
-        var live = t.live.load(.acquire);
-        while (live != 0) : (live &= live - 1) {
-            const s = &t.slots[@ctz(live)];
+        if (current()) |t| {
+            var live = t.live.load(.acquire);
+            while (live != 0) : (live &= live - 1) {
+                const s = &t.slots[@ctz(live)];
+                const lo = s.lo.load(.monotonic);
+                const hi = s.hi.load(.monotonic);
+                if (addr < lo or addr >= hi) continue;
+                const page = std.mem.alignBackward(usize, addr, std.heap.pageSize());
+                if (!zeroFill(page, hi)) break;
+                // A later fault can only be lower: everything from this page on is zero now.
+                if (page < s.first.load(.monotonic)) s.first.store(page, .release);
+                return;
+            }
+        }
+        // Check process-wide guarded ranges (e.g. shared persisted scan-cache mappings).
+        var glive = global_live.load(.acquire);
+        while (glive != 0) : (glive &= glive - 1) {
+            const s = &global_slots[@ctz(glive)];
             const lo = s.lo.load(.monotonic);
             const hi = s.hi.load(.monotonic);
             if (addr < lo or addr >= hi) continue;
             const page = std.mem.alignBackward(usize, addr, std.heap.pageSize());
-            if (!zeroFill(page, hi)) break;
-            // A later fault can only be lower: everything from this page on is zero now.
+            if (!zeroFillRw(page, hi)) break;
             if (page < s.first.load(.monotonic)) s.first.store(page, .release);
             return;
         }
-    };
+    }
     chain(sig, info, ctx);
 }
 
@@ -529,4 +604,33 @@ test "a SIGBUS outside every guard goes to the handler installed before, or ends
     }.run);
     try testing.expect(W.IFEXITED(answered));
     try testing.expectEqual(@as(u8, 0), W.EXITSTATUS(answered));
+}
+
+test "process-wide global guard recovers from truncation of a shared RW mapping" {
+    if (!supported) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const page = std.heap.pageSize();
+    const file = try tmp.dir.createFile(testing.io, "global_trunc", .{ .read = true });
+    defer file.close(testing.io);
+    try file.setLength(testing.io, 2 * page);
+
+    const map = try posix.mmap(
+        null,
+        2 * page,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        file.handle,
+        0,
+    );
+    defer posix.munmap(map);
+
+    const tok = guardGlobal(@intFromPtr(map.ptr), map.len).?;
+    defer _ = unguardGlobal(tok);
+
+    try file.setLength(testing.io, 0);
+    const p: *volatile u8 = &map[page];
+    try testing.expectEqual(@as(u8, 0), p.*);
+    p.* = 0x55; // racing write lands safely in private zero-filled page
+    try testing.expectEqual(@as(?usize, page), globalZeroedFrom(tok));
 }
