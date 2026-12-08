@@ -950,15 +950,17 @@ test "samplePid matches live process memory within 1% on Linux and macOS" {
     // the back-to-back RSS comparison.
     _ = samplePid(testing.io, pid);
     const s = samplePid(testing.io, pid) orelse return error.TestUnexpectedResult;
-    try testing.expect(s.phys_footprint > 0);
-    try testing.expect(s.rss > 0);
     if (builtin.os.tag == .linux) {
+        // Read straight after the sample. Code that has not run yet between the two reads
+        // faults its text pages in 64 KiB at a time, more than 1% of a small Debug test binary.
         var buf: [4096]u8 = undefined;
         const manual_text = try Io.Dir.cwd().readFile(testing.io, "/proc/self/smaps_rollup", &buf);
         const manual = parseSmapsRollup(manual_text);
         const diff = if (s.rss > manual.rss) s.rss - manual.rss else manual.rss - s.rss;
         try testing.expect(diff * 100 <= @max(manual.rss, 1));
     }
+    try testing.expect(s.phys_footprint > 0);
+    try testing.expect(s.rss > 0);
 }
 
 test "computePercentiles computes p50, p95, p99 and p99.9" {
