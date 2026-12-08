@@ -160,8 +160,12 @@ fn runWriteNotify(gpa: std.mem.Allocator, io: Io, mount_dir: []const u8, label: 
     });
     defer sc.close();
 
+    const eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    const clean68 = "clean payload 000000000000000000000000000000000000000000000000000000";
+    comptime std.debug.assert(eicar.len == 68 and clean68.len == 68);
+
     // 1. Open writer holds O_WRONLY fd -> must NOT be inserted; writing EICAR afterwards scans FOUND.
-    try dir.writeFile(io, .{ .sub_path = "open_writer.bin", .data = "clean payload 000000000000000000000000000000000000000000000000000000000000" });
+    try dir.writeFile(io, .{ .sub_path = "open_writer.bin", .data = clean68 });
     {
         const wfd = try dir.openFile(io, "open_writer.bin", .{ .mode = .write_only });
         defer wfd.close(io);
@@ -170,7 +174,6 @@ fn runWriteNotify(gpa: std.mem.Allocator, io: Io, mount_dir: []const u8, label: 
         const st = try rfd.stat(io);
         const r1 = pipe.scanFileCached(rfd, st, "open_writer.bin", sc.asScanCache());
         if (r1.verdict != .clean) return error.ExpectedCleanFirst;
-        const eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
         try wfd.writePositionalAll(io, eicar, 0);
         const st2 = try rfd.stat(io);
         const r2 = pipe.scanFileCached(rfd, st2, "open_writer.bin", sc.asScanCache());
@@ -178,7 +181,7 @@ fn runWriteNotify(gpa: std.mem.Allocator, io: Io, mount_dir: []const u8, label: 
     }
 
     // 2. Shared writable mmap -> must NOT be cached; writing EICAR via mapping scans FOUND.
-    try dir.writeFile(io, .{ .sub_path = "mmap_writer.bin", .data = "clean payload 000000000000000000000000000000000000000000000000000000000000" });
+    try dir.writeFile(io, .{ .sub_path = "mmap_writer.bin", .data = clean68 });
     {
         const rw = try dir.openFile(io, "mmap_writer.bin", .{ .mode = .read_write });
         defer rw.close(io);
@@ -189,7 +192,6 @@ fn runWriteNotify(gpa: std.mem.Allocator, io: Io, mount_dir: []const u8, label: 
         const st = try rfd.stat(io);
         const r1 = pipe.scanFileCached(rfd, st, "mmap_writer.bin", sc.asScanCache());
         if (r1.verdict != .clean) return error.ExpectedCleanMmap;
-        const eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
         @memcpy(mapped[0..eicar.len], eicar);
         const st2 = try rfd.stat(io);
         const r2 = pipe.scanFileCached(rfd, st2, "mmap_writer.bin", sc.asScanCache());

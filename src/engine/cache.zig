@@ -41,9 +41,9 @@ pub const racy_window_ns: i64 = 2 * std.time.ns_per_s;
 pub const magic_bytes = [8]u8{ 'Z', 'A', 'V', 'C', '0', '0', '0', '1' };
 pub const format_version: u32 = 1;
 pub const verdict_clean: u8 = 0;
-/// Flush dirty pages via `sync_file_range` every 256 inserts so worst-case scattered writes
-/// across distinct 4 KiB pages stay strictly bounded at <= 1 MiB of `Private_Dirty` (< 2 MiB gate).
-pub const sync_every_writes: u32 = 256;
+/// Flush dirty pages via `sync_file_range` + `msync` every 128 inserts so worst-case scattered
+/// writes across distinct 4 KiB pages stay strictly bounded well under 2 MiB of `Private_Dirty`.
+pub const sync_every_writes: u32 = 128;
 /// Maximum allowed derived kernel writeback window (seconds) before inserts are disabled.
 pub const max_writeback_window_s: u64 = 600;
 /// Verdict bit: file scanned clean against the malware engine (`Pipeline`).
