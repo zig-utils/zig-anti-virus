@@ -386,7 +386,7 @@ the entire corpus.
 2. Build a new 4 KB engine struct and swap it in atomically.
 3. Workers publish their epoch; the old mapping is unmapped once every busy worker has moved past it.
 
-The private dirty delta is about 0 [E].
+The measured private dirty delta across 100 consecutive live `RELOAD`s under sustained load is +1.45 MiB (`30.86 -> 32.31 MiB`, 100/100 ok, 0 scan errors, [E5](experiments/E5-memory.md)) [M].
 
 ## 8. Memory accounting
 
@@ -407,9 +407,12 @@ Database pages are clean and reclaimable, so RSS and PSS are reported but never 
 | Regex cache | 4 MB cap |
 | Big-window budget | 0 idle, 64 MiB maximum |
 
-**Totals [E]:**
-- Idle with 16 workers: about 12-20 MB.
-- Nominal mixed load: about 30-45 MB.
+**Totals [M]:**
+- Idle with 16 workers (macOS arm64, [E5](experiments/E5-memory.md)): **5.22 MiB** private-dirty (5.95 MiB RSS; target <= 24 MiB).
+- Nominal mixed load (macOS arm64, 8 clients, 8,892 scans, [E5](experiments/E5-memory.md)): **22.11 MiB** private-dirty (23.08 MiB RSS; target <= 64 MiB).
+- Peak 16-worker pressure (16 clients x 2 MiB streams, [E5](experiments/E5-memory.md)): **30.88 MiB** private-dirty (49.53 MiB RSS).
+- 1,000 concurrent 1 MiB `INSTREAM`s (1 GiB total in flight, [E14](experiments/E14-concurrency.md)): **31.41 MiB** private-dirty (32.38 MiB RSS, 1000/1000 OK).
+- Live Linux 6.8 production daemon (`MaxThreads 4`, 3,641,390 compiled ClamAV signatures, 294 MiB `.zavdb`): **4.09 MiB** `Private_Dirty` idle, **4.87 MiB** `Private_Dirty` / **17.87 MiB** RSS post-scan (`0 kB` swap), compared to **1,187.15 MiB** for `clamav-daemon` on the same host.
 - The big-window budget is reported separately as peak.
 
 **Huge pages (E12):** `db/reader.zig` advises Linux file-backed transparent huge pages (`MADV_HUGEPAGE` via `vm.adviseHugePages`) on 2 MiB-aligned spans of the read-only `.zavdb` mapping (zero private-dirty cost, silent no-op where unsupported). Optional `mlock` (`OpenOptions.lock_hot_region`) stays off by default for memory-pressure deployments. Scratch arenas never use huge pages.

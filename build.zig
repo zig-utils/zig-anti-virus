@@ -508,6 +508,20 @@ pub fn build(b: *std.Build) void {
         });
         const e10_step = b.step("e10-cache", "Run E10 scan-cache fault injection and warm/delta rescan benchmark");
         e10_step.dependOn(&b.addRunArtifact(e10_exe).step);
+
+        const p640_probe_exe = b.addExecutable(.{
+            .name = "p640-probe",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("bench/p640_probe.zig"),
+                .target = target,
+                .optimize = .fast,
+                .link_libc = true,
+                .imports = &.{.{ .name = "zav", .module = fastEngine(b, target) }},
+            }),
+        });
+        const p640_probe_step = b.step("p640-probe", "Build P6.40 Linux kernel runtime qualification probe and E10 binary");
+        p640_probe_step.dependOn(&b.addInstallArtifact(p640_probe_exe, .{}).step);
+        p640_probe_step.dependOn(&b.addInstallArtifact(e10_exe, .{}).step);
     }
 
     // End-to-end daemon benchmark harness (P6.15, #73): drives zavd and clamd over the clamd

@@ -2,7 +2,7 @@
 
 `zav` is a low-memory, high-throughput anti-malware engine and daemon written in Zig. It is the scanning engine behind [Guardian](https://github.com/stacksjs/guardian).
 
-> Pre-alpha. The plan is tracked as issues (see the [Guardian start issue](https://github.com/stacksjs/guardian/issues)). Nothing here is a production security boundary yet.
+> Release candidate (`v0.5.3`). Production-deployed for live mail and package-registry scanning; awaiting maintainer approval for a public 1.0 release. See [Guardian Qualification Report](https://github.com/stacksjs/guardian/blob/main/docs/QUALIFICATION.md).
 
 ## What it is for
 
@@ -27,8 +27,9 @@ clamd keeps its whole signature set in RAM as parsed data structures, and needs 
 
 Every benchmark number comes from committed result files under `bench/results/` and experiment reports under `docs/experiments/` (measured on Apple silicon arm64, `ReleaseFast`, `zavd` with 16 workers):
 
-| Metric | Target | `zavd` Measured | `clamd` Typical | Gate |
+| Metric | Target | `zavd` Measured | `clamd` Typical / Live | Gate |
 |---|---:|---:|---:|---|
+| Live Linux 6.8 production (3.64M ClamAV sigs) | <= 24 MiB idle | **4.09 MiB** idle / **4.87 MiB** post-scan `Private_Dirty` (17.87 MiB RSS, 0 swap) | **1,187.15 MiB** (`clamav-daemon`, same host) | **PASS** (244x lower private-dirty) |
 | Idle private-dirty memory (16 workers) | <= 24 MiB | **5.22 MiB** (5.95 MiB RSS) | 1,200 to 4,000 MiB | **PASS** ([E5](docs/experiments/E5-memory.md)) |
 | Nominal mixed-load private-dirty | <= 64 MiB | **22.11 MiB** (23.08 MiB RSS) | 1,500 to 4,500 MiB | **PASS** ([E5](docs/experiments/E5-memory.md)) |
 | 100 live `RELOAD`s under load (delta) | <= 2 MiB | **+1.45 MiB** (100/100 ok) | 2x spike (2.5 to 8 GiB) | **PASS** ([E5](docs/experiments/E5-memory.md)) |
