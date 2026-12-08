@@ -145,6 +145,7 @@ fn runWriteNotify(gpa: std.mem.Allocator, io: Io, mount_dir: []const u8, label: 
 
     var c = Compiler.init(gpa);
     defer c.deinit();
+    try c.addBuiltin();
     _ = try c.write(io, dir, "wn.zavdb", .{ .db_version = 1 });
     var eng = try scan_mod.Engine.open(gpa, io, dir, "wn.zavdb", .{ .allow_unsigned = true });
     defer eng.close(gpa);
@@ -217,6 +218,7 @@ pub fn main(init: std.process.Init) !void {
         defer dir.close(io);
         var c = Compiler.init(gpa);
         defer c.deinit();
+        try c.addBuiltin();
         _ = try c.write(io, cwd, db_path, .{ .db_version = 1 });
         var name_buf: [32]u8 = undefined;
         for (0..count) |i| {
