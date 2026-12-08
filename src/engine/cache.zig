@@ -1138,6 +1138,12 @@ fn openOrCreateTrusted(
 
         const total_bytes: i64 = @intCast(header_size + @as(usize, want_buckets) * @sizeOf(Bucket));
         if (ext.ftruncate(tmp_fd, total_bytes) != 0) return error.IoError;
+        if (builtin.os.tag == .linux) {
+            const linux_alloc = struct {
+                extern "c" fn posix_fallocate(fd: c_int, offset: i64, len: i64) c_int;
+            };
+            _ = linux_alloc.posix_fallocate(tmp_fd, 0, total_bytes);
+        }
         const hdr: Header = .{ .bucket_count = want_buckets };
         try pwriteAll(tmp_fd, std.mem.asBytes(&hdr), 0);
         _ = ext.fsync(tmp_fd);
@@ -1318,19 +1324,22 @@ fn unmapShared(mapping: []align(std.heap.page_size_min) u8) void {
     }
 }
 
-/// Bound private dirty pages without `msync(MS_ASYNC)`: on Linux write back and wait on dirty
-/// pages via `sync_file_range(WAIT_BEFORE | WRITE | WAIT_AFTER)` so PTE dirty bits clear and
-/// `Private_Dirty` stays under 2 MiB even under worst-case random bucket scatter.
+/// Bound private dirty pages without `msync(MS_ASYNC)`: on Linux flush dirty mmap PTEs and
+/// backing pages via `sync_file_range(WAIT_BEFORE | WRITE | WAIT_AFTER)` + `msync(MS_SYNC)`
+/// so `Private_Dirty` stays strictly under 2 MiB even on `data=writeback` ext4 mounts.
 fn flushDirtyRange(fd: c_int, mapping: []align(std.heap.page_size_min) u8) void {
     if (mapping.len == 0 or fd < 0) return;
     if (builtin.os.tag == .linux) {
         const ext = struct {
             extern "c" fn sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: c_uint) c_int;
+            extern "c" fn msync(addr: *anyopaque, length: usize, flags: c_int) c_int;
         };
         const wait_before: c_uint = 1;
         const write_flag: c_uint = 2;
         const wait_after: c_uint = 4;
+        const ms_sync: c_int = 4;
         _ = ext.sync_file_range(fd, 0, @intCast(mapping.len), wait_before | write_flag | wait_after);
+        _ = ext.msync(mapping.ptr, mapping.len, ms_sync);
     }
 }
 

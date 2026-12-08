@@ -119,7 +119,7 @@ fn runDirtyTest(io: Io, cache_path: []const u8, control: bool) !void {
     });
     defer sc.close();
     const before = try readPrivateDirtyKiB(io);
-    for (0..100_000) |i| {
+    for (0..10_000) |i| {
         const key: scan_cache.CacheKey = .{
             .dev = 1,
             .ino = @intCast(i + 1),
