@@ -47,7 +47,7 @@ fn runWarmOrCold(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cache_pat
     const pipe = try scan_mod.Pipeline.init(gpa, io, &eng);
     defer pipe.deinit();
 
-    var future_clock: ClockCtx = .{ .now_ns = cache_mod.wallClockNs() + 60 * std.time.ns_per_s };
+    var future_clock: ClockCtx = .{ .now_ns = cache_mod.wallClockNs() + 120 * std.time.ns_per_s };
     var sc = try cache_mod.ScanCache.open(io, cwd, cache_path, .{
         .bucket_count = 32768,
         .now_ns_fn = ClockCtx.now,
@@ -108,7 +108,7 @@ fn runDirtyTest(io: Io, cache_path: []const u8, control: bool) !void {
         if (after -| before < 6 * 1024) return error.ControlDirtyTooSmall;
         return;
     }
-    var future_clock: ClockCtx = .{ .now_ns = cache_mod.wallClockNs() + 60 * std.time.ns_per_s };
+    var future_clock: ClockCtx = .{ .now_ns = cache_mod.wallClockNs() + 120 * std.time.ns_per_s };
     var sc = try cache_mod.ScanCache.open(io, cwd, cache_path, .{
         .bucket_count = buckets,
         .now_ns_fn = ClockCtx.now,
@@ -148,7 +148,7 @@ fn runWriteNotify(gpa: std.mem.Allocator, io: Io, mount_dir: []const u8, label: 
     const pipe = try scan_mod.Pipeline.init(gpa, io, &eng);
     defer pipe.deinit();
 
-    var future_clock: ClockCtx = .{ .now_ns = cache_mod.wallClockNs() + 60 * std.time.ns_per_s };
+    var future_clock: ClockCtx = .{ .now_ns = cache_mod.wallClockNs() + 120 * std.time.ns_per_s };
     var sc = try cache_mod.ScanCache.open(io, dir, "wn.zavc", .{
         .bucket_count = 1024,
         .now_ns_fn = ClockCtx.now,
