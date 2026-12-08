@@ -23,8 +23,8 @@ const ClockCtx = struct {
 
 fn readPrivateDirtyKiB(io: Io) !u64 {
     const cwd = Io.Dir.cwd();
-    const data = try cwd.readFileAlloc(io, "/proc/self/smaps_rollup", std.heap.page_allocator, .limited(64 * 1024));
-    defer std.heap.page_allocator.free(data);
+    var buf: [4096]u8 = undefined;
+    const data = try cwd.readFile(io, "/proc/self/smaps_rollup", &buf);
     var it = std.mem.splitScalar(u8, data, '\n');
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, "Private_Dirty:")) {
@@ -102,7 +102,10 @@ fn runDirtyTest(io: Io, cache_path: []const u8, control: bool) !void {
         defer posix.munmap(ptr);
         const before = try readPrivateDirtyKiB(io);
         var off: usize = 0;
-        while (off < file_size) : (off += 4096) ptr[off] = @truncate(off >> 12);
+        while (off < file_size) : (off += 4096) {
+            const slot: *volatile u8 = &ptr[off];
+            slot.* = @truncate(off >> 12);
+        }
         const after = try readPrivateDirtyKiB(io);
         std.debug.print("smaps_control_private_dirty_kib={d} delta_kib={d}\n", .{ after, after -| before });
         if (after -| before < 6 * 1024) return error.ControlDirtyTooSmall;
