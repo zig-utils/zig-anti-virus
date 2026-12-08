@@ -264,7 +264,8 @@ pub fn pruneOldDeltas(io: Io, dir: Io.Dir, latest_version: u64, keep_versions: u
 test "delta compiler emits only added and modified signatures and prunes old versions" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    // pruneOldDeltas iterates the directory, and Linux opens one without .iterate as O_PATH.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     const old_ndb =
