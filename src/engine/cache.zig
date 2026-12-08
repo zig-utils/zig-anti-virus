@@ -2646,3 +2646,185 @@ test "P6.40: mount class magic filter and writeback window derivation" {
     // Excessive dirty window (> 600 s) disables inserts.
     try std.testing.expect(deriveWritebackWindowSeconds(60000, 500) > max_writeback_window_s);
 }
+
+/// What `heldMappingRescan` saw.
+const HeldMapping = struct {
+    /// The persisted cache opened.
+    opened: bool,
+    /// The scan of the clean file, before the store.
+    first: result_mod.Result,
+    /// The scan after EICAR was stored through the mapping, with the mapping still held.
+    second: result_mod.Result,
+    /// The store left the file's inode, size, modification and change time as they were.
+    same_version: bool,
+};
+
+/// X4 (P6.04 design 11.5.5), macOS: scan a clean file through the persisted cache when it
+/// opens, then map the file shared and writable, store EICAR through the mapping and scan again
+/// with the mapping held. `forced` opens the cache through the test seams
+/// (`Options.allow_non_linux_for_test` and `allow_mount_for_test`, and the pipeline's
+/// `platform`); false is the default configuration, as a caller with a state directory opens it.
+fn heldMappingRescan(forced: bool) !HeldMapping {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Compiler = @import("../compile/compiler.zig").Compiler;
+    const eicar = @import("../compile/builtin.zig").eicar;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var comp = Compiler.init(gpa);
+        defer comp.deinit();
+        try comp.addBuiltin();
+        _ = try comp.write(io, tmp.dir, "x4.zavdb", .{ .db_version = 1 });
+    }
+    var engine = try scan_mod.Engine.open(gpa, io, tmp.dir, "x4.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const p = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    p.seams.platform = forced;
+
+    // The clock a minute ahead, so that a cache that opened would admit the file just written:
+    // the racy rule is not what keeps the first scan out.
+    const Ahead = struct {
+        fn now(_: ?*anyopaque) i64 {
+            return wallClockNs() + 60 * std.time.ns_per_s;
+        }
+    };
+    var store: ?ScanCache = ScanCache.open(io, tmp.dir, "scan-cache.zavc", .{
+        .bucket_count = 64,
+        .now_ns_fn = Ahead.now,
+        .allow_non_linux_for_test = forced,
+        .allow_mount_for_test = forced,
+    }) catch |e| switch (e) {
+        error.Unsupported => null,
+        else => return e,
+    };
+    defer if (store) |*sc| sc.close();
+    const cache: ?scan_cache.Cache = if (store) |*sc| sc.asScanCache() else null;
+
+    const clean: [eicar.len]u8 = @splat('a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "held.bin", .data = &clean });
+    const before = try tmp.dir.openFile(io, "held.bin", .{});
+    defer before.close(io);
+    const st = try before.stat(io);
+    const first = p.scanFileCached(before, st, "held.bin", cache);
+
+    const writer = try tmp.dir.openFile(io, "held.bin", .{ .mode = .read_write });
+    defer writer.close(io);
+    const map = try posix.mmap(null, eicar.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, writer.handle, 0);
+    defer posix.munmap(map);
+    @memcpy(map[0..eicar.len], eicar);
+
+    const after = try tmp.dir.openFile(io, "held.bin", .{});
+    defer after.close(io);
+    const st_after = try after.stat(io);
+    return .{
+        .opened = store != null,
+        .first = first,
+        .second = p.scanFileCached(after, st_after, "held.bin", cache),
+        .same_version = scan_cache.sameVersion(st, st_after),
+    };
+}
+
+test "X4 on macOS, the default configuration: the cache does not open, and EICAR stored through a held mapping is FOUND" {
+    // The store changes the file's bytes and leaves its times alone for as long as the mapping
+    // is held, so a key made before it still names the file after it. Nothing at admission or
+    // at the probe sees that on macOS; `ScanCache.open` keeps the cache shut there.
+    if (builtin.os.tag != .macos) return error.SkipZigTest; // X4 is macOS's; Linux's held mapping is design 11.5.1
+    const o = try heldMappingRescan(false);
+    try std.testing.expect(!o.opened);
+    try std.testing.expectEqual(result_mod.Verdict.clean, o.first.verdict);
+    try std.testing.expect(!o.first.flags.cached);
+    try std.testing.expectEqual(result_mod.Verdict.found, o.second.verdict);
+    try std.testing.expectEqualStrings(@import("../compile/builtin.zig").eicar_name, o.second.nameText());
+    if (!o.same_version) return error.SkipZigTest; // the store moved the file's times here: FOUND, but not X4's case
+}
+
+/// Set once macOS has a writer check that sees a held writable mapping (a read lease XNU
+/// refuses while one exists, or Endpoint Security's mapping events).
+const macos_writer_check = false;
+
+test "X4 on macOS with the cache forced open: EICAR stored through a held mapping is FOUND (known gap, skipped)" {
+    // The forced variant of the test above. With the file layer, the mount class and the keys
+    // forced on, the second scan is a cache hit today: a stale CLEAN for EICAR. It is the gate
+    // for opening the cache on macOS, and runs once `macos_writer_check` is set.
+    if (builtin.os.tag != .macos) return error.SkipZigTest; // X4 is macOS's; Linux's held mapping is design 11.5.1
+    if (!macos_writer_check) return error.SkipZigTest; // known gap: a held mapping's store is a stale CLEAN on macOS
+    const o = try heldMappingRescan(true);
+    try std.testing.expect(o.opened);
+    try std.testing.expectEqual(result_mod.Verdict.clean, o.first.verdict);
+    try std.testing.expectEqual(result_mod.Verdict.found, o.second.verdict);
+}
+
+test "C3 on Windows: a file overwritten with EICAR at the same size, its times set back, is FOUND" {
+    // P6.04 design 11.5.6. `SetFileInformationByHandle(FileBasicInfo)` sets the change time as
+    // well as the others, so any writer can put a file's whole key back after changing its
+    // bytes. It is FOUND because the cache does not open on Windows; this is the gate for a
+    // follow-up that keys Windows on something a writer cannot set.
+    if (builtin.os.tag != .windows) return error.SkipZigTest; // C3 is Windows's: the change time a writer can set back
+    const windows = std.os.windows;
+    const k32 = struct {
+        /// `FileBasicInfo` of `FILE_INFO_BY_HANDLE_CLASS`: a `FILE_BASIC_INFO`, which is laid
+        /// out as `FILE.BASIC_INFORMATION`.
+        const file_basic_info: u32 = 0;
+        extern "kernel32" fn GetFileInformationByHandleEx(file: windows.HANDLE, class: u32, info: *anyopaque, size: u32) callconv(.winapi) i32;
+        extern "kernel32" fn SetFileInformationByHandle(file: windows.HANDLE, class: u32, info: *const anyopaque, size: u32) callconv(.winapi) i32;
+    };
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Compiler = @import("../compile/compiler.zig").Compiler;
+    const builtin_rules = @import("../compile/builtin.zig");
+    const eicar = builtin_rules.eicar;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var comp = Compiler.init(gpa);
+        defer comp.deinit();
+        try comp.addBuiltin();
+        _ = try comp.write(io, tmp.dir, "c3.zavdb", .{ .db_version = 1 });
+    }
+    var engine = try scan_mod.Engine.open(gpa, io, tmp.dir, "c3.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const p = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+
+    // The default configuration, as a caller with a state directory opens the cache: refused,
+    // with no file made, so the scans below have no cache to ask.
+    const Ahead = struct {
+        fn now(_: ?*anyopaque) i64 {
+            return wallClockNs() + 60 * std.time.ns_per_s;
+        }
+    };
+    try std.testing.expectError(error.Unsupported, ScanCache.open(io, tmp.dir, "scan-cache.zavc", .{ .bucket_count = 64, .now_ns_fn = Ahead.now }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "scan-cache.zavc", .{}));
+    const cache: ?scan_cache.Cache = null;
+
+    const clean: [eicar.len]u8 = @splat('a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "c3.bin", .data = &clean });
+    const st = blk: {
+        const f = try tmp.dir.openFile(io, "c3.bin", .{});
+        defer f.close(io);
+        const s = try f.stat(io);
+        const first = p.scanFileCached(f, s, "c3.bin", cache);
+        try std.testing.expectEqual(result_mod.Verdict.clean, first.verdict);
+        try std.testing.expect(!first.flags.cached);
+        break :blk s;
+    };
+    {
+        // The writer: the times as they are, EICAR over the bytes, the times back. Times set
+        // through a handle are not moved again by that handle's earlier write when it closes.
+        const w = try tmp.dir.openFile(io, "c3.bin", .{ .mode = .read_write });
+        defer w.close(io);
+        var times: windows.FILE.BASIC_INFORMATION = undefined;
+        try std.testing.expect(k32.GetFileInformationByHandleEx(w.handle, k32.file_basic_info, &times, @sizeOf(windows.FILE.BASIC_INFORMATION)) != 0);
+        try w.writePositionalAll(io, eicar, 0);
+        try std.testing.expect(k32.SetFileInformationByHandle(w.handle, k32.file_basic_info, &times, @sizeOf(windows.FILE.BASIC_INFORMATION)) != 0);
+    }
+    const f = try tmp.dir.openFile(io, "c3.bin", .{});
+    defer f.close(io);
+    const st_after = try f.stat(io);
+    const second = p.scanFileCached(f, st_after, "c3.bin", cache);
+    try std.testing.expectEqual(result_mod.Verdict.found, second.verdict);
+    try std.testing.expectEqualStrings(builtin_rules.eicar_name, second.nameText());
+    if (!scan_cache.sameVersion(st, st_after)) return error.SkipZigTest; // the volume did not keep the times set back: FOUND, but not C3's case
+}

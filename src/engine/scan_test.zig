@@ -9,6 +9,9 @@
 //!   payload of several feed blocks, alone and in containers, puts whole-file hashing in it.
 //! - A bounded stack: the deepest nests, a `max_depth` chain, large HTML and JavaScript, and
 //!   mail scan on a thread with a 256 KiB stack, with the results of the main thread.
+//! - With no scan cache, or one that misses (P6.04), a file's result is `scanFile`'s byte for
+//!   byte, whether the pipeline takes the stat itself (`scanFileStat`) or is given one, and
+//!   asking the cache takes no heap.
 //!
 //! The mix is 10,000 objects in optimised builds (CI runs `zig build test -Doptimize=safe`)
 //! and `debug_count` in Debug, where three passes of 10,000 take minutes.
@@ -21,6 +24,7 @@ const testmix = @import("testmix.zig");
 const result_mod = @import("result.zig");
 const source = @import("source.zig");
 const layerscan = @import("layerscan.zig");
+const scan_cache = @import("scan_cache.zig");
 const rt_vm = @import("../rt/vm.zig");
 const Compiler = @import("../compile/compiler.zig").Compiler;
 const builtin_rules = @import("../compile/builtin.zig");
@@ -90,7 +94,7 @@ fn zeroTails(r: *const Result) bool {
 const Failures = struct {
     counts: std.EnumArray(What, usize) = .initFill(0),
 
-    const What = enum { heap, reserve, maps, spills, scratch, tails, environmental, shuffled, seal, unmapped };
+    const What = enum { heap, reserve, maps, spills, scratch, tails, environmental, shuffled, seal, unmapped, cached, inserted };
 
     fn note(f: *Failures, what: What, i: usize, r: *const Result, other: ?*const Result) void {
         const n = f.counts.getPtr(what);
@@ -222,6 +226,98 @@ test "the scan mix: no heap once warm, the same result in any order and on the s
     try testing.expect(past_depth > 0);
     try testing.expect(long_root > 0);
     try testing.expect(long_nested > 0);
+}
+
+/// A scan cache that never hits, admits every miss and counts what it is asked and told.
+const Missing = struct {
+    probes: usize = 0,
+    admits: usize = 0,
+    inserts: usize = 0,
+
+    fn cache(m: *Missing) scan_cache.Cache {
+        return .{ .ctx = m, .probe = probe, .admit = admit, .insert = insert };
+    }
+    fn probe(ctx: *anyopaque, _: *const scan_cache.Query) bool {
+        const m: *Missing = @ptrCast(@alignCast(ctx));
+        m.probes += 1;
+        return false;
+    }
+    fn admit(ctx: *anyopaque, _: Io.File, _: *const scan_cache.Query) bool {
+        const m: *Missing = @ptrCast(@alignCast(ctx));
+        m.admits += 1;
+        return true;
+    }
+    fn insert(ctx: *anyopaque, _: *const scan_cache.Query) void {
+        const m: *Missing = @ptrCast(@alignCast(ctx));
+        m.inserts += 1;
+    }
+};
+
+test "the mix from files, with no cache or one that misses: scanFile's result byte for byte, and no heap once warm" {
+    // The first `debug_count` objects of the mix, each written to a file and scanned by
+    // `scanFile`, then by `scanFileStat` with no cache, and by `scanFileCached` and
+    // `scanFileStat` through a cache that misses (keys on every system: the `platform` seam).
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var heap: Counting = .{ .child = gpa };
+    const counted = heap.allocator();
+    var engine = try mixEngine(counted, tmp.dir);
+    defer engine.close(counted);
+    const p = try mixPipeline(counted, &engine, tmp.dir);
+    defer p.deinit();
+    p.seams.platform = true;
+    const mix: testmix.Mix = .{ .seed = seed, .count = debug_count };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var failures: Failures = .{};
+    var m: Missing = .{};
+    var heap_warm: u64 = 0;
+    var insertable: usize = 0;
+    var refused: usize = 0;
+    var queried: usize = 0;
+    for (0..mix.count) |i| {
+        if (i == warm_up) heap_warm = heap.calls;
+        _ = arena.reset(.retain_capacity);
+        const obj = try mix.object(arena.allocator(), i);
+        try tmp.dir.writeFile(io, .{ .sub_path = "obj", .data = obj.bytes });
+        const file = try tmp.dir.openFile(io, "obj", .{});
+        defer file.close(io);
+        const st = try file.stat(io);
+        const want = p.scanFile(file, st, obj.name);
+        // Stated here rather than asked of `scan_cache.insertable`, so a wrong rule there
+        // fails this test: clean, decided, no event, and not environmental (the file does not
+        // change between the stats).
+        const clean = want.verdict == .clean and want.limit == result_mod.no_limit and want.events == 0 and
+            !want.flags.environmental;
+        if (clean) insertable += 1;
+        if (want.verdict == .clean and !clean) refused += 1;
+        const probes = m.probes;
+        const inserts = m.inserts;
+        const got = [_]Result{
+            try p.scanFileStat(file, obj.name, null),
+            p.scanFileCached(file, st, obj.name, m.cache()),
+            try p.scanFileStat(file, obj.name, m.cache()),
+        };
+        if (m.probes != probes) queried += 1;
+        if (m.inserts - inserts != @as(usize, if (clean) 2 else 0)) failures.note(.inserted, i, &want, null);
+        for (&got) |*r| if (!same(&want, r)) failures.note(.cached, i, r, &want);
+        if (i >= warm_up and heap.calls != heap_warm) {
+            failures.note(.heap, i, &want, null);
+            heap_warm = heap.calls;
+        }
+    }
+    try failures.expectNone();
+    // Every object had a key, was asked about twice and admitted on each miss, and every clean
+    // result with no event was inserted both times and nothing else was. Some clean results
+    // raised an event, so the rule's event term is exercised and not only its verdict.
+    try testing.expectEqual(mix.count, queried);
+    try testing.expectEqual(2 * mix.count, m.probes);
+    try testing.expectEqual(2 * mix.count, m.admits);
+    try testing.expectEqual(2 * insertable, m.inserts);
+    try testing.expect(insertable > 0 and insertable < mix.count);
+    try testing.expect(refused > 0);
 }
 
 /// `bytes` inside `levels` containers, zip or stored gzip as `kinds` says per level (bit set:

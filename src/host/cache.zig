@@ -425,3 +425,53 @@ test "host_cache P7.10: shared engine scan cache isolates host vs malware verdic
         try std.testing.expect(c2.bytes_read * 20 <= first_read); // <= 5% (95%+ reduction)
     }
 }
+
+test "a host scan with a state directory opens the engine scan cache on Linux only; elsewhere it runs without one and leaves no file" {
+    // `Scan.init` ignores the refusal of `ScanCache.open`, and the checks hash through the
+    // digest cache alone. Without it every `zav host` run with a state directory would create
+    // and map `scan-cache.zavc` on macOS.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const builtin = @import("builtin");
+    const scan = @import("scan.zig");
+    const Fixture = @import("host.zig").Fixture;
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.file("/usr/bin/tool", "hello");
+    var state = std.testing.tmpDir(.{});
+    defer state.cleanup();
+
+    const Digest = struct {
+        var cached: [2]bool = undefined;
+        var runs: usize = 0;
+        fn run(s: *scan.Scan) anyerror!void {
+            var out: [64]u8 = undefined;
+            for (&cached) |*c| c.* = (try digestFile(s.host, "/usr/bin/tool", .sha256, &s.file_cache, &out)).cached;
+            runs += 1;
+        }
+    };
+    Digest.runs = 0;
+    const registry = [_]scan.Check{
+        .{ .id = "integrity.digest", .category = .integrity, .tier = .fast, .privilege = .none, .os = .linux, .summary = "", .run = Digest.run },
+    };
+    var s = scan.Scan.init(gpa, fx.host(.linux), .{ .state_dir = state.dir, .context = .{ .role = .server } });
+    defer s.deinit();
+    try s.runChecks(&registry);
+
+    // The check ran, hashed the file once and answered from the digest cache the second time,
+    // and the digest cache was saved, on every system.
+    try std.testing.expectEqual(@as(usize, 1), Digest.runs);
+    try std.testing.expectEqual([2]bool{ false, true }, Digest.cached);
+    try std.testing.expectEqual(@as(usize, 0), s.coverage.items.len);
+    _ = try state.dir.statFile(io, scan.Scan.cache_file, .{});
+
+    if (builtin.os.tag == .linux) {
+        try std.testing.expect(s.scan_cache_store != null);
+        try std.testing.expect(s.file_cache.engine_cache != null);
+        _ = try state.dir.statFile(io, scan.Scan.engine_cache_file, .{});
+    } else {
+        try std.testing.expect(s.scan_cache_store == null);
+        try std.testing.expect(s.file_cache.engine_cache == null);
+        try std.testing.expectError(error.FileNotFound, state.dir.statFile(io, scan.Scan.engine_cache_file, .{}));
+    }
+}
