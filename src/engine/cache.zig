@@ -2450,7 +2450,7 @@ test "P6.40: non-Linux open never creates cache file; trusted open refuses links
     try tmp.dir.createDir(io, "shared_dir", .default_dir);
     var shared_dir = try tmp.dir.openDir(io, "shared_dir", .{});
     defer shared_dir.close(io);
-    try std.testing.expectEqual(@as(c_int, 0), ext.fchmod(shared_dir.handle, 0o777));
+    try std.testing.expectEqual(@as(c_int, 0), ext.fchmodat(tmp.dir.handle, "shared_dir", 0o777, 0));
     try std.testing.expectError(
         error.UntrustedCacheDirectory,
         ScanCache.open(io, shared_dir, "c.zavc", .{ .bucket_count = 16, .allow_non_linux_for_test = true, .allow_mount_for_test = true }),
