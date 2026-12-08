@@ -41,8 +41,9 @@ pub const racy_window_ns: i64 = 2 * std.time.ns_per_s;
 pub const magic_bytes = [8]u8{ 'Z', 'A', 'V', 'C', '0', '0', '0', '1' };
 pub const format_version: u32 = 1;
 pub const verdict_clean: u8 = 0;
-/// Flush dirty pages via `sync_file_range` + `posix_fadvise` every 1 MiB of inserts (32,768 * 32B).
-pub const sync_every_writes: u32 = 32_768;
+/// Flush dirty pages via `sync_file_range` every 256 inserts so worst-case scattered writes
+/// across distinct 4 KiB pages stay strictly bounded at <= 1 MiB of `Private_Dirty` (< 2 MiB gate).
+pub const sync_every_writes: u32 = 256;
 /// Maximum allowed derived kernel writeback window (seconds) before inserts are disabled.
 pub const max_writeback_window_s: u64 = 600;
 /// Verdict bit: file scanned clean against the malware engine (`Pipeline`).
@@ -1317,20 +1318,19 @@ fn unmapShared(mapping: []align(std.heap.page_size_min) u8) void {
     }
 }
 
-/// Bound private dirty pages without `msync(MS_ASYNC)`: on Linux initiate writeback via
-/// `sync_file_range(SYNC_FILE_RANGE_WRITE)` and drop clean page-cache pressure via
-/// `posix_fadvise(POSIX_FADV_DONTNEED)`.
+/// Bound private dirty pages without `msync(MS_ASYNC)`: on Linux write back and wait on dirty
+/// pages via `sync_file_range(WAIT_BEFORE | WRITE | WAIT_AFTER)` so PTE dirty bits clear and
+/// `Private_Dirty` stays under 2 MiB even under worst-case random bucket scatter.
 fn flushDirtyRange(fd: c_int, mapping: []align(std.heap.page_size_min) u8) void {
     if (mapping.len == 0 or fd < 0) return;
     if (builtin.os.tag == .linux) {
         const ext = struct {
             extern "c" fn sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: c_uint) c_int;
-            extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
         };
-        const sync_file_range_write: c_uint = 2;
-        const posix_fadv_dontneed: c_int = 4;
-        _ = ext.sync_file_range(fd, 0, @intCast(mapping.len), sync_file_range_write);
-        _ = ext.posix_fadvise(fd, 0, @intCast(mapping.len), posix_fadv_dontneed);
+        const wait_before: c_uint = 1;
+        const write_flag: c_uint = 2;
+        const wait_after: c_uint = 4;
+        _ = ext.sync_file_range(fd, 0, @intCast(mapping.len), wait_before | write_flag | wait_after);
     }
 }
 
