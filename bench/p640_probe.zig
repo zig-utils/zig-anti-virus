@@ -63,8 +63,12 @@ fn runWarmOrCold(gpa: std.mem.Allocator, io: Io, dir_path: []const u8, cache_pat
         name_buf[name.len] = 0;
         const rel_z: [*:0]const u8 = name_buf[0..name.len :0];
         if (warm) {
-            var probe_st: std.os.linux.Statx = undefined;
-            const mask = std.os.linux.STATX.BASIC_STATS | std.os.linux.STATX.BTIME | std.os.linux.STATX.MNT_ID;
+            var probe_st = std.mem.zeroes(std.os.linux.Statx);
+            var mask = Io.Threaded.linux_statx_request;
+            mask.BTIME = true;
+            mask.SUBVOL = true;
+            mask.MNT_ID = true;
+            mask.MNT_ID_UNIQUE = true;
             const rc = std.os.linux.statx(dir.handle, rel_z, 0, mask, &probe_st);
             if (std.os.linux.errno(rc) != .SUCCESS) return error.StatxFailed;
             if (scan_cache.fromStatx(&probe_st, eng.database.identity(), pipe.cacheOptions(&eng))) |q| {
