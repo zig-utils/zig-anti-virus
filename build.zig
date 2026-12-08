@@ -77,7 +77,9 @@ pub fn build(b: *std.Build) void {
     tree_tests.addImport("mime", mime);
     tree_tests.addImport("zig_cli", zig_cli);
     const test_filters = b.option([]const []const u8, "test-filter", "Run only module-tree tests whose names contain this") orelse &.{};
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tree_tests, .filters = test_filters })).step);
+    const run_tree_tests = b.addRunArtifact(b.addTest(.{ .root_module = tree_tests, .filters = test_filters }));
+    test_step.dependOn(&run_tree_tests.step);
+    b.step("test-unit", "Run module-tree unit tests only").dependOn(&run_tree_tests.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = capiModule(b, target, optimize, zav) })).step);
 
     const c_smoke = b.addExecutable(.{
