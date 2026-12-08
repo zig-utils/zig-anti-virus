@@ -7,7 +7,7 @@
   <key>CFBundleExecutable</key>
   <string>zav-es-helper</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.stacksjs.guardian.endpoint-security</string>
+  <string>com.stacksjs.guardian.endpoint-security</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -21,7 +21,7 @@
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSEndpointSecurityMachServiceName</key>
-  <string>dev.stacksjs.guardian.endpoint-security.xpc</string>
+  <string>com.stacksjs.guardian.endpoint-security.xpc</string>
   <key>NSSystemExtensionUsageDescription</key>
   <string>Guardian uses Endpoint Security to block malicious executables before they run.</string>
 </dict>
