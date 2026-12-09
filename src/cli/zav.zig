@@ -20,6 +20,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cli = @import("zig_cli");
 const zav = @import("zav");
+const zavd_cli = @import("zavd.zig");
 
 pub const std_options: std.Options = .{
     // Drop std's 256 KiB per-thread sigaltstack in ReleaseFast/ReleaseSmall (saving ~256 KiB of
@@ -45,7 +46,22 @@ var app: struct {
     err: *std.Io.Writer = undefined,
 } = .{};
 
+fn isDaemonInvocation(argv0: []const u8) bool {
+    const base = std.fs.path.basename(argv0);
+    return std.ascii.eqlIgnoreCase(base, "zavd") or std.ascii.eqlIgnoreCase(base, "zavd.exe");
+}
+
 pub fn main(init: std.process.Init) !u8 {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 0 and isDaemonInvocation(args[0])) {
+        try zavd_cli.runArgs(init, args);
+        return 0;
+    }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "daemon")) {
+        try zavd_cli.runArgs(init, args[1..]);
+        return 0;
+    }
+
     app.io = init.io;
     app.gpa = init.gpa;
     var out_buf: [8192]u8 = undefined;
@@ -57,7 +73,6 @@ pub fn main(init: std.process.Init) !u8 {
     defer out.interface.flush() catch {};
     defer err.interface.flush() catch {};
 
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
     const root = try buildCommands(init.gpa);
     defer {
         root.deinit();
@@ -169,6 +184,9 @@ fn buildCommands(gpa: std.mem.Allocator) !*Command {
     _ = try bench_cmd.addArgument(Argument.init("files", "JSON result files (baseline candidate)", .string).withVariadic(true).withRequired(false));
     _ = bench_cmd.setActionWithCode(benchAction);
     _ = try root.addCommand(bench_cmd);
+
+    const daemon_cmd = try Command.init(gpa, "daemon", "Run the clamd-compatible scanning daemon (same flags as zavd)");
+    _ = try root.addCommand(daemon_cmd);
     return root;
 }
 
@@ -505,6 +523,10 @@ fn updateAction(ctx: *Command.ParseContext) !u8 {
     var http_tx = zav.update.updater.HttpTransport.init(app.gpa, app.io);
     defer http_tx.deinit();
 
+    const self_exe_buf = std.process.executablePathAlloc(app.io, app.gpa) catch null;
+    defer if (self_exe_buf) |p| app.gpa.free(p);
+    const self_exe: []const u8 = if (self_exe_buf) |p| p else "zav";
+
     const summary = zav.update.updater.runUpdate(
         app.gpa,
         app.io,
@@ -513,6 +535,7 @@ fn updateAction(ctx: *Command.ParseContext) !u8 {
             .mirror_url = mirror,
             .state_dir_path = dir_path,
             .db_path = db_path,
+            .zav_exe = self_exe,
             .reload_socket = ctx.getOption("reload-socket"),
             .guardian_url = ctx.getOption("guardian-url"),
             .malwarebazaar_key = ctx.getOption("malwarebazaar-key"),

@@ -4,6 +4,9 @@ const hash_variants = @import("src/hash/variants.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols from executables and libraries");
+    const multicall = b.option(bool, "multicall", "Build only the multi-call zav binary (zavd dispatches via symlink or `zav daemon`)") orelse false;
+    const compact = strip == true or optimize == .small;
 
     // Build-time engine identity (P6.40): hash of package.json + all engine/db/fmt/hash/match/simd
     // sources, mixed into ScanCache's fingerprint seed so an entry written by one engine build
@@ -16,37 +19,47 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    applyCompactOptions(zav, target, strip, compact);
     zav.addImport("engine_id", engine_id_mod);
-    addHashVariants(b, zav, target, optimize);
+    addHashVariants(b, zav, target, optimize, strip, compact);
     // zig-xml's incremental tokenizer reads OOXML package parts (src/fmt/ooxml.zig).
     const xml = b.dependency("xml", .{ .target = target, .optimize = optimize }).module("xml");
+    applyCompactOptions(xml, target, strip, compact);
     zav.addImport("xml", xml);
     // zig-regex byte-mode programs: .cdb filename regexes, PCRE subsigs, YARA regex strings.
     const regex = b.dependency("regex", .{ .target = target, .optimize = optimize }).module("regex");
+    applyCompactOptions(regex, target, strip, compact);
     zav.addImport("regex", regex);
     // zig-mime walks email messages (src/fmt/mime.zig).
     const mime = b.dependency("mime", .{ .target = target, .optimize = optimize }).module("mime");
+    applyCompactOptions(mime, target, strip, compact);
     zav.addImport("mime", mime);
 
     const zig_cli = b.dependency("cli", .{ .target = target, .optimize = optimize }).module("zig_cli");
+    applyCompactOptions(zig_cli, target, strip, compact);
     zav.addImport("zig_cli", zig_cli);
 
-    // Executables: the CLI and the daemon.
+    // Executables: the multi-call CLI (`zav`, also runnable as `zavd` / `zav daemon`) and
+    // standalone `zavd` (omitted when `-Dmulticall=true` ships a single compact binary).
+    const exe_names: []const []const u8 = if (multicall) &.{"zav"} else &.{ "zav", "zavd" };
     var zav_exe: ?*std.Build.Step.Compile = null;
-    for ([_][]const u8{ "zav", "zavd" }) |exe_name| {
+    for (exe_names) |exe_name| {
+        const exe_mod = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/cli/{s}.zig", .{exe_name})),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zav", .module = zav },
+                .{ .name = "zig_cli", .module = zig_cli },
+            },
+        });
+        applyCompactOptions(exe_mod, target, strip, compact);
         const exe = b.addExecutable(.{
             .name = exe_name,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(b.fmt("src/cli/{s}.zig", .{exe_name})),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .imports = &.{
-                    .{ .name = "zav", .module = zav },
-                    .{ .name = "zig_cli", .module = zig_cli },
-                },
-            }),
+            .root_module = exe_mod,
         });
+        if (compact) exe.link_gc_sections = true;
         b.installArtifact(exe);
         if (std.mem.eql(u8, exe_name, "zav")) zav_exe = exe;
         const run = b.addRunArtifact(exe);
@@ -56,8 +69,9 @@ pub fn build(b: *std.Build) void {
     }
 
     // C ABI: static and shared libzav plus include/zav.h.
-    const static_lib = b.addLibrary(.{ .linkage = .static, .name = "zav", .root_module = capiModule(b, target, optimize, zav) });
-    const shared_lib = b.addLibrary(.{ .linkage = .dynamic, .name = "zav", .root_module = capiModule(b, target, optimize, zav) });
+    const static_lib = b.addLibrary(.{ .linkage = .static, .name = "zav", .root_module = capiModule(b, target, optimize, zav, strip, compact) });
+    const shared_lib = b.addLibrary(.{ .linkage = .dynamic, .name = "zav", .root_module = capiModule(b, target, optimize, zav, strip, compact) });
+    if (compact) shared_lib.link_gc_sections = true;
     const lib_step = b.step("lib", "Build the static and shared C ABI libraries and install the header");
     lib_step.dependOn(&b.addInstallArtifact(static_lib, .{}).step);
     lib_step.dependOn(&b.addInstallArtifact(shared_lib, .{}).step);
@@ -70,7 +84,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    addHashVariants(b, tree_tests, target, optimize);
+    addHashVariants(b, tree_tests, target, optimize, null, false);
     tree_tests.addImport("engine_id", engine_id_mod);
     tree_tests.addImport("xml", xml);
     tree_tests.addImport("regex", regex);
@@ -80,7 +94,7 @@ pub fn build(b: *std.Build) void {
     const run_tree_tests = b.addRunArtifact(b.addTest(.{ .root_module = tree_tests, .filters = test_filters }));
     test_step.dependOn(&run_tree_tests.step);
     b.step("test-unit", "Run module-tree unit tests only").dependOn(&run_tree_tests.step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = capiModule(b, target, optimize, zav) })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = capiModule(b, target, optimize, zav, null, false) })).step);
 
     const c_smoke = b.addExecutable(.{
         .name = "c-smoke",
@@ -248,6 +262,12 @@ pub fn build(b: *std.Build) void {
 
     // Public Guardian CLI seam: compile the shipped source pack and expose every rule in coverage.
     if (zav_exe) |exe| {
+        const daemon_ver = b.addRunArtifact(exe);
+        daemon_ver.addArgs(&.{ "daemon", "--version" });
+        daemon_ver.expectExitCode(0);
+        daemon_ver.expectStdOutMatch("zavd ");
+        test_step.dependOn(&daemon_ver.step);
+
         const compile_pack = b.addRunArtifact(exe);
         compile_pack.addArgs(&.{ "compile", "--no-builtin", "--guardian" });
         compile_pack.addDirectoryArg(b.path("rules"));
@@ -680,7 +700,7 @@ fn fastEngine(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module
         .optimize = .fast,
     });
     zav_fast.addImport("engine_id", engineIdModule(b));
-    addHashVariants(b, zav_fast, target, .fast);
+    addHashVariants(b, zav_fast, target, .fast, null, false);
     zav_fast.addImport("xml", b.dependency("xml", .{ .target = target, .optimize = .fast }).module("xml"));
     zav_fast.addImport("regex", b.dependency("regex", .{ .target = target, .optimize = .fast }).module("regex"));
     zav_fast.addImport("mime", b.dependency("mime", .{ .target = target, .optimize = .fast }).module("mime"));
@@ -693,14 +713,26 @@ fn testPublicKeyHex(b: *std.Build, byte: u8) []const u8 {
     return b.dupe(&std.fmt.bytesToHex(kp.public_key.toBytes(), .lower));
 }
 
-fn capiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, zav: *std.Build.Module) *std.Build.Module {
-    return b.createModule(.{
+fn applyCompactOptions(mod: *std.Build.Module, target: std.Build.ResolvedTarget, strip: ?bool, compact: bool) void {
+    if (strip) |s| mod.strip = s;
+    if (compact) {
+        mod.omit_frame_pointer = true;
+        if (target.result.os.tag != .windows) {
+            mod.unwind_tables = .none;
+        }
+    }
+}
+
+fn capiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, zav: *std.Build.Module, strip: ?bool, compact: bool) *std.Build.Module {
+    const mod = b.createModule(.{
         .root_source_file = b.path("src/capi/capi.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "zav", .module = zav }},
     });
+    applyCompactOptions(mod, target, strip, compact);
+    return mod;
 }
 
 /// Compile the hash kernels once per CPU variant of the target architecture (src/hash/variants.zig)
@@ -709,7 +741,7 @@ fn capiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
 /// enables them at compile time, which is why this cannot be a single object. The stage-one
 /// prefilter kernel is built per variant the same way (AVX2 and SSSE3 shuffles, vector
 /// multiplies), and match/prefilter.zig picks one at runtime.
-fn addHashVariants(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+fn addHashVariants(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, strip: ?bool, compact: bool) void {
     const arch = target.result.cpu.arch;
     for (hash_variants.forArch(arch)) |spec| {
         var query = target.query;
@@ -720,38 +752,43 @@ fn addHashVariants(b: *std.Build, module: *std.Build.Module, target: std.Build.R
         query.cpu_features_sub = .empty;
         for (spec.features) |name| query.cpu_features_add.addFeature(cpuFeatureIndex(arch, spec.name, name));
         for (spec.features_sub) |name| query.cpu_features_sub.addFeature(cpuFeatureIndex(arch, spec.name, name));
+        const variant_target = b.resolveTargetQuery(query);
         const options = b.addOptions();
         options.addOption([]const u8, "name", spec.name);
+        const object_mod = b.createModule(.{
+            .root_source_file = b.path("src/hash/variant_object.zig"),
+            .target = variant_target,
+            .optimize = if (optimize == .small) .fast else optimize,
+            // Linked into the shared libzav too.
+            .pic = true,
+            .imports = &.{.{ .name = "zav_hash_variant", .module = options.createModule() }},
+        });
+        applyCompactOptions(object_mod, variant_target, strip, compact);
         const object = b.addObject(.{
             .name = b.fmt("zav-hash-{s}", .{spec.name}),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/hash/variant_object.zig"),
-                .target = b.resolveTargetQuery(query),
-                .optimize = optimize,
-                // Linked into the shared libzav too.
-                .pic = true,
-                .imports = &.{.{ .name = "zav_hash_variant", .module = options.createModule() }},
-            }),
+            .root_module = object_mod,
         });
         module.addObject(object);
 
         // The stage-one prefilter kernel (src/match/stage1.zig) for the same CPU model.
-        const variant_target = b.resolveTargetQuery(query);
         const stage1_options = b.addOptions();
         stage1_options.addOption([]const u8, "name", spec.name);
         const regex_variant = b.dependency("regex", .{ .target = variant_target, .optimize = optimize }).module("regex");
+        applyCompactOptions(regex_variant, variant_target, strip, compact);
+        const stage1_mod = b.createModule(.{
+            .root_source_file = b.path("src/match/stage1_variant.zig"),
+            .target = variant_target,
+            .optimize = optimize,
+            .pic = true,
+            .imports = &.{
+                .{ .name = "zav_stage1_variant", .module = stage1_options.createModule() },
+                .{ .name = "regex", .module = regex_variant },
+            },
+        });
+        applyCompactOptions(stage1_mod, variant_target, strip, compact);
         const stage1 = b.addObject(.{
             .name = b.fmt("zav-stage1-{s}", .{spec.name}),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/match/stage1_variant.zig"),
-                .target = variant_target,
-                .optimize = optimize,
-                .pic = true,
-                .imports = &.{
-                    .{ .name = "zav_stage1_variant", .module = stage1_options.createModule() },
-                    .{ .name = "regex", .module = regex_variant },
-                },
-            }),
+            .root_module = stage1_mod,
         });
         module.addObject(stage1);
     }
