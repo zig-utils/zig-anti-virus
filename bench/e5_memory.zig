@@ -234,6 +234,7 @@ pub fn main(init: std.process.Init) !void {
     var out_path: ?[]const u8 = null;
     var reloads: usize = 100;
     var threads: usize = 16;
+    var pw: PwOptions = .{};
 
     var ai: usize = 1;
     while (ai < args.len) : (ai += 1) {
@@ -253,7 +254,36 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--threads") and ai + 1 < args.len) {
             ai += 1;
             threads = try std.fmt.parseInt(usize, args[ai], 10);
+        } else if (std.mem.eql(u8, a, "--per-worker")) {
+            pw.enabled = true;
+        } else if (std.mem.eql(u8, a, "--probe")) {
+            pw.probe = true;
+        } else if (std.mem.eql(u8, a, "--clients") and ai + 1 < args.len) {
+            ai += 1;
+            pw.clients = try std.fmt.parseInt(usize, args[ai], 10);
+        } else if (std.mem.eql(u8, a, "--min-seconds") and ai + 1 < args.len) {
+            ai += 1;
+            pw.min_seconds = try std.fmt.parseInt(u64, args[ai], 10);
+        } else if (std.mem.eql(u8, a, "--max-seconds") and ai + 1 < args.len) {
+            ai += 1;
+            pw.max_seconds = try std.fmt.parseInt(u64, args[ai], 10);
+        } else if (std.mem.eql(u8, a, "--passes") and ai + 1 < args.len) {
+            ai += 1;
+            pw.passes = try std.fmt.parseInt(usize, args[ai], 10);
+        } else if (std.mem.eql(u8, a, "--idle-wait-ms") and ai + 1 < args.len) {
+            ai += 1;
+            pw.idle_wait_ms = try std.fmt.parseInt(u64, args[ai], 10);
+        } else if (std.mem.eql(u8, a, "--snapshot") and ai + 1 < args.len) {
+            ai += 1;
+            pw.snapshot_cmd = args[ai];
         }
+    }
+    if (pw.enabled or pw.probe) {
+        pw.zavd_bin = zavd_bin;
+        pw.db_path = db_path;
+        pw.out_path = out_path;
+        pw.threads = threads;
+        return if (pw.probe) probeMain(gpa, io, pw) else perWorkerMain(gpa, io, pw);
     }
 
     var work_buf: [128]u8 = undefined;
@@ -576,4 +606,430 @@ pub fn main(init: std.process.Init) !void {
     try out.print("  Reload:  pre={d:.2} MiB  peak={d:.2} MiB  post={d:.2} MiB  delta={d:.2} MiB ({d}/{d} ok, scans={d})  target<=2 MiB -> {s}\n", .{ toMib(pre_reload.private_dirty), toMib(reload_peak.private_dirty), toMib(post_reload.private_dirty), toMib(reload_delta), reload_ok, reloads, reload_scan_ok.load(.monotonic), if (pass_reload) "PASS" else "FAIL" });
     try out.print("  Cache:   500k inserts private_dirty before={d:.2} mid={d:.2} after={d:.2} delta={d:.2} MiB\n", .{ toMib(cache_before.private_dirty), toMib(cache_mid.private_dirty), toMib(cache_after.private_dirty), toMib(cache_delta) });
     try out.flush();
+}
+
+// Per-worker private-dirty (`--per-worker`) and the in-process scratch probe (`--probe`).
+//
+// `--per-worker --threads N` starts `zavd` with `MaxThreads N` and drives it with a nominal mix
+// (the repository's own format fixtures plus generated HTML, JavaScript, mail, clean text and
+// binary, a 3 MiB file and EICAR) from `--clients` concurrent clients (default 2N, at least 4),
+// so the connection queue never drains and every worker scans. The load runs for at least
+// `--min-seconds` and until N x `--passes` x the mix size scans are done (capped by
+// `--max-seconds`). It samples external process memory before the load, every 100 ms during it,
+// and again `--idle-wait-ms` after it stops. Fitting the plateau against N over several runs
+// gives the per-worker cost (slope) and the shared part (intercept). `--snapshot CMD` runs
+// `CMD <zavd pid> <label>` and waits for it at three points: after the idle sample (`idle`),
+// halfway through the load's minimum time while the clients keep scanning (`load`), and after the
+// post-load sample (`post`), so an external tool can split `zavd`'s memory by region.
+//
+// `--probe` opens the same database in process, builds one scan pipeline and scans every mix
+// item with it, reporting the pipeline's fixed scratch carve, the regex scratch the database
+// sizes, and each item's scratch high-water mark and regex program loads.
+
+const PwOptions = struct {
+    enabled: bool = false,
+    probe: bool = false,
+    zavd_bin: []const u8 = "",
+    db_path: []const u8 = "",
+    out_path: ?[]const u8 = null,
+    threads: usize = 16,
+    clients: usize = 0,
+    min_seconds: u64 = 8,
+    max_seconds: u64 = 90,
+    passes: usize = 3,
+    idle_wait_ms: u64 = 15_000,
+    snapshot_cmd: ?[]const u8 = null,
+};
+
+/// Runs `--snapshot CMD <pid> <label>` and waits for it. A failure is reported and ignored.
+fn runSnapshot(io: Io, o: PwOptions, pid: c_int, label: []const u8) void {
+    const cmd = o.snapshot_cmd orelse return;
+    var pid_buf: [16]u8 = undefined;
+    const pid_text = std.fmt.bufPrint(&pid_buf, "{d}", .{pid}) catch return;
+    const argv = [_][]const u8{ cmd, pid_text, label };
+    var child = std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore }) catch |e| {
+        std.debug.print("snapshot {s}: {s}\n", .{ label, @errorName(e) });
+        return;
+    };
+    _ = child.wait(io) catch {};
+}
+
+const MixItem = struct { name: []const u8, bytes: []const u8 };
+
+/// Fixtures left out of the nominal mix: decompression bombs, recursion and quine cases, stacked
+/// zstd windows and oversized-window vectors. Their memory is the big-window budget's and the
+/// adversarial corpus's (P5.20), not a steady-state worker's.
+fn excludedFromMix(name: []const u8) bool {
+    const skip = [_][]const u8{ "bomb", "deep-40", "zip-in-zst", "quine", "dict-64m", "window-128m" };
+    for (skip) |s| if (std.mem.indexOf(u8, name, s) != null) return true;
+    return false;
+}
+
+fn genHtml(a: std.mem.Allocator, r: std.Random, target: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>E5 page</title>\n<style>body{font-family:sans-serif}.c{color:#333}</style>\n</head><body>\n");
+    var raw: [96]u8 = undefined;
+    var b64: [128]u8 = undefined;
+    var i: usize = 0;
+    while (out.items.len < target) : (i += 1) {
+        switch (i % 5) {
+            0 => try out.print(a, "<div class=\"c\" id=\"d{d}\" onclick=\"show({d})\">Item &amp; entry &#x41;&#66; {d}</div>\n", .{ i, i, i }),
+            1 => try out.print(a, "<script>var v{d} = 'a' + \"b\" + '\\x41\\u0042' + {d}; document.title = v{d}.toUpperCase();</script>\n", .{ i, i, i }),
+            2 => {
+                r.bytes(&raw);
+                try out.print(a, "<img alt=\"i{d}\" src=\"data:image/png;base64,{s}\">\n", .{ i, std.base64.standard.Encoder.encode(&b64, &raw) });
+            },
+            3 => try out.print(a, "<a href=\"/p{d}?q=1&amp;r=2\">link {d}</a>\n", .{ i, i }),
+            else => try out.print(a, "<p>Paragraph {d} with ordinary words, numbers {d} and punctuation; nothing else.</p>\n", .{ i, r.int(u32) }),
+        }
+    }
+    try out.appendSlice(a, "</body></html>\n");
+    return out.items;
+}
+
+fn genJs(a: std.mem.Allocator, r: std.Random, target: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (out.items.len < target) : (i += 1) {
+        switch (i % 4) {
+            0 => try out.print(a, "function f{d}(x){{var s='k'+\"{d}\"+'\\x2f\\u0041';return s.split('').reverse().join('')+x;}}\n", .{ i, r.int(u32) }),
+            1 => try out.print(a, "var a{d}=[{d},{d},{d}].map(function(v){{return String.fromCharCode(65+v%26);}}).join('');\n", .{ i, r.int(u8), r.int(u8), r.int(u8) }),
+            2 => try out.print(a, "var o{d}={{name:\"n{d}\",value:unescape('%41%42'),list:[1,2,3]}};\n", .{ i, i }),
+            else => try out.print(a, "/* block {d} */ if(typeof window!=='undefined'){{console.log(f{d}(a{d}));}}\n", .{ i, i -| 3, i -| 2 }),
+        }
+    }
+    return out.items;
+}
+
+fn genMail(a: std.mem.Allocator, html: []const u8, zip: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "From: sender@example.invalid\r\nTo: rcpt@example.invalid\r\nSubject: E5 mail\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"e5b\"\r\n\r\n--e5b\r\nContent-Type: text/plain\r\n\r\nPlain body.\r\n");
+    for ([_]struct { []const u8, []const u8 }{ .{ "text/html", html }, .{ "application/zip; name=\"a.zip\"", zip } }) |part| {
+        try out.print(a, "--e5b\r\nContent-Type: {s}\r\nContent-Transfer-Encoding: base64\r\n\r\n", .{part[0]});
+        const enc = try a.alloc(u8, std.base64.standard.Encoder.calcSize(part[1].len));
+        _ = std.base64.standard.Encoder.encode(enc, part[1]);
+        var off: usize = 0;
+        while (off < enc.len) : (off += 76) {
+            try out.appendSlice(a, enc[off..@min(off + 76, enc.len)]);
+            try out.appendSlice(a, "\r\n");
+        }
+    }
+    try out.appendSlice(a, "--e5b--\r\n");
+    return out.items;
+}
+
+fn buildMix(a: std.mem.Allocator) ![]MixItem {
+    const F = zav.fmt.fixtures;
+    var list: std.ArrayList(MixItem) = .empty;
+    inline for (.{
+        .{ "gzip", &F.gzip_vectors },
+        .{ "bzip2", &F.bzip2_vectors },
+        .{ "xz", &F.xz_vectors },
+        .{ "lzma", &F.lzma_vectors },
+        .{ "zstd", &F.zstd_vectors },
+        .{ "lzfse", &F.lzfse_vectors },
+    }) |kv| {
+        for (kv[1]) |v| if (!excludedFromMix(v.name)) {
+            try list.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}-{s}", .{ kv[0], v.name }), .bytes = v.compressed });
+        };
+    }
+    for (F.archives) |x| if (!excludedFromMix(x.name)) try list.append(a, .{ .name = x.name, .bytes = x.bytes });
+    for (F.exes) |x| if (!excludedFromMix(x.name)) try list.append(a, .{ .name = x.name, .bytes = x.bytes });
+    for (zav.fmt.docs.docs) |d| if (!excludedFromMix(d.name)) try list.append(a, .{ .name = d.name, .bytes = d.bytes });
+
+    var prng = std.Random.DefaultPrng.init(0x65355f6d6978);
+    const r = prng.random();
+    const html = try genHtml(a, r, 48 * 1024);
+    try list.append(a, .{ .name = "page.html", .bytes = html });
+    try list.append(a, .{ .name = "small.html", .bytes = try genHtml(a, r, 4 * 1024) });
+    try list.append(a, .{ .name = "app.js", .bytes = try genJs(a, r, 128 * 1024) });
+    var zip: []const u8 = "";
+    for (F.archives) |x| if (std.mem.eql(u8, x.name, "deflate.zip")) {
+        zip = x.bytes;
+    };
+    try list.append(a, .{ .name = "message.eml", .bytes = try genMail(a, html, zip) });
+
+    const clean_small = try a.alloc(u8, 64 * 1024);
+    for (clean_small, 0..) |*b, idx| b.* = @truncate((idx *% 31 +% 17) & 0x7f);
+    try list.append(a, .{ .name = "clean-64k.txt", .bytes = clean_small });
+    const clean_med = try a.alloc(u8, 512 * 1024);
+    for (clean_med, 0..) |*b, idx| b.* = @truncate((idx *% 131 +% 7) & 0xff);
+    try list.append(a, .{ .name = "clean-512k.bin", .bytes = clean_med });
+    const big = try a.alloc(u8, 3 * 1024 * 1024);
+    r.bytes(big);
+    try list.append(a, .{ .name = "clean-3m.bin", .bytes = big });
+    try list.append(a, .{ .name = "eicar.com", .bytes = zav.compile.builtin.eicar });
+
+    return list.items;
+}
+
+fn sampleMedian(io: Io, pid: c_int, n: usize, every_ms: i64) MemSample {
+    var pd: [64]u64 = undefined;
+    var rs: [64]u64 = undefined;
+    const count = @min(n, pd.len);
+    for (0..count) |k| {
+        const s = samplePid(io, pid);
+        pd[k] = s.private_dirty;
+        rs[k] = s.rss;
+        io.sleep(Io.Duration.fromMilliseconds(every_ms), .awake) catch {};
+    }
+    return .{ .private_dirty = medianU64(pd[0..count]), .rss = medianU64(rs[0..count]) };
+}
+
+fn medianU64(v: []u64) u64 {
+    if (v.len == 0) return 0;
+    std.mem.sort(u64, v, {}, std.sort.asc(u64));
+    return if (v.len % 2 == 1) v[v.len / 2] else (v[v.len / 2 - 1] + v[v.len / 2]) / 2;
+}
+
+const PwCtx = struct {
+    sock: []const u8,
+    mix: []const MixItem,
+    paths: []const []const u8,
+    stop: *std.atomic.Value(bool),
+    ok: *std.atomic.Value(u64),
+    err: *std.atomic.Value(u64),
+    found: *std.atomic.Value(u64),
+    start: usize,
+};
+
+fn pwClient(ctx: *const PwCtx) void {
+    var reply: [512]u8 = undefined;
+    var cmd_buf: [512]u8 = undefined;
+    var i: usize = ctx.start;
+    while (!ctx.stop.load(.acquire)) : (i += 1) {
+        const k = i % ctx.mix.len;
+        // Every third request a SCAN of the item's file, the others an INSTREAM of its bytes.
+        const res = if ((i / ctx.mix.len) % 3 == 0) blk: {
+            const cmd = std.fmt.bufPrint(&cmd_buf, "zSCAN {s}\x00", .{ctx.paths[k]}) catch continue;
+            break :blk cmdSimple(ctx.sock, cmd, &reply);
+        } else cmdInstream(ctx.sock, ctx.mix[k].bytes, &reply);
+        if (res) |text| {
+            _ = ctx.ok.fetchAdd(1, .monotonic);
+            if (std.mem.indexOf(u8, text, "FOUND") != null) _ = ctx.found.fetchAdd(1, .monotonic);
+        } else |_| {
+            _ = ctx.err.fetchAdd(1, .monotonic);
+        }
+    }
+}
+
+/// `THREADS: live N` from a STATS reply, or null.
+fn statsLive(sock: []const u8) ?u64 {
+    var buf: [1024]u8 = undefined;
+    const reply = cmdSimple(sock, "zSTATS\x00", &buf) catch return null;
+    const key = "THREADS: live ";
+    const at = std.mem.indexOf(u8, reply, key) orelse return null;
+    const rest = reply[at + key.len ..];
+    const end = std.mem.indexOfAny(u8, rest, " \n") orelse rest.len;
+    return std.fmt.parseInt(u64, rest[0..end], 10) catch null;
+}
+
+fn perWorkerMain(gpa: std.mem.Allocator, io: Io, o: PwOptions) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var work_buf: [128]u8 = undefined;
+    const work_dir = try std.fmt.bufPrint(&work_buf, "/tmp/zav-e5w-{d}", .{Io.Clock.awake.now(io).toNanoseconds()});
+    try Io.Dir.cwd().createDirPath(io, work_dir);
+    defer Io.Dir.cwd().deleteTree(io, work_dir) catch {};
+
+    const sock_path = try std.fmt.allocPrint(a, "{s}/zavd.sock", .{work_dir});
+    const conf_path = try std.fmt.allocPrint(a, "{s}/clamd.conf", .{work_dir});
+    const conf_text = try std.fmt.allocPrint(
+        a,
+        "LocalSocket {s}\nMaxThreads {d}\nMaxConnectionQueueLength 2048\nStreamMaxLength 25M\nMaxScanSize 100M\nMaxFileSize 25M\n",
+        .{ sock_path, o.threads },
+    );
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = conf_path, .data = conf_text });
+
+    const mix = try buildMix(a);
+    const paths = try a.alloc([]const u8, mix.len);
+    var mix_bytes: u64 = 0;
+    for (mix, 0..) |m, k| {
+        paths[k] = try std.fmt.allocPrint(a, "{s}/m{d}.bin", .{ work_dir, k });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = paths[k], .data = m.bytes });
+        mix_bytes += m.bytes.len;
+    }
+
+    const db_bytes: u64 = blk: {
+        const f = Io.Dir.cwd().openFile(io, o.db_path, .{}) catch break :blk 0;
+        defer f.close(io);
+        break :blk (f.stat(io) catch break :blk 0).size;
+    };
+
+    const argv = [_][]const u8{ o.zavd_bin, "--db", o.db_path, "--clamd-conf", conf_path, "--allow-unsigned" };
+    var child = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    defer {
+        var rbuf: [64]u8 = undefined;
+        _ = cmdSimple(sock_path, "zSHUTDOWN\x00", &rbuf) catch {};
+        _ = child.wait(io) catch {};
+    }
+    try waitForPing(io, sock_path, 120_000);
+    io.sleep(Io.Duration.fromMilliseconds(1000), .awake) catch {};
+    const pid: c_int = @intCast(child.id.?);
+
+    const idle_pre = sampleMedian(io, pid, 10, 100);
+    runSnapshot(io, o, pid, "idle");
+
+    const clients = if (o.clients > 0) o.clients else @max(2 * o.threads, 4);
+    const target_scans: u64 = @intCast(o.threads * o.passes * mix.len);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var ok: std.atomic.Value(u64) = .init(0);
+    var errs: std.atomic.Value(u64) = .init(0);
+    var found: std.atomic.Value(u64) = .init(0);
+    const ctxs = try a.alloc(PwCtx, clients);
+    const threads = try a.alloc(std.Thread, clients);
+    for (ctxs, threads, 0..) |*ctx, *t, ci| {
+        ctx.* = .{ .sock = sock_path, .mix = mix, .paths = paths, .stop = &stop, .ok = &ok, .err = &errs, .found = &found, .start = (ci * mix.len) / clients };
+        t.* = try std.Thread.spawn(.{}, pwClient, .{ctx});
+    }
+
+    var pd_samples: std.ArrayList(u64) = .empty;
+    var rss_samples: std.ArrayList(u64) = .empty;
+    var load_max: MemSample = .{};
+    var live_max: u64 = 0;
+    var live_polls: u64 = 0;
+    const t0: i96 = Io.Clock.awake.now(io).toNanoseconds();
+    var elapsed_ms: u64 = 0;
+    var tick: u64 = 0;
+    var load_snapshot_done = o.snapshot_cmd == null;
+    while (true) : (tick += 1) {
+        io.sleep(Io.Duration.fromMilliseconds(100), .awake) catch {};
+        const s = samplePid(io, pid);
+        try pd_samples.append(a, s.private_dirty);
+        try rss_samples.append(a, s.rss);
+        load_max.private_dirty = @max(load_max.private_dirty, s.private_dirty);
+        load_max.rss = @max(load_max.rss, s.rss);
+        if (tick % 10 == 5) {
+            if (statsLive(sock_path)) |live| {
+                live_max = @max(live_max, live);
+                live_polls += 1;
+            }
+        }
+        elapsed_ms = @intCast(@divFloor(Io.Clock.awake.now(io).toNanoseconds() - t0, std.time.ns_per_ms));
+        if (!load_snapshot_done and elapsed_ms >= o.min_seconds * 500) {
+            load_snapshot_done = true;
+            runSnapshot(io, o, pid, "load");
+        }
+        const done = ok.load(.monotonic) + errs.load(.monotonic);
+        if (elapsed_ms >= o.min_seconds * 1000 and done >= target_scans) break;
+        if (elapsed_ms >= o.max_seconds * 1000) break;
+    }
+    stop.store(true, .release);
+    for (threads) |t| t.join();
+
+    // Plateau: the median of the last quarter of the load's samples (at least the last 10).
+    const n = pd_samples.items.len;
+    const tail = @min(n, @max(n / 4, 10));
+    const plateau: MemSample = .{
+        .private_dirty = medianU64(pd_samples.items[n - tail ..]),
+        .rss = medianU64(rss_samples.items[n - tail ..]),
+    };
+
+    io.sleep(Io.Duration.fromMilliseconds(@intCast(o.idle_wait_ms)), .awake) catch {};
+    const idle_post = sampleMedian(io, pid, 10, 100);
+    runSnapshot(io, o, pid, "post");
+
+    const scans = ok.load(.monotonic) + errs.load(.monotonic);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try aw.writer.print(
+        "{{\"experiment\":\"E5-per-worker\",\"os\":\"{s}\",\"arch\":\"{s}\",\"db_bytes\":{d},\"workers\":{d},\"clients\":{d},\"mix_items\":{d},\"mix_bytes\":{d}," ++
+            "\"idle_pre\":{{\"private_dirty_bytes\":{d},\"rss_bytes\":{d}}}," ++
+            "\"load\":{{\"plateau_private_dirty_bytes\":{d},\"plateau_rss_bytes\":{d},\"max_private_dirty_bytes\":{d},\"max_rss_bytes\":{d},\"samples\":{d},\"elapsed_ms\":{d},\"scans_ok\":{d},\"scans_err\":{d},\"found\":{d},\"scans_per_worker\":{d},\"stats_live_max\":{d},\"stats_polls\":{d}}}," ++
+            "\"idle_post\":{{\"wait_ms\":{d},\"private_dirty_bytes\":{d},\"rss_bytes\":{d}}}}}\n",
+        .{
+            @tagName(builtin.os.tag), @tagName(builtin.cpu.arch), db_bytes,                o.threads,         clients,
+            mix.len,                  mix_bytes,                  idle_pre.private_dirty,  idle_pre.rss,      plateau.private_dirty,
+            plateau.rss,              load_max.private_dirty,     load_max.rss,            n,                 elapsed_ms,
+            ok.load(.monotonic),      errs.load(.monotonic),      found.load(.monotonic),  scans / o.threads, live_max,
+            live_polls,               o.idle_wait_ms,             idle_post.private_dirty, idle_post.rss,
+        },
+    );
+    if (o.out_path) |p| try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = aw.written() });
+    var out_buf: [2048]u8 = undefined;
+    var stdout = Io.File.stdout().writer(io, &out_buf);
+    try stdout.interface.writeAll(aw.written());
+    try stdout.interface.flush();
+}
+
+fn probeMain(gpa: std.mem.Allocator, io: Io, o: PwOptions) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const mix = try buildMix(a);
+
+    var engine = try zav.engine.layerscan.Engine.open(gpa, io, Io.Dir.cwd(), o.db_path, .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const p = try zav.engine.scan.Pipeline.init(gpa, io, &engine);
+    defer p.deinit();
+    // The limits zavd derives from the same clamd.conf the per-worker mode writes.
+    var cfg: zav.daemon.clamd_conf.Config = .{};
+    defer cfg.deinit(gpa);
+    try zav.daemon.clamd_conf.parseClamdConf(gpa, "MaxScanSize 100M\nMaxFileSize 25M\nStreamMaxLength 25M\n", &cfg, null, null);
+    p.limits = cfg.toLimits();
+
+    var regex_programs: usize = 0;
+    var regex_total: usize = 0;
+    var regex_cache_slots: usize = 0;
+    if (engine.body.regexes) |pool| {
+        regex_programs = pool.count();
+        regex_total = pool.scratchBytes(256);
+        regex_cache_slots = zav.match.regex_pool.RegexPool.cacheSlots(pool.entries.len);
+    }
+
+    var out_buf: [4096]u8 = undefined;
+    var stdout = Io.File.stdout().writer(io, &out_buf);
+    const out = &stdout.interface;
+    try out.print("{{\"experiment\":\"E5-probe\",\"os\":\"{s}\",\"arch\":\"{s}\",\"pipeline_struct_bytes\":{d},\"fixed_base_bytes\":{d},\"base_bytes\":{d},\"regex_programs\":{d},\"regex_scratch_bytes\":{d},\"regex_cache_slots\":{d},\"items\":[\n", .{
+        @tagName(builtin.os.tag), @tagName(builtin.cpu.arch), @sizeOf(zav.engine.scan.Pipeline), p.fixed_base, p.base, regex_programs, regex_total, regex_cache_slots,
+    });
+    const at_init = residentSplit(p);
+    var max_hw: usize = 0;
+    var total_loads: u64 = 0;
+    for (mix, 0..) |m, k| {
+        p.scratch.high_water = p.base;
+        const loads0: u64 = if (p.regex) |rs| rs.loads else 0;
+        const r = p.scanSource(.{ .memory = m.bytes }, m.name);
+        const loads1: u64 = if (p.regex) |rs| rs.loads else 0;
+        const hw = p.scratch.high_water;
+        max_hw = @max(max_hw, hw);
+        total_loads += loads1 - loads0;
+        try out.print("  {{\"name\":\"{s}\",\"bytes\":{d},\"scratch_high_water\":{d},\"regex_loads\":{d},\"found\":{s}}}{s}\n", .{
+            m.name, m.bytes.len, hw, loads1 - loads0, if (r.verdict == .found) "true" else "false", if (k + 1 < mix.len) "," else "",
+        });
+    }
+    const after_scans = residentSplit(p);
+    // Per-item marks above reset the high-water mark; trim needs the whole run's.
+    p.scratch.high_water = max_hw;
+    p.trim();
+    const after_trim = residentSplit(p);
+    try out.print("],\"max_scratch_high_water\":{d},\"regex_loads_total\":{d},\"page_bytes\":{d},\"resident\":{{", .{ max_hw, total_loads, std.heap.pageSize() });
+    for ([_]struct { []const u8, [3]usize }{ .{ "at_init", at_init }, .{ "after_scans", after_scans }, .{ "after_trim", after_trim } }, 0..) |row, k| {
+        try out.print("{s}\"{s}\":{{\"fixed\":{d},\"regex\":{d},\"scan\":{d}}}", .{ if (k > 0) "," else "", row[0], row[1][0], row[1][1], row[1][2] });
+    }
+    try out.writeAll("}}\n");
+    try out.flush();
+}
+
+extern "c" fn mincore(addr: *const anyopaque, len: usize, vec: [*]u8) c_int;
+
+/// Resident bytes of the pipeline's scratch reservation (pages touched and not given back), split
+/// into the engine-independent fixed carve, the engine's regex carve, and the per-scan region.
+fn residentSplit(p: *const zav.engine.scan.Pipeline) [3]usize {
+    const page = std.heap.pageSize();
+    const region = p.scratch.region;
+    const pages = region.len / page;
+    const vec = std.heap.page_allocator.alloc(u8, pages) catch return .{ 0, 0, 0 };
+    defer std.heap.page_allocator.free(vec);
+    if (mincore(region.ptr, pages * page, vec.ptr) != 0) return .{ 0, 0, 0 };
+    var out: [3]usize = .{ 0, 0, 0 };
+    for (vec, 0..) |v, i| {
+        if (v & 1 == 0) continue;
+        const off = i * page;
+        const slot: usize = if (off < p.fixed_base) 0 else if (off < p.base) 1 else 2;
+        out[slot] += page;
+    }
+    return out;
 }
