@@ -196,15 +196,54 @@ pub const Server = struct {
     }
 };
 
+/// A descriptor received with stream data, waiting for the `FILDES` command it belongs to.
+const PendingFd = struct {
+    fd: posix.fd_t,
+    /// Stream offsets of the read that delivered the descriptor, `[read_start, read_end)`.
+    read_start: u64,
+    read_end: u64,
+
+    /// Stream offset of the one byte certain to belong to the message that carried the
+    /// descriptor. Linux ends a read with that message; macOS starts a new read at it. The
+    /// message may also span other bytes of the read.
+    fn carrier(p: PendingFd) u64 {
+        return if (builtin.os.tag == .linux) p.read_end - 1 else p.read_start;
+    }
+};
+
 /// Buffered connection reader/writer over a POSIX socket descriptor (`AF_UNIX` or `AF_INET`).
+///
+/// Every read goes through `recvmsg` with room for `SCM_RIGHTS`: a plain read that reaches the
+/// byte carrying a `FILDES` descriptor makes the kernel discard the descriptor. Received
+/// descriptors wait in `pending` until a `FILDES` command takes them; call `deinit` to close
+/// any left over.
 pub const SocketConn = struct {
     fd: posix.fd_t,
     buf: [16 * 1024]u8 = undefined,
     start: usize = 0,
     end: usize = 0,
+    /// Stream offset of `buf[start]`.
+    consumed_total: u64 = 0,
+    /// Stream offset where the most recent command began.
+    command_start: u64 = 0,
+    pending: [max_pending_fds]PendingFd = undefined,
+    pending_len: usize = 0,
+
+    const max_pending_fds = 4;
+    /// A read carries at most one descriptor message (see `PendingFd.carrier`), and a message
+    /// carries at most 253 descriptors on Linux and 254 on macOS. Sizing the control buffer
+    /// for all of them keeps it from being truncated: macOS still installs the descriptors
+    /// that did not fit, where nothing can see them to close them.
+    const max_fds_per_read = 256;
 
     pub fn init(fd: posix.fd_t) SocketConn {
         return .{ .fd = fd };
+    }
+
+    /// Close descriptors that arrived but were never taken by a `FILDES` command.
+    pub fn deinit(conn: *SocketConn) void {
+        for (conn.pending[0..conn.pending_len]) |p| _ = c.close(p.fd);
+        conn.pending_len = 0;
     }
 
     fn buffered(conn: *const SocketConn) []const u8 {
@@ -213,10 +252,87 @@ pub const SocketConn = struct {
 
     fn consume(conn: *SocketConn, n: usize) void {
         conn.start += n;
+        conn.consumed_total += n;
         if (conn.start == conn.end) {
             conn.start = 0;
             conn.end = 0;
         }
+    }
+
+    /// Consume a parsed command frame, remembering where it began for `takeFildes`.
+    pub fn consumeCommand(conn: *SocketConn, n: usize) void {
+        conn.command_start = conn.consumed_total;
+        conn.consume(n);
+    }
+
+    fn pushPending(conn: *SocketConn, fd: posix.fd_t, read_start: u64, read_end: u64) void {
+        if (conn.pending_len == conn.pending.len) {
+            _ = c.close(fd);
+            return;
+        }
+        conn.pending[conn.pending_len] = .{ .fd = fd, .read_start = read_start, .read_end = read_end };
+        conn.pending_len += 1;
+    }
+
+    fn popPending(conn: *SocketConn) PendingFd {
+        std.debug.assert(conn.pending_len > 0);
+        const first = conn.pending[0];
+        std.mem.copyForwards(PendingFd, conn.pending[0 .. conn.pending_len - 1], conn.pending[1..conn.pending_len]);
+        conn.pending_len -= 1;
+        return first;
+    }
+
+    /// Take the descriptor for the `FILDES` command just consumed by `consumeCommand`, reading
+    /// until it arrives. The descriptor's message may hold the command, the one byte that
+    /// follows it, or both, along with neighbouring bytes. A descriptor whose carrier byte lies
+    /// on the command or that following byte wins over one whose read merely overlaps them.
+    /// The following byte is consumed when it is the carrier, or when it is a NUL from the
+    /// descriptor's read (an empty command is never valid). Descriptors that arrived with
+    /// earlier commands are closed. A byte after the command that carries no descriptor is
+    /// consumed and reported as `error.NoFileDescriptor`.
+    pub fn takeFildes(conn: *SocketConn) !posix.fd_t {
+        if (!is_posix) return error.Unsupported;
+        const cmd_start = conn.command_start;
+        const cmd_end = conn.consumed_total;
+        while (true) {
+            while (conn.pending_len > 0 and conn.pending[0].read_end <= cmd_start) {
+                _ = c.close(conn.popPending().fd);
+            }
+            // Carriers ascend in arrival order.
+            for (conn.pending[0..conn.pending_len], 0..) |p, i| {
+                if (p.carrier() < cmd_start) continue;
+                if (p.carrier() > cmd_end) break;
+                for (0..i) |_| _ = c.close(conn.popPending().fd);
+                return conn.takePending(cmd_end);
+            }
+            const overlaps = conn.pending_len > 0 and conn.pending[0].read_start <= cmd_end;
+            if (conn.buffered().len > 0) {
+                // Byte `cmd_end` has been read, so every descriptor that could carry it has too.
+                if (overlaps) return conn.takePending(cmd_end);
+                conn.consume(1);
+                return error.NoFileDescriptor;
+            }
+            if (overlaps) {
+                // Check for a carrier on the following byte without waiting: a client that
+                // sent the descriptor with the command may be waiting for the reply.
+                const got = conn.fill(posix.MSG.DONTWAIT) catch |err| switch (err) {
+                    error.WouldBlock => return conn.takePending(cmd_end),
+                    else => return err,
+                };
+                if (got == 0) return conn.takePending(cmd_end);
+                continue;
+            }
+            if (try conn.fill(0) == 0) return error.UnexpectedEof;
+        }
+    }
+
+    /// Pop the first pending descriptor for a `FILDES` command that ended at `cmd_end`.
+    fn takePending(conn: *SocketConn, cmd_end: u64) posix.fd_t {
+        const p = conn.popPending();
+        const next = conn.buffered();
+        if (next.len > 0 and cmd_end >= p.read_start and cmd_end < p.read_end and
+            (cmd_end == p.carrier() or next[0] == 0)) conn.consume(1);
+        return p.fd;
     }
 
     fn compact(conn: *SocketConn) void {
@@ -227,19 +343,57 @@ pub const SocketConn = struct {
         conn.end = len;
     }
 
-    fn fill(conn: *SocketConn) !usize {
+    fn fill(conn: *SocketConn, flags: u32) !usize {
         conn.compact();
         if (conn.end == conn.buf.len) return error.BufferFull;
-        while (true) {
-            const rc = c.recv(conn.fd, conn.buf[conn.end..].ptr, conn.buf.len - conn.end, 0);
-            if (rc >= 0) {
-                const n: usize = @intCast(rc);
-                conn.end += n;
-                return n;
+        if (!is_posix) {
+            std.debug.assert(flags == 0);
+            while (true) {
+                const rc = c.recv(conn.fd, conn.buf[conn.end..].ptr, conn.buf.len - conn.end, 0);
+                if (rc >= 0) {
+                    const n: usize = @intCast(rc);
+                    conn.end += n;
+                    return n;
+                }
+                if (posix.errno(rc) == .INTR) continue;
+                return error.IoError;
             }
-            if (posix.errno(rc) == .INTR) continue;
-            return error.IoError;
         }
+        var iov = [_]posix.iovec{.{ .base = conn.buf[conn.end..].ptr, .len = conn.buf.len - conn.end }};
+        var ctrl: [cmsgSpace(max_fds_per_read * @sizeOf(c_int))]u8 align(@alignOf(c.cmsghdr)) = @splat(0);
+        var msg: c.msghdr = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = 1,
+            .control = &ctrl,
+            .controllen = @intCast(ctrl.len),
+            .flags = 0,
+        };
+        const n: usize = while (true) {
+            const rc = c.recvmsg(conn.fd, &msg, flags);
+            if (rc >= 0) break @intCast(rc);
+            switch (posix.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => return error.WouldBlock,
+                else => return error.IoError,
+            }
+        };
+        const read_start = conn.consumed_total + (conn.end - conn.start);
+        conn.end += n;
+        var it = RightsIterator.init(ctrl[0..@min(@as(usize, @intCast(msg.controllen)), ctrl.len)]);
+        if (msg.flags & posix.MSG.CTRUNC != 0) {
+            // Descriptors past the buffer may be open with no way to find them; drop the client.
+            while (it.next()) |fd| _ = c.close(fd);
+            return error.ControlTruncated;
+        }
+        if (n == 0) {
+            // Descriptors cannot ride on end-of-stream; close any the kernel handed over anyway.
+            while (it.next()) |fd| _ = c.close(fd);
+            return 0;
+        }
+        while (it.next()) |fd| conn.pushPending(fd, read_start, read_start + n);
+        return n;
     }
 
     fn readExact(conn: *SocketConn, dst: []u8) !void {
@@ -253,7 +407,7 @@ pub const SocketConn = struct {
                 off += take;
                 continue;
             }
-            const got = try conn.fill();
+            const got = try conn.fill(0);
             if (got == 0) return error.UnexpectedEof;
         }
     }
@@ -281,7 +435,7 @@ pub const SocketConn = struct {
                     return parsed;
                 }
             }
-            const got = try conn.fill();
+            const got = try conn.fill(0);
             if (got == 0) {
                 if (conn.buffered().len == 0) return null;
                 return error.UnexpectedEof;
@@ -326,6 +480,45 @@ fn cmsgLen(data_len: usize) usize {
     return cmsgAlign(@sizeOf(c.cmsghdr)) + data_len;
 }
 
+/// Walks the `SCM_RIGHTS` descriptors in a received control buffer.
+const RightsIterator = struct {
+    ctrl: []const u8,
+    /// Offset of the next control message header.
+    off: usize = 0,
+    /// Unread descriptor bytes of the current `SCM_RIGHTS` message.
+    data_off: usize = 0,
+    data_end: usize = 0,
+
+    fn init(ctrl: []const u8) RightsIterator {
+        return .{ .ctrl = ctrl };
+    }
+
+    fn next(it: *RightsIterator) ?posix.fd_t {
+        const hdr_size = cmsgAlign(@sizeOf(c.cmsghdr));
+        while (true) {
+            if (it.data_off + @sizeOf(c_int) <= it.data_end) {
+                var fd: c_int = -1;
+                @memcpy(std.mem.asBytes(&fd), it.ctrl[it.data_off..][0..@sizeOf(c_int)]);
+                it.data_off += @sizeOf(c_int);
+                if (fd < 0) continue;
+                return @intCast(fd);
+            }
+            if (it.off + hdr_size > it.ctrl.len) return null;
+            var hdr: c.cmsghdr = undefined;
+            @memcpy(std.mem.asBytes(&hdr), it.ctrl[it.off..][0..@sizeOf(c.cmsghdr)]);
+            const len: usize = @intCast(hdr.len);
+            if (len < hdr_size) return null;
+            // A truncated message keeps its full length; walk the descriptors that were received.
+            const avail = @min(len, it.ctrl.len - it.off);
+            if (hdr.level == posix.SOL.SOCKET and hdr.type == posix.SCM.RIGHTS) {
+                it.data_off = it.off + hdr_size;
+                it.data_end = it.off + avail;
+            }
+            it.off = @min(it.ctrl.len, it.off + cmsgAlign(len));
+        }
+    }
+};
+
 /// Receive a single file descriptor over a Unix domain socket via `SCM_RIGHTS` (`FILDES`).
 pub fn recvFildes(sock_fd: posix.fd_t) !posix.fd_t {
     if (!is_posix) return error.Unsupported;
@@ -363,21 +556,28 @@ pub fn recvFildes(sock_fd: posix.fd_t) !posix.fd_t {
 
 /// Send a single file descriptor over a Unix domain socket via `SCM_RIGHTS` (client / test helper).
 pub fn sendFildes(sock_fd: posix.fd_t, fd_to_send: posix.fd_t) !void {
+    return sendWithFds(sock_fd, &.{0}, &.{fd_to_send});
+}
+
+/// Send `data` in one message with `fds` attached via `SCM_RIGHTS`.
+fn sendWithFds(sock_fd: posix.fd_t, data: []const u8, fds: []const posix.fd_t) !void {
     if (!is_posix) return error.Unsupported;
-    var dummy = [_]u8{0};
-    var iov = [_]posix.iovec_const{.{ .base = &dummy, .len = dummy.len }};
-    const space = cmsgSpace(@sizeOf(c_int));
-    var ctrl: [64]u8 align(@alignOf(c.cmsghdr)) = @splat(0);
-    std.debug.assert(space <= ctrl.len);
+    std.debug.assert(data.len > 0);
+    std.debug.assert(fds.len > 0 and fds.len <= SocketConn.max_fds_per_read);
+    var iov = [_]posix.iovec_const{.{ .base = data.ptr, .len = data.len }};
+    const space = cmsgSpace(fds.len * @sizeOf(c_int));
+    var ctrl: [cmsgSpace(SocketConn.max_fds_per_read * @sizeOf(c_int))]u8 align(@alignOf(c.cmsghdr)) = @splat(0);
     const hdr: *c.cmsghdr = @ptrCast(@alignCast(&ctrl));
     hdr.* = .{
-        .len = @intCast(cmsgLen(@sizeOf(c_int))),
+        .len = @intCast(cmsgLen(fds.len * @sizeOf(c_int))),
         .level = posix.SOL.SOCKET,
         .type = posix.SCM.RIGHTS,
     };
     const data_off = cmsgAlign(@sizeOf(c.cmsghdr));
-    const fd_c: c_int = @intCast(fd_to_send);
-    @memcpy(ctrl[data_off..][0..@sizeOf(c_int)], std.mem.asBytes(&fd_c));
+    for (fds, 0..) |fd, i| {
+        const fd_c: c_int = @intCast(fd);
+        @memcpy(ctrl[data_off + i * @sizeOf(c_int) ..][0..@sizeOf(c_int)], std.mem.asBytes(&fd_c));
+    }
     var msg: c.msghdr_const = .{
         .name = null,
         .namelen = 0,
@@ -408,6 +608,7 @@ pub fn handleConnection(
     defer _ = server.active_threads.fetchSub(1, .monotonic);
 
     var conn = SocketConn.init(fd);
+    defer conn.deinit();
     var stream_buf: std.ArrayList(u8) = .empty;
     defer stream_buf.deinit(server.gpa);
     var reply_buf: std.ArrayList(u8) = .empty;
@@ -446,7 +647,7 @@ pub fn handleConnection(
             },
             else => parsed.command,
         };
-        conn.consume(parsed.consumed);
+        conn.consumeCommand(parsed.consumed);
 
         const term = if (in_session) session_term else parsed.prefix.replyTerm();
 
@@ -613,7 +814,7 @@ fn executeCommand(
             return false;
         },
         .fildes => {
-            const passed_fd = recvFildes(conn.fd) catch {
+            const passed_fd = conn.takeFildes() catch {
                 try appendReplyLine(gpa, out, req_id, term, "FILDES: No file descriptor received. ERROR");
                 return false;
             };
@@ -955,6 +1156,57 @@ fn runExchange(server: *Server, pipeline: *scan_mod.Pipeline, request: []const u
     return resp;
 }
 
+/// Count the descriptors open in this process below 4096.
+fn countOpenFds() usize {
+    var n: usize = 0;
+    var fd: posix.fd_t = 0;
+    while (fd < 4096) : (fd += 1) {
+        if (c.fcntl(fd, posix.F.GETFD) != -1) n += 1;
+    }
+    return n;
+}
+
+const QueuedPart = struct {
+    bytes: []const u8,
+    fds: []const posix.fd_t = &.{},
+};
+
+/// Queue every part, and end-of-stream, before the handler starts, so the server's first read
+/// sees commands and passed descriptors together however the threads are scheduled.
+fn runQueuedExchange(server: *Server, pipeline: *scan_mod.Pipeline, parts: []const QueuedPart) ![]u8 {
+    var sv: [2]posix.fd_t = .{ -1, -1 };
+    if (c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &sv) != 0) return error.SocketPairFailed;
+    defer _ = c.close(sv[0]);
+    var server_fd_owned = true;
+    defer if (server_fd_owned) {
+        _ = c.close(sv[1]);
+    };
+
+    for (parts) |part| {
+        if (part.fds.len > 0) try sendWithFds(sv[0], part.bytes, part.fds) else try writeAllFd(sv[0], part.bytes);
+    }
+    _ = c.shutdown(sv[0], posix.SHUT.WR);
+
+    const ThreadCtx = struct {
+        server: *Server,
+        fd: posix.fd_t,
+        pipeline: *scan_mod.Pipeline,
+        fn run(ctx: @This()) void {
+            defer _ = c.close(ctx.fd);
+            handleConnection(ctx.server, ctx.fd, 0, ctx.pipeline) catch {};
+        }
+    };
+    const t = try std.Thread.spawn(.{}, ThreadCtx.run, .{ThreadCtx{
+        .server = server,
+        .fd = sv[1],
+        .pipeline = pipeline,
+    }});
+    server_fd_owned = false;
+    const resp = try readAllFd(sv[0], server.gpa);
+    t.join();
+    return resp;
+}
+
 test "clamd command parser covers z, n, and bare prefixes for every command" {
     const Case = struct { wire: []const u8, prefix: Prefix, tag: std.meta.Tag(Command) };
     const cases = [_]Case{
@@ -1183,6 +1435,114 @@ test "clamd golden transcripts, INSTREAM 2048-byte chunks, StreamMaxLength, IDSE
                 try std.testing.expect(std.mem.endsWith(u8, resp, "]: OK\x00"));
             }
         }
+    }
+
+    // 4b. FILDES with the command and the descriptor already queued when the server first reads.
+    // A plain read here discards the descriptor on Linux (with the carrier byte) and on macOS
+    // (when the descriptor rides on the command itself).
+    {
+        const infected = try tmp.dir.openFile(io, "eicar.com", .{});
+        defer infected.close(io);
+        const clean = try tmp.dir.openFile(io, "clean.txt", .{});
+        defer clean.close(io);
+
+        // Command, then a one-byte carrier with the descriptor.
+        const r_carrier = try runQueuedExchange(&server, pipeline, &.{
+            .{ .bytes = "zFILDES\x00" },
+            .{ .bytes = "\x00", .fds = &.{infected.handle} },
+        });
+        defer gpa.free(r_carrier);
+        try std.testing.expect(std.mem.startsWith(u8, r_carrier, "fd["));
+        try std.testing.expect(std.mem.endsWith(u8, r_carrier, " FOUND\x00"));
+
+        // The descriptor rides on the command bytes, with no separate carrier byte.
+        const r_on_cmd = try runQueuedExchange(&server, pipeline, &.{
+            .{ .bytes = "nFILDES\n", .fds = &.{clean.handle} },
+        });
+        defer gpa.free(r_on_cmd);
+        try std.testing.expect(std.mem.startsWith(u8, r_on_cmd, "fd["));
+        try std.testing.expect(std.mem.endsWith(u8, r_on_cmd, "]: OK\n"));
+
+        // Two FILDES in one session, each descriptor matched to its own command.
+        const r_sess = try runQueuedExchange(&server, pipeline, &.{
+            .{ .bytes = "zIDSESSION\x00zFILDES\x00" },
+            .{ .bytes = "\x00", .fds = &.{infected.handle} },
+            .{ .bytes = "zFILDES\x00" },
+            .{ .bytes = "\x00", .fds = &.{clean.handle} },
+            .{ .bytes = "zPING\x00zEND\x00" },
+        });
+        defer gpa.free(r_sess);
+        try std.testing.expect(std.mem.startsWith(u8, r_sess, "1: fd["));
+        const second = std.mem.indexOf(u8, r_sess, " FOUND\x002: fd[") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.endsWith(u8, r_sess[second..], "]: OK\x003: PONG\x00"));
+
+        // The descriptor's message holds more than the FILDES command: earlier commands, the
+        // dummy byte, or the next command. Each must reach the FILDES, and a NUL dummy byte
+        // sent with it must not become an extra numbered reply.
+        const neighbours = [_][]const QueuedPart{
+            &.{
+                .{ .bytes = "zIDSESSION\x00zFILDES\x00", .fds = &.{clean.handle} },
+                .{ .bytes = "zPING\x00zEND\x00" },
+            },
+            &.{
+                .{ .bytes = "zIDSESSION\x00" },
+                .{ .bytes = "zFILDES\x00zPING\x00", .fds = &.{clean.handle} },
+                .{ .bytes = "zEND\x00" },
+            },
+            &.{
+                .{ .bytes = "zIDSESSION\x00zFILDES\x00" },
+                .{ .bytes = "\x00zPING\x00", .fds = &.{clean.handle} },
+                .{ .bytes = "zEND\x00" },
+            },
+            &.{
+                .{ .bytes = "zIDSESSION\x00" },
+                .{ .bytes = "zFILDES\x00\x00", .fds = &.{clean.handle} },
+                .{ .bytes = "zPING\x00zEND\x00" },
+            },
+        };
+        for (neighbours) |parts| {
+            const r = try runQueuedExchange(&server, pipeline, parts);
+            defer gpa.free(r);
+            try std.testing.expect(std.mem.startsWith(u8, r, "1: fd["));
+            try std.testing.expect(std.mem.endsWith(u8, r, "]: OK\x002: PONG\x00"));
+        }
+
+        // A descriptor sent with an earlier command is not handed to a later FILDES that gets
+        // its own.
+        const r_stale = try runQueuedExchange(&server, pipeline, &.{
+            .{ .bytes = "zIDSESSION\x00" },
+            .{ .bytes = "zPING\x00", .fds = &.{infected.handle} },
+            .{ .bytes = "zFILDES\x00" },
+            .{ .bytes = "\x00", .fds = &.{clean.handle} },
+            .{ .bytes = "zEND\x00" },
+        });
+        defer gpa.free(r_stale);
+        try std.testing.expect(std.mem.startsWith(u8, r_stale, "1: PONG\x002: fd["));
+        try std.testing.expect(std.mem.endsWith(u8, r_stale, "]: OK\x00"));
+
+        // A FILDES with no descriptor at all.
+        const r_none = try runQueuedExchange(&server, pipeline, &.{
+            .{ .bytes = "zIDSESSION\x00zFILDES\x00x" },
+            .{ .bytes = "zEND\x00" },
+        });
+        defer gpa.free(r_none);
+        try std.testing.expectEqualStrings("1: FILDES: No file descriptor received. ERROR\x00", r_none);
+
+        // More descriptors in one message than the connection keeps: none may stay open.
+        var extra: [16]posix.fd_t = undefined;
+        for (&extra) |*fd| fd.* = c.dup(clean.handle);
+        defer for (extra) |fd| {
+            _ = c.close(fd);
+        };
+        const fds_before = countOpenFds();
+        const r_many = try runQueuedExchange(&server, pipeline, &.{
+            .{ .bytes = "zIDSESSION\x00" },
+            .{ .bytes = "zPING\x00", .fds = &extra },
+            .{ .bytes = "zEND\x00" },
+        });
+        defer gpa.free(r_many);
+        try std.testing.expectEqualStrings("1: PONG\x00", r_many);
+        try std.testing.expectEqual(fds_before, countOpenFds());
     }
 
     // 5. SCAN, CONTSCAN, MULTISCAN, and ALLMATCHSCAN on files & directories.
