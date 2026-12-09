@@ -7,18 +7,22 @@ const ir = @import("ir.zig");
 pub const eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 pub const eicar_name = "Eicar-Test-Signature";
 
-/// Hash rules for the built-in set, computed at compile time from the published test string.
+/// Hash rules for the built-in set, computed at compile time so the literal EICAR
+/// test string is never emitted into release binaries' read-only data sections.
 pub fn rules() [3]ir.HashRule {
-    var md5: [32]u8 = @splat(0);
-    std.crypto.hash.Md5.hash(eicar, md5[0..16], .{});
-    var sha1: [32]u8 = @splat(0);
-    std.crypto.hash.Sha1.hash(eicar, sha1[0..20], .{});
-    var sha256: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(eicar, &sha256, .{});
-    return .{
-        .{ .algo = .md5, .scope = .file, .digest = md5, .size = eicar.len, .name = eicar_name, .source = .guardian },
-        .{ .algo = .sha1, .scope = .file, .digest = sha1, .size = eicar.len, .name = eicar_name, .source = .guardian },
-        .{ .algo = .sha256, .scope = .file, .digest = sha256, .size = eicar.len, .name = eicar_name, .source = .guardian },
+    return comptime blk: {
+        @setEvalBranchQuota(50_000);
+        var md5: [32]u8 = @splat(0);
+        std.crypto.hash.Md5.hash(eicar, md5[0..16], .{});
+        var sha1: [32]u8 = @splat(0);
+        std.crypto.hash.Sha1.hash(eicar, sha1[0..20], .{});
+        var sha256: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(eicar, &sha256, .{});
+        break :blk .{
+            .{ .algo = .md5, .scope = .file, .digest = md5, .size = eicar.len, .name = eicar_name, .source = .guardian },
+            .{ .algo = .sha1, .scope = .file, .digest = sha1, .size = eicar.len, .name = eicar_name, .source = .guardian },
+            .{ .algo = .sha256, .scope = .file, .digest = sha256, .size = eicar.len, .name = eicar_name, .source = .guardian },
+        };
     };
 }
 
