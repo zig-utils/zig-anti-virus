@@ -6,7 +6,12 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols from executables and libraries");
     const multicall = b.option(bool, "multicall", "Build only the multi-call zav binary (zavd dispatches via symlink or `zav daemon`)") orelse false;
+    const scanner_only = b.option(bool, "scanner-only", "Build a compact scanner/daemon CLI omitting host, audit, cve, and bench subcommands") orelse false;
     const compact = strip == true or optimize == .small;
+
+    const cli_opts = b.addOptions();
+    cli_opts.addOption(bool, "scanner_only", scanner_only);
+    const cli_opts_mod = cli_opts.createModule();
 
     // Build-time engine identity (P6.40): hash of package.json + all engine/db/fmt/hash/match/simd
     // sources, mixed into ScanCache's fingerprint seed so an entry written by one engine build
@@ -52,6 +57,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "zav", .module = zav },
                 .{ .name = "zig_cli", .module = zig_cli },
+                .{ .name = "zav_cli_options", .module = cli_opts_mod },
             },
         });
         applyCompactOptions(exe_mod, target, strip, compact);

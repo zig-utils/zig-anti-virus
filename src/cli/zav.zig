@@ -21,6 +21,8 @@ const builtin = @import("builtin");
 const cli = @import("zig_cli");
 const zav = @import("zav");
 const zavd_cli = @import("zavd.zig");
+const cli_options = @import("zav_cli_options");
+const scanner_only = cli_options.scanner_only;
 
 pub const std_options: std.Options = .{
     // Drop std's 256 KiB per-thread sigaltstack in ReleaseFast/ReleaseSmall (saving ~256 KiB of
@@ -100,13 +102,15 @@ fn buildCommands(gpa: std.mem.Allocator) !*Command {
     _ = compile.setActionWithCode(compileAction);
     _ = try root.addCommand(compile);
 
-    const pack = try Command.init(gpa, "rule-pack", "Sign a Guardian source directory for distribution");
-    _ = try pack.addOption(Option.init("source", "source", "Guardian source directory", .string));
-    _ = try pack.addOption(Option.init("version", "version", "Positive monotonic pack version", .string));
-    _ = try pack.addOption(Option.init("signing-key", "signing-key", "Private Ed25519 seed file (exactly 32 raw bytes)", .string));
-    _ = try pack.addOption(Option.init("out", "out", "Output signed source bundle", .string));
-    _ = pack.setActionWithCode(rulePackAction);
-    _ = try root.addCommand(pack);
+    if (!scanner_only) {
+        const pack = try Command.init(gpa, "rule-pack", "Sign a Guardian source directory for distribution");
+        _ = try pack.addOption(Option.init("source", "source", "Guardian source directory", .string));
+        _ = try pack.addOption(Option.init("version", "version", "Positive monotonic pack version", .string));
+        _ = try pack.addOption(Option.init("signing-key", "signing-key", "Private Ed25519 seed file (exactly 32 raw bytes)", .string));
+        _ = try pack.addOption(Option.init("out", "out", "Output signed source bundle", .string));
+        _ = pack.setActionWithCode(rulePackAction);
+        _ = try root.addCommand(pack);
+    }
 
     const info = try Command.init(gpa, "info", "Show a database's header, sources and sections");
     _ = try info.addOption(Option.init("allow-unsigned", "allow-unsigned", "Accept an unsigned database", .bool));
@@ -129,42 +133,44 @@ fn buildCommands(gpa: std.mem.Allocator) !*Command {
     _ = scan.setActionWithCode(scanAction);
     _ = try root.addCommand(scan);
 
-    const host = try Command.init(gpa, "host", "Check this machine: processes, network, kernel, persistence, privileges, hardening");
-    try addReportOptions(host);
-    _ = try host.addOption(Option.init("deep", "deep", "Run the deep tier too (hashes, full walks, pid probes)", .bool));
-    _ = try host.addOption(Option.init("category", "category", "Only this category (repeatable)", .string).withRepeatable(true));
-    _ = try host.addOption(Option.init("check", "check", "Only this check id or dotted prefix (repeatable)", .string).withRepeatable(true));
-    _ = try host.addOption(Option.init("config", "config", "Suppression config (JSON); default /etc/zav/host.json", .string));
-    _ = try host.addOption(Option.init("update-baseline", "update-baseline", "Accept the current state as the new baseline", .bool));
-    _ = try host.addOption(Option.init("db", "db", "Signature database to scan unowned executables with", .string));
-    _ = try host.addOption(Option.init("allow-unsigned", "allow-unsigned", "Accept an unsigned signature database", .bool));
-    _ = try host.addOption(Option.init("list", "list", "List the checks for this system and exit", .bool));
-    _ = host.setActionWithCode(hostAction);
-    _ = try root.addCommand(host);
+    if (!scanner_only) {
+        const host = try Command.init(gpa, "host", "Check this machine: processes, network, kernel, persistence, privileges, hardening");
+        try addReportOptions(host);
+        _ = try host.addOption(Option.init("deep", "deep", "Run the deep tier too (hashes, full walks, pid probes)", .bool));
+        _ = try host.addOption(Option.init("category", "category", "Only this category (repeatable)", .string).withRepeatable(true));
+        _ = try host.addOption(Option.init("check", "check", "Only this check id or dotted prefix (repeatable)", .string).withRepeatable(true));
+        _ = try host.addOption(Option.init("config", "config", "Suppression config (JSON); default /etc/zav/host.json", .string));
+        _ = try host.addOption(Option.init("update-baseline", "update-baseline", "Accept the current state as the new baseline", .bool));
+        _ = try host.addOption(Option.init("db", "db", "Signature database to scan unowned executables with", .string));
+        _ = try host.addOption(Option.init("allow-unsigned", "allow-unsigned", "Accept an unsigned signature database", .bool));
+        _ = try host.addOption(Option.init("list", "list", "List the checks for this system and exit", .bool));
+        _ = host.setActionWithCode(hostAction);
+        _ = try root.addCommand(host);
 
-    const audit = try Command.init(gpa, "audit", "Match lockfiles, packages and binaries against known vulnerabilities");
-    try addReportOptions(audit);
-    _ = try audit.addOption(Option.init("installed", "installed", "Also audit installed OS packages, Homebrew, pantry and apps", .bool));
-    _ = try audit.addArgument(Argument.init("paths", "Directories or files to audit (default .)", .string).withVariadic(true).withRequired(false));
-    _ = audit.setActionWithCode(auditAction);
-    _ = try root.addCommand(audit);
+        const audit = try Command.init(gpa, "audit", "Match lockfiles, packages and binaries against known vulnerabilities");
+        try addReportOptions(audit);
+        _ = try audit.addOption(Option.init("installed", "installed", "Also audit installed OS packages, Homebrew, pantry and apps", .bool));
+        _ = try audit.addArgument(Argument.init("paths", "Directories or files to audit (default .)", .string).withVariadic(true).withRequired(false));
+        _ = audit.setActionWithCode(auditAction);
+        _ = try root.addCommand(audit);
 
-    const cve = try Command.init(gpa, "cve", "Fetch vulnerability feeds and compile the .zavcve index");
-    const fetch = try Command.init(gpa, "fetch", "Download CISA KEV, OSV exports and (with --nvd) NVD into the feeds directory");
-    _ = try fetch.addOption(Option.init("feeds", "feeds", "Feeds directory (default <state>/feeds)", .string));
-    _ = try fetch.addOption(Option.init("state", "state", "State directory", .string));
-    _ = try fetch.addOption(Option.init("nvd", "nvd", "Sync NVD (initial mirror or incremental; NVD_API_KEY raises the rate limit)", .bool));
-    _ = try fetch.addOption(Option.init("osv", "osv", "OSV ecosystem export to fetch (repeatable; default npm, PyPI, Go, crates.io)", .string).withRepeatable(true));
-    _ = fetch.setActionWithCode(cveFetchAction);
-    _ = try cve.addCommand(fetch);
-    const cve_compile = try Command.init(gpa, "compile", "Compile the feeds directory into a .zavcve index");
-    _ = try cve_compile.addOption(Option.init("feeds", "feeds", "Feeds directory (default <state>/feeds)", .string));
-    _ = try cve_compile.addOption(Option.init("state", "state", "State directory", .string));
-    _ = try cve_compile.addOption(Option.init("out", "out", "Output index (default <state>/cve.zavcve)", .string).withShort('o'));
-    _ = try cve_compile.addOption(Option.init("signing-key", "signing-key", "Sign the index with this private Ed25519 seed file (exactly 32 raw bytes)", .string));
-    _ = cve_compile.setActionWithCode(cveCompileAction);
-    _ = try cve.addCommand(cve_compile);
-    _ = try root.addCommand(cve);
+        const cve = try Command.init(gpa, "cve", "Fetch vulnerability feeds and compile the .zavcve index");
+        const fetch = try Command.init(gpa, "fetch", "Download CISA KEV, OSV exports and (with --nvd) NVD into the feeds directory");
+        _ = try fetch.addOption(Option.init("feeds", "feeds", "Feeds directory (default <state>/feeds)", .string));
+        _ = try fetch.addOption(Option.init("state", "state", "State directory", .string));
+        _ = try fetch.addOption(Option.init("nvd", "nvd", "Sync NVD (initial mirror or incremental; NVD_API_KEY raises the rate limit)", .bool));
+        _ = try fetch.addOption(Option.init("osv", "osv", "OSV ecosystem export to fetch (repeatable; default npm, PyPI, Go, crates.io)", .string).withRepeatable(true));
+        _ = fetch.setActionWithCode(cveFetchAction);
+        _ = try cve.addCommand(fetch);
+        const cve_compile = try Command.init(gpa, "compile", "Compile the feeds directory into a .zavcve index");
+        _ = try cve_compile.addOption(Option.init("feeds", "feeds", "Feeds directory (default <state>/feeds)", .string));
+        _ = try cve_compile.addOption(Option.init("state", "state", "State directory", .string));
+        _ = try cve_compile.addOption(Option.init("out", "out", "Output index (default <state>/cve.zavcve)", .string).withShort('o'));
+        _ = try cve_compile.addOption(Option.init("signing-key", "signing-key", "Sign the index with this private Ed25519 seed file (exactly 32 raw bytes)", .string));
+        _ = cve_compile.setActionWithCode(cveCompileAction);
+        _ = try cve.addCommand(cve_compile);
+        _ = try root.addCommand(cve);
+    }
 
     const update = try Command.init(gpa, "update", "Fetch ClamAV CVDs/feeds, compile out-of-process at low priority, swap atomically, and reload zavd");
     _ = try update.addOption(Option.init("dir", "dir", "Directory for downloaded CVDs and update state (default .)", .string));
@@ -178,12 +184,14 @@ fn buildCommands(gpa: std.mem.Allocator) !*Command {
     _ = update.setActionWithCode(updateAction);
     _ = try root.addCommand(update);
 
-    const bench_cmd = try Command.init(gpa, "bench", "Compare benchmark JSON result files (zav bench --compare a.json b.json)");
-    _ = try bench_cmd.addOption(Option.init("compare", "compare", "Compare two JSON result files (baseline candidate)", .bool));
-    _ = try bench_cmd.addOption(Option.init("threshold", "threshold", "Fail with exit code 1 when any metric regresses past this percentage", .string));
-    _ = try bench_cmd.addArgument(Argument.init("files", "JSON result files (baseline candidate)", .string).withVariadic(true).withRequired(false));
-    _ = bench_cmd.setActionWithCode(benchAction);
-    _ = try root.addCommand(bench_cmd);
+    if (!scanner_only) {
+        const bench_cmd = try Command.init(gpa, "bench", "Compare benchmark JSON result files (zav bench --compare a.json b.json)");
+        _ = try bench_cmd.addOption(Option.init("compare", "compare", "Compare two JSON result files (baseline candidate)", .bool));
+        _ = try bench_cmd.addOption(Option.init("threshold", "threshold", "Fail with exit code 1 when any metric regresses past this percentage", .string));
+        _ = try bench_cmd.addArgument(Argument.init("files", "JSON result files (baseline candidate)", .string).withVariadic(true).withRequired(false));
+        _ = bench_cmd.setActionWithCode(benchAction);
+        _ = try root.addCommand(bench_cmd);
+    }
 
     const daemon_cmd = try Command.init(gpa, "daemon", "Run the clamd-compatible scanning daemon (same flags as zavd)");
     _ = try root.addCommand(daemon_cmd);
@@ -661,7 +669,7 @@ fn emit(ctx: *Command.ParseContext, s: *zav.host.Scan) !u8 {
     return s.exitCode();
 }
 
-const all_checks = zav.host.registry ++ zav.cve.registry;
+const all_checks = zav.host.native_registry ++ zav.cve.registry;
 
 fn hostAction(ctx: *Command.ParseContext) !u8 {
     const h = zav.host.Host.openLive(app.io) catch {

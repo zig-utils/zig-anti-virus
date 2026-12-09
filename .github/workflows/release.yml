@@ -43,6 +43,14 @@ jobs:
               ln "zig-out/bin/zav$binext" "zig-out/bin/zavd$binext"
             fi
             tar -czf "dist/zav-$slug.tar.gz" -C "zig-out/bin" "zav$binext" "zavd$binext"
+            rm -rf zig-out
+            zig build -Doptimize=small -Dstrip=true -Dmulticall=true -Dscanner-only=true -Dtarget="$target"
+            if [ -z "$binext" ]; then
+              ln -sf zav "zig-out/bin/zavd"
+            else
+              ln "zig-out/bin/zav$binext" "zig-out/bin/zavd$binext"
+            fi
+            tar -czf "dist/zav-scanner-$slug.tar.gz" -C "zig-out/bin" "zav$binext" "zavd$binext"
           }
           # Bun loads FFI libraries into a glibc process, so Linux targets glibc 2.17.
           build x86_64-linux-gnu.2.17  linux-x64    lib libzav.so    ""
@@ -90,6 +98,12 @@ jobs:
             dist/zav-darwin-arm64.tar.gz
             dist/zav-windows-x64.tar.gz
             dist/zav-freebsd-x64.tar.gz
+            dist/zav-scanner-linux-x64.tar.gz
+            dist/zav-scanner-linux-arm64.tar.gz
+            dist/zav-scanner-darwin-x64.tar.gz
+            dist/zav-scanner-darwin-arm64.tar.gz
+            dist/zav-scanner-windows-x64.tar.gz
+            dist/zav-scanner-freebsd-x64.tar.gz
 
       - name: Publish to the pantry registry
         run: pantry publish --verify-existing --ignore-scripts

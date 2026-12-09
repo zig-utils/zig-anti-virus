@@ -6,6 +6,7 @@
 //! allowlists, and unchanged files are not hashed twice. Every check reads through a `Host`, so it
 //! runs against the real machine or a fixture tree.
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const finding = @import("finding.zig");
 pub const sys = @import("sys.zig");
@@ -44,8 +45,15 @@ pub const Finding = finding.Finding;
 pub const Severity = finding.Severity;
 pub const Category = finding.Category;
 
-/// Every check this build knows, in run order.
+/// Every check this build knows, in run order (used by cross-OS fixture tests).
 pub const registry = linux.process.checks ++ linux.network.checks ++ linux.kernel.checks ++ linux.persistence.checks ++ linux.privilege.checks ++ linux.hardening.checks ++ linux.integrity.checks ++ macos.checks.checks;
+
+/// Checks applicable to the target OS, avoiding linking other platforms' host code into release CLIs.
+pub const native_registry = switch (builtin.os.tag) {
+    .linux => linux.process.checks ++ linux.network.checks ++ linux.kernel.checks ++ linux.persistence.checks ++ linux.privilege.checks ++ linux.hardening.checks ++ linux.integrity.checks,
+    .macos => macos.checks.checks,
+    else => [_]Check{},
+};
 
 test {
     _ = finding;
