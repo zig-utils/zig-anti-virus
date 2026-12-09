@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.4 - 2026-12-09
+
+- perf(build): ship slim stripped multi-call `zav` binary (`zavd` symlink + `zav daemon`), self-exe resolution in `zav update`, and pinned macOS 13.0 deployment target (4cd0423)
+- perf(cli): gate OS-specific host checks per platform (`zav.host.native_registry`) and add compact `-Dscanner-only=true` build profile (`zav-scanner-<slug>.tar.gz`) (1d5ad5f)
+- ci: throttle fuzzing and scheduled workflows for hosted runner fair use (3cebcec)
+
 ## v0.5.3 - 2026-12-07
 
 - fix(fmt,daemon,cache): eliminate ReleaseFast walkFormat 838 KiB stack overflow (38.4x reduction to 21.8 KiB), raise zavd worker stack to 2 MiB, fix Zig 0.17 Linux cache.zig bufPrintZ, and warm Linux samplePid test (cbf2914, closes #129)
