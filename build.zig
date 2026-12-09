@@ -351,6 +351,27 @@ pub fn build(b: *std.Build) void {
     run_census.addPassthruArgs();
     b.step("census", "Count signatures in ClamAV databases (pass the .cvd files after --)").dependOn(&run_census.step);
 
+    // E0: bytecode programs whose detection no other signature names (static; pass main.cvd,
+    // daily.cvd and bytecode.cvd after --). Its parsing and matching are tested with the rest.
+    const bytecode_census_exe = b.addExecutable(.{
+        .name = "bytecode-census",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bytecode_census.zig"),
+            .target = target,
+            .optimize = .fast,
+            .imports = &.{.{ .name = "zav", .module = zav }},
+        }),
+    });
+    const run_bytecode_census = b.addRunArtifact(bytecode_census_exe);
+    run_bytecode_census.addPassthruArgs();
+    b.step("bytecode-census", "Bytecode programs and the non-bytecode signatures that share their names (pass the .cvd files after --)").dependOn(&run_bytecode_census.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/bytecode_census.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zav", .module = zav }},
+    }) })).step);
+
     // E1: hash index lookup cost and hashing skipped (P3.09), on a compiled database.
     const e1_exe = b.addExecutable(.{
         .name = "e1",

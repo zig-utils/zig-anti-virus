@@ -72,9 +72,13 @@ raw benign-file scans, the EICAR verdict and the measured hash-only memory envel
 **Phase 2:** `.pdb .wdb` (they need HTML and URL extraction), `.idb`, and `.crb .cat` (Authenticode trust).
 
 **Out of scope:** `.cbc` bytecode.
-- bytecode.cvd holds 85 programs [M]: family-specific decryptors and unpackers, plus a few PDF and JS heuristics.
-- By signature count that is 0.0023% of 3.64 million [M]. By unique detections on a current corpus, it is estimated at under 0.5% [E].
-- Experiment E9 measures it by comparing `clamscan --bytecode=no` with the default.
+- bytecode.cvd 339 holds 85 programs [M] ([E0](experiments/E0-census.md#bytecode-only-detections-static), with daily 28204):
+  - 79 can name a detection, 4 only hand unpacked data back to the scanner, and 2 are PDF hooks with no trigger.
+  - 64 are exploit detections (36 `Legacy.Exploit`, 11 `Img.Exploit`, 8 `Win.Exploit`, and others). 9 have packer names: 6 emit unpacked data and 3 only detect packed files. The rest are trojan, virus and script downloader detections, plus the EICAR test program.
+  - 82 load at level 220 by their level windows; 24 can also check the engine level at run time.
+- By signature count that is 0.0023% of 3.64 million [M].
+- No bytecode detection name appears in any other signature of main or daily. 75 of the 85 programs share no family with one, and 62 share neither a family token nor a CVE number [M] (E0).
+- How many detections a real corpus loses with bytecode off is not measured. The earlier estimate of under 0.5% [E] has no measured basis, and the static census neither supports nor bounds it. Measuring it needs a malware corpus scanned by clamscan with bytecode on and with `--bytecode=no`, counting the files whose only detection disappears. E9 measured zav's parity with `--bytecode=no` only.
 
 **Coverage report:** the compiler declares a functionality level and writes a report that counts every skipped signature by reason (unsupported target, PCRE feature, bytecode trigger, missing container parser). Coverage loss is therefore a measured number.
 
@@ -282,7 +286,11 @@ miss -> read first 4 KiB -> file-type trie
 **Logical state:** an 8192-slot open-addressing table per worker, reset through a touched list. Target predicates are checked on first touch. Overflow spills to an arena.
 
 **Hashing:**
-- Expected single-core speeds: MD5 about 700 MB/s, SHA-1 about 1 GB/s in software, SHA-256 1.5-2.5 GB/s with hardware [K/E].
+- Single-core speeds on five CPUs (Apple M3 Pro, AMD Zen 3 to Zen 5, Intel Granite Rapids; 1 MiB buffer, best of 5) [M] ([E8](experiments/E8-hashers.md)):
+  - MD5: 530 to 830 MB/s, with no hardware help on any of them.
+  - SHA-1: 660 MB/s to 1.12 GB/s in software, 1.70 to 2.59 GB/s with SHA instructions.
+  - SHA-256: 250 to 430 MB/s in software, 1.37 to 2.48 GB/s with SHA instructions.
+  - All three in one fused pass: 320 to 461 MB/s, the sum of their costs.
 - Size gating skips 91.6% of MD5 bytes on a 27 GB benign filesystem and 99.7% on its files of 4 MiB or more, and SHA-1 entirely [M] (E1). The 13 size-less signatures (E0) still make MD5 and SHA-256 run on every file, which caps hashing at MD5's 730 MB/s per core; E1 lists the options.
 - For unknown-size streams, a hasher runs only while the byte count stays at or below the largest size in its table.
 
@@ -401,8 +409,8 @@ Database pages are clean and reclaimable, so RSS and PSS are reported but never 
 | Binary | 0 (clean) |
 | Database mapping | 0 (hot set resident and clean) |
 | Engine and config | under 1 MB |
-| Per worker (candidate ring of 1024 with prefetch 12, verify scratch, logical table, JavaScript and HTML normalisers, executable headers, `.ftm` work arrays), carved below every scan mark | about 2.4 MiB plus regex scratch [E], counted only once touched; trimmed when idle (P6.01) |
-| Thread stacks | 64-128 KB touched each (`std_options.signal_stack_size = null` in ReleaseFast/ReleaseSmall drops std's 256 KiB per-thread static TLS signal stack, shrinking Linux `PT_TLS` from ~256 KiB to <2 KiB per worker; Debug/ReleaseSafe retain 64 KiB for crash stack traces) |
+| Per worker (candidate ring of 1024 with prefetch 12, verify scratch, logical table, JavaScript and HTML normalisers, executable headers, `.ftm` work arrays), carved below every scan mark | Scratch: 2.2 to 2.4 MiB per worker under load on the full ClamAV database and the E5 mix, made of 1.02 MiB of the 2.32 MiB fixed carve, 0.77 MiB of regex scratch, and a per-scan region of about 0.5 MiB that follows the largest objects scanned. 0.84 MiB before the first scan, 0.65 MiB of it regex scratch, of a 6.0 MiB regex carve the database sizes. Whole process per added worker, stack and C heap included: 3.2 MiB loaded, 0.9 MiB idle [M] ([E5](experiments/E5-memory.md#per-worker-private-dirty)). Not trimmed when idle in `zavd` today: workers keep their scratch after the load, and `Pipeline.trim` would keep 1.8 MiB [M] (E5, P6.01) |
+| Thread stacks | 0.24 to 0.25 MiB touched each under the E5 load [M] ([E5](experiments/E5-memory.md#where-a-workers-memory-goes-in-zavd)); the design figure was 64-128 KB (`std_options.signal_stack_size = null` in ReleaseFast/ReleaseSmall drops std's 256 KiB per-thread static TLS signal stack, shrinking Linux `PT_TLS` from ~256 KiB to <2 KiB per worker; Debug/ReleaseSafe retain 64 KiB for crash stack traces) |
 | Connections | 64 KB each, with INSTREAM spilling past 256 KiB |
 | Regex cache | 4 MB cap |
 | Big-window budget | 0 idle, 64 MiB maximum |
@@ -593,7 +601,7 @@ bench/         corpus manifests, runner, memory sampler, clamd driver, gates
 | E6 | pread vs mmap vs io_uring; munmap shootdowns; cache hygiene | pick defaults; io_uring ≥ 2x fewer µs per small file |
 | E7 | std flate, zstd, xz vs zlib-ng, libdeflate, libzstd ([results](experiments/E7-decoders.md)) | std flate ≥ 60% of zlib-ng, otherwise optimise |
 | E8 | Hardware hashers, baseline vs native builds ([results](experiments/E8-hashers.md)) | SHA-256 ≥ 1.5 GB/s, SHA-1 ≥ 2 GB/s with hardware |
-| E9 | Parity against clamd (bytecode on and off); false positives on B1 | ≥ 99.5% parity; 0 new false positives |
+| E9 | Parity against clamd with bytecode off ([results](experiments/E9-parity.md)); bytecode on needs a malware corpus; false positives on B1 | ≥ 99.5% parity; 0 new false positives |
 | E10 | Scan cache fault injection; warm-rescan speedup; delta rescan | 0 stale CLEAN results; ≥ 20x faster warm rescan |
 | E11 | fanotify permission latency | cached ≤ 20 µs |
 | E12 | Huge pages and 128-byte layouts | adopt only if ≥ 5% gain |

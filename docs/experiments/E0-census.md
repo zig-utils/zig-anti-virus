@@ -54,7 +54,8 @@ databases. Its numbers drive the hash index (size-less signatures, size coverage
    backtracking, and 14 `.ftm` lines with offsets or types the engine does not know. Every one is
    in the coverage report with its reason. Every hash line parses. (The first census, before the
    `.ldb` parser fixes of 22e111d, counted 320.)
-9. **Bytecode**: 85 programs (bytecode.cvd's header says 80), 0.0023% of signatures.
+9. **Bytecode**: 85 programs (bytecode.cvd's header says 80), 0.0023% of signatures. No other
+   signature carries any of their detection names; see "Bytecode-only detections (static)".
 
 ## Report
 
@@ -215,3 +216,196 @@ The engine declares level 220; a rule is out of range when its minimum is above 
 | ldb | 322204 | 321638 | 321638 | 0 | 0: 566, 51: 150144, 52: 1, 53: 10, 54: 248, 55: 257, 58: 1, 65: 2, 70: 103, 71: 67, 73: 55, 74: 26, 77: 1, 78: 1, 79: 327, 80: 1, 81: 93133, 82: 5, 83: 109, 84: 1, 85: 2, 86: 3, 90: 2440, 91: 87, 92: 7, 95: 19, 96: 50, 100: 4, 106: 74188, 121: 6, 151: 340 |
 | ftm | 254 | 155 | 12 | 12 | 0: 99, 30: 1, 45: 10, 46: 1, 47: 1, 51: 1, 55: 3, 71: 3, 74: 1, 75: 7, 76: 1, 77: 3, 78: 1, 79: 1, 80: 5, 81: 3, 82: 3, 83: 3, 84: 1, 90: 3, 100: 1, 115: 1, 120: 1, 122: 5, 200: 1, 210: 94 |
 | cdb | 116 | 0 | 0 | 0 | 0: 116 |
+
+## Bytecode-only detections (static)
+
+docs/DESIGN.md section 2 leaves `.cbc` bytecode out of scope and estimated what that costs. This
+section measures what can be measured without a malware corpus: which bytecode programs name a
+detection that no other signature in the databases carries, and what those programs look at. It
+does not measure how many detections a real corpus would lose with bytecode off (see the end of
+this section).
+
+### Method
+
+- `zig build bytecode-census -- main.cvd daily.cvd bytecode.cvd` (tools/bytecode_census.zig).
+  Every CVD is verified first, as for the census above. Two passes: the first reads every `.cbc`
+  member and every `.ign2` list; the second reads every hash, `.ndb`/`.ndu`, `.ldb`/`.ldu` and
+  `.cdb` line through the compiler's own parsers. The PUA files (`.hdu`, `.hsu`, `.mdu`, `.msu`,
+  `.ndu`, `.ldu`) are included; a scanner reports their signatures only with PUA detection on,
+  so the report counts the matches that come from them separately. A line the parsers reject is
+  counted as loading, under its name field (the first field, or the third for hash lines).
+  Whether ClamAV loads such a line was not checked; counting it can only lower the unique
+  counts. The report is deterministic: two runs on the same databases gave identical output
+  (`cmp`).
+- What a `.cbc` member exposes without running it, read from the text as it appears in the
+  databases (numbers are a nibble count followed by nibbles, least significant first, in the
+  characters 0x60 to 0x6f; strings are `|`, a byte count and two such characters per byte):
+  - line 1, the header: format, build time, an author string (decoded and discarded), a target
+    exclusion, the program *kind*, and the minimum and maximum functionality level;
+  - line 2, the name and, for most programs, the trigger: a logical signature in `.ldb` syntax
+    (`Engine`, `Target`, `Container`, expression, subsignatures). A name may end in `.{...}`,
+    a list of suffixes the program can append;
+  - the import table, the first later line that starts with `E`: its strings are the API
+    functions the program calls, including `engine_functionality_level` and
+    `engine_dconf_level`, through which a program can check the engine at run time.
+- Role, from the imports: *detects* imports `setvirusname` and nothing that emits data;
+  *detects and emits* also imports `write` or `extract_new`; *emits* imports `write` or
+  `extract_new` but not `setvirusname`, so it hands unpacked data to the scanner and other
+  signatures decide; *undetermined* imports neither, so whether it reports anything is not
+  visible without running it.
+- Name keys, compared after removing the program name's `BC.` prefix and `.{...}` suffix list:
+  - *name*: the whole name (`BC.Win.Trojan.X-1` and `Win.Trojan.X-1` are the same);
+  - *family*: the name cut by `ir.NameTokens`, which removes a trailing `-N` or `-N-R`, so it is
+    `Platform.Category.Family` (`Win.Trojan.X-1` and `Win.Trojan.X-2077-0` share `Win.Trojan.X`);
+  - *token*: the family's last dot-separated part, without case, so platform and category no
+    longer matter. Generic tokens such as `Agent` match over a million signatures, so a token
+    match is not evidence of overlap. It is a looser comparison, not a bound: it misses a
+    signature that carries the program's CVE inside a different family part;
+  - *CVE*: the first `CVE_YYYY_N...` (or `CVE-YYYY-N...`) in the family, without case, so a
+    program and a signature for the same CVE match whatever else their names say. A name
+    without a CVE number has no key at this level.
+- A non-bytecode signature counts only when it loads at level 220, the level zav declares
+  (src/compile/filters.zig): not ignored by an `.ign2` entry and inside its functionality-level
+  window. A program is *active* when its header and trigger windows both include 220.
+- Cross-check: a throwaway script that splits the raw lines by field (kept outside the
+  repository) found the same name, family and token counts before the `.ign2` and level
+  filters. It reuses the same family rule (the trailing `-N` or `-N-R` cut), so it checks how
+  names are read from the lines and which lines are read, not the matching rule. The CVE level
+  was added after it and is covered by the tool's tests only.
+
+### Databases
+
+These are newer than the census above (daily 28204, not 28187).
+
+| file | version | signatures | flevel | built |
+|---|---:|---:|---:|---|
+| main.cvd | 63 | 3287027 | 90 | 16 Dec 2025 23-18 +0000 |
+| daily.cvd | 28204 | 355834 | 90 | 07 Dec 2026 06-25 +0000 |
+| bytecode.cvd | 339 | 80 | 90 | 11 Sep 2025 08-29 -0400 |
+
+3,641,539 non-bytecode signature lines were read, the PUA files included; 206 of them do not
+load at level 220, and 202 were rejected by the parsers and counted under their name field. No
+non-bytecode name starts with `BC.`. All 85 `.cbc` members
+parse (bytecode.cvd's header says 80).
+
+### What the programs are
+
+- **Kinds.** The header does not name its kinds; these readings come from the triggers and
+  imports.
+
+  | kind | programs | with a trigger | importing `setvirusname` | reading |
+  |---:|---:|---:|---:|---|
+  | 256 | 74 | 74 | 73 | runs when its logical signature matches; the one without `setvirusname` emits data |
+  | 257 | 6 | 6 | 3 | PE trigger; 5 of 6 import PE section helpers; 4 emit data, 1 of them also names a detection |
+  | 258 | 2 | 0 | 0 | no trigger, imports PDF APIs: a PDF hook |
+  | 259 | 2 | 2 | 2 | PE trigger |
+  | 261 | 1 | 1 | 1 | ELF trigger, emits data and names a detection |
+
+- **Roles.** 77 detect, 2 detect and emit, 4 only emit (unpackers whose output other
+  signatures scan), 2 are undetermined (the two PDF hooks). So 79 of 85 can name a detection.
+  24 programs import `engine_functionality_level` and 2 `engine_dconf_level`, so they can check
+  the engine at run time.
+- **Names.** 64 of 85 are exploit detections (36 `Legacy.Exploit`, 11 `Img.Exploit`,
+  8 `Win.Exploit`, 3 `Pdf.Exploit`, 2 `Multios.Exploit`, 2 `Swf.Exploit`, 1 `Osx.Exploit`,
+  1 `Unix.Exploit`), 9 have packer names (`Win.Packer` 6, `Win.Packed` 2, `Unix.Packer` 1),
+  4 are script downloaders (`Js.Downloader`), 7 are trojan, virus and heuristic detections, and
+  one is the EICAR test program. Of the 9 with packer names, 6 emit unpacked data (2 of them
+  also name a detection) and 3 only detect packed files (`Win.Packer.Troll`,
+  `Win.Packed.Locky`, `Win.Packed.ConfuserEx`). The design's description ("family-specific
+  decryptors and unpackers, plus a few PDF and JS heuristics") does not match: most are exploit
+  detections, and 6 of 85 emit unpacked data.
+- **Active at level 220:** 82, by the header and trigger level windows alone. Two
+  script-downloader programs end at level 82 (newer copies with a range from 83 replace them)
+  and the ELF packer program is limited to 110-119.
+
+### Results
+
+Programs with no loading non-bytecode signature that shares the key:
+
+| key | all 85 programs | distinct names | importing `setvirusname` | the 82 active at 220 | importing `setvirusname` |
+|---|---:|---:|---:|---:|---:|
+| name | 85 | 85 | 79 | 82 | 76 |
+| family | 75 | 75 | 71 | 73 | 69 |
+| token | 63 | 63 | 61 | 63 | 61 |
+| CVE | 80 | 80 | 74 | 77 | 71 |
+| token or CVE | 62 | 62 | 60 | 62 | 60 |
+
+The CVE row counts every program that shares no CVE number with a loading signature, including
+those whose names carry none.
+
+- **No bytecode detection name appears anywhere else.** Not one of the 85 names (85 distinct)
+  is carried by a hash, body, logical or container signature in main or daily, with or without
+  the `BC.` prefix. Even the EICAR program's name differs from that of the EICAR hash
+  signatures (`Eicar-Test-Signature`).
+- **Ten programs share a family** with non-bytecode signatures: 3 generic trojan and PDF
+  heuristics (`Agent` families), 2 script downloaders, 2 Windows trojans, 1 packed-ransomware
+  detection, 1 file infector and 1 exploit by CVE. Sharing a family means the family is
+  detected otherwise, not that the same files are.
+- **At the token level 22 programs match:** 4 on the same CVE (for example a
+  `Legacy.Exploit.CVE_...` program and a `Rtf.Exploit` or `Swf.Exploit` signature for the same
+  CVE), 4 on the same packer name (MPRESS, ConfuserEx, GandCrab, UPX), 10 on the same family
+  name under another platform or category (Xpaj, Ransom, Troll, Nemucod twice, Swrort, Adodb
+  twice, Locky, Virut), and 4 on the generic `Agent` token (1,338,270 signatures). `Ransom`
+  is near-generic too (8,247 signatures). The ConfuserEx program's only token match is a PUA
+  signature; 47 of UPX's 50 and 6 of MPRESS's 15 are PUA as well.
+- **At the CVE level 5 programs match**, the 4 above and `Win.Exploit.Exe_With_CVE_2017_0147`,
+  whose CVE a loading `Win.Exploit.CVE_2017_0147` signature for the same target type also
+  names. The token level misses that one, so 62 programs (60 importing `setvirusname`) share
+  neither a token nor a CVE with a loading signature.
+
+The matches, as program file and the first loading signature with the count of loading
+signatures that share the key (from the tool's report):
+
+- family (10): 3986188 `Heuristics.Trojan.Agent` (4), 3986206 and 3986212
+  `Pdf.Trojan.Agent` (1 each), 3986249 `Win.Trojan.Xpaj` (5), 4510302 and 5999936
+  `Js.Downloader.Nemucod` (8 each), 4526683 `Win.Trojan.Swrort` (10,497), 5044126
+  `Win.Packed.Locky` (4), 6335400 `Win.Exploit.CVE_2017_11244` (1), 7001009 `Win.Virus.Virut`
+  (15,045).
+- token (22): 3986188, 3986206, 3986212 and 4306126 `Agent` (1,338,270 each), 3986223 CVE_2010_3333 (3), 3986249
+  Xpaj (19), 3986282 CVE_2012_0158 (19), 3986321 Ransom (8,247), 3986327 CVE_2012_1535 (1),
+  4306157 Troll (8), 4510302 and 5999936 Nemucod (613), 4526683 Swrort (10,554), 4553522 and
+  5999914 Adodb (11), 5044126 Locky (1,325), 6300337 MPRESS (15), 6335400 CVE_2017_11244 (1),
+  6428556 ConfuserEx (1), 6539706 GandCrab (458), 7001009 Virut (15,615), 7086472 UPX (50).
+- CVE (5): 3986223 CVE_2010_3333 (3), 3986282 CVE_2012_0158 (20), 3986327 CVE_2012_1535 (1),
+  6316126 CVE_2017_0147 (1), 6335400 CVE_2017_11244 (1).
+
+What the programs with no same-name signature target (all 85) and those with no same-family
+signature (75):
+
+| kind | trigger target | no same name | no same family |
+|---:|---|---:|---:|
+| 256 | any type | 29 | 28 |
+| 256 | PE | 27 | 25 |
+| 256 | ASCII | 5 | 3 |
+| 256 | PDF | 5 | 5 |
+| 256 | HTML | 4 | 4 |
+| 256 | Flash | 2 | 2 |
+| 256 | OLE2 | 1 | 1 |
+| 256 | graphics inside a PDF | 1 | 1 |
+| 257 | PE | 6 | 5 |
+| 258 | none (PDF hook) | 2 | 0 |
+| 259 | PE | 2 | 0 |
+| 261 | ELF | 1 | 1 |
+
+Of the 75 with no same-family signature, 69 detect, 2 detect and emit, and 4 only emit.
+
+### What this does not measure
+
+- **The corpus share is not measured.** A detection name that is unique to bytecode says
+  nothing about how many files only bytecode catches: most of these programs are exploit
+  detections for CVEs from 2010 to 2018, whose samples may be rare today or also caught under
+  other names by other signatures. Measuring it needs a malware corpus scanned by clamscan
+  with bytecode on and with `--bytecode=no`, counting the files whose only detection
+  disappears. Neither a corpus nor clamscan was available for this run.
+- **E9 did not measure it either.** E9 compares zav against recorded `clamscan --bytecode=no`
+  expectations, so it measures parity with bytecode off only, not what bytecode adds.
+- **The static census does not bound the old estimate.** DESIGN's figure of under 0.5% of
+  detections rests on no measurement, and these counts neither support nor bound it.
+- The role is what a program *imports*, not what it does on a given file. A program can import
+  `setvirusname` and never call it; the two undetermined PDF hooks may report through their
+  return value, which the text does not show.
+- "Active at level 220" is a check of the header and trigger windows only. The 24 programs that
+  import `engine_functionality_level` can check the level again at run time and may do nothing
+  at 220.
+- The CVE key uses the program's base name only, not the extra names in its `.{...}` suffix
+  list, so a signature that matches only a suffix's CVE is not counted.
