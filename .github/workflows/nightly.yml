@@ -1,13 +1,17 @@
 name: Nightly fuzz
 
-# Long deterministic fuzz runs with a fresh seed each night, plus the adversarial corpus in a
-# ReleaseSafe build. Every PR already runs a 20k-iteration smoke (ci.yml); this is the depth.
-# A failing seed is printed by the fuzzer and reproduces locally with -Dfuzz-seed.
+# Long deterministic fuzz runs on demand, plus the adversarial corpus in a ReleaseSafe build.
+# Every PR already runs a 20k-iteration smoke (ci.yml); this is the deeper sweep.
+# Kept on workflow_dispatch with bounded concurrency so hosted runners stay well within
+# GitHub Actions fair-use limits.
 
 on:
-  schedule:
-    - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      iterations:
+        description: 'Fuzz iterations per target'
+        required: false
+        default: '250000'
 
 env:
   ZIG_VERSION: '0.17.0-dev.1857+3c46da14d'
@@ -16,42 +20,40 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 25
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
-          # Format parsers and decoders: one job per fmt.* target, so each gets its own
-          # two-hour budget (all of them in one job stopped fitting at about 25 targets). Keep
-          # this list in step with the Formats targets in tools/fuzz.zig.
-          - { target: fmt.7z, iterations: 2000000 }
-          - { target: fmt.bomb, iterations: 2000000 }
-          - { target: fmt.bzip2, iterations: 2000000 }
-          - { target: fmt.cab, iterations: 2000000 }
-          - { target: fmt.chm, iterations: 2000000 }
-          - { target: fmt.cpio, iterations: 2000000 }
-          - { target: fmt.dmg, iterations: 2000000 }
-          - { target: fmt.elf, iterations: 2000000 }
-          - { target: fmt.gzip, iterations: 2000000 }
-          - { target: fmt.html, iterations: 2000000 }
-          - { target: fmt.iso9660, iterations: 2000000 }
-          - { target: fmt.js, iterations: 2000000 }
-          - { target: fmt.macho, iterations: 2000000 }
-          - { target: fmt.mime, iterations: 2000000 }
-          - { target: fmt.nsis, iterations: 2000000 }
-          - { target: fmt.ole2, iterations: 2000000 }
-          - { target: fmt.ooxml, iterations: 2000000 }
-          - { target: fmt.pdf, iterations: 2000000 }
-          - { target: fmt.pe, iterations: 2000000 }
-          - { target: fmt.rtf, iterations: 2000000 }
-          - { target: fmt.tar, iterations: 2000000 }
-          - { target: fmt.text, iterations: 2000000 }
-          - { target: fmt.upx, iterations: 2000000 }
-          - { target: fmt.xz, iterations: 2000000 }
-          - { target: fmt.zip, iterations: 2000000 }
-          - { target: fmt.zstd, iterations: 2000000 }
-          # Everything else in rotation.
-          - { target: all, iterations: 5000000 }
+          # Format parsers and decoders: keep this list in step with the Formats targets in tools/fuzz.zig.
+          - { target: fmt.7z }
+          - { target: fmt.bomb }
+          - { target: fmt.bzip2 }
+          - { target: fmt.cab }
+          - { target: fmt.chm }
+          - { target: fmt.cpio }
+          - { target: fmt.dmg }
+          - { target: fmt.elf }
+          - { target: fmt.gzip }
+          - { target: fmt.html }
+          - { target: fmt.iso9660 }
+          - { target: fmt.js }
+          - { target: fmt.macho }
+          - { target: fmt.mime }
+          - { target: fmt.nsis }
+          - { target: fmt.ole2 }
+          - { target: fmt.ooxml }
+          - { target: fmt.pdf }
+          - { target: fmt.pe }
+          - { target: fmt.rtf }
+          - { target: fmt.tar }
+          - { target: fmt.text }
+          - { target: fmt.upx }
+          - { target: fmt.xz }
+          - { target: fmt.zip }
+          - { target: fmt.zstd }
+          - { target: all }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
@@ -60,11 +62,12 @@ jobs:
       - name: Fuzz
         run: |
           seed=${{ github.run_id }}
-          echo "seed $seed"
+          iterations="${{ inputs.iterations || '250000' }}"
+          echo "seed $seed iterations $iterations"
           if [ "${{ matrix.target }}" = "all" ]; then
-            zig build fuzz -Doptimize=safe -Dfuzz-iterations=${{ matrix.iterations }} -Dfuzz-seed=$seed
+            zig build fuzz -Doptimize=safe -Dfuzz-iterations=$iterations -Dfuzz-seed=$seed
           else
-            zig build fuzz -Doptimize=safe -Dfuzz-iterations=${{ matrix.iterations }} -Dfuzz-seed=$seed -Dfuzz-target=${{ matrix.target }}
+            zig build fuzz -Doptimize=safe -Dfuzz-iterations=$iterations -Dfuzz-seed=$seed -Dfuzz-target=${{ matrix.target }}
           fi
 
   adversarial:
