@@ -46,6 +46,11 @@ pub const Config = struct {
 
     // Native zavd keys
     fail_closed: bool = true,
+    /// When false (default, matching libclamav's PCRE2_ERROR_MATCHLIMIT behavior), a scan whose
+    /// only limit event is a PCRE backtracking step limit (`regex_steps`) replies `OK` rather
+    /// than aborting the file with `Limit exceeded. ERROR`. Real coverage limits (MaxScanSize,
+    /// MaxFileSize, MaxFiles, MaxRecursion, MaxScanTime, etc.) remain governed by `fail_closed`.
+    pcre_limit_fail_closed: bool = false,
     cache_size_bytes: u64 = 8 * 1024 * 1024,
     big_window_budget_bytes: u64 = 64 * 1024 * 1024,
     update_feeds: std.ArrayList([]u8) = .empty,
@@ -259,6 +264,8 @@ pub fn parseNativeToml(
 
         if (std.mem.eql(u8, key, "fail_closed")) {
             cfg.fail_closed = parseBool(val) orelse return setDiag(diag, line_no, key, "expected boolean");
+        } else if (std.mem.eql(u8, key, "pcre_limit_fail_closed")) {
+            cfg.pcre_limit_fail_closed = parseBool(val) orelse return setDiag(diag, line_no, key, "expected boolean");
         } else if (std.mem.eql(u8, key, "cache_size")) {
             cfg.cache_size_bytes = parseSizeBytes(val) orelse return setDiag(diag, line_no, key, "expected byte size");
         } else if (std.mem.eql(u8, key, "big_window_budget")) {
@@ -381,6 +388,9 @@ pub fn applyEnvOverlay(
     if (env.get("ZAVD_FAIL_CLOSED")) |v| {
         cfg.fail_closed = parseBool(v) orelse return setDiag(diag, 0, "ZAVD_FAIL_CLOSED", "expected boolean");
     }
+    if (env.get("ZAVD_PCRE_LIMIT_FAIL_CLOSED")) |v| {
+        cfg.pcre_limit_fail_closed = parseBool(v) orelse return setDiag(diag, 0, "ZAVD_PCRE_LIMIT_FAIL_CLOSED", "expected boolean");
+    }
     if (env.get("ZAVD_CACHE_SIZE")) |v| {
         cfg.cache_size_bytes = parseSizeBytes(v) orelse return setDiag(diag, 0, "ZAVD_CACHE_SIZE", "expected byte size");
     }
@@ -476,6 +486,7 @@ test "native TOML and environment overlays beat file values" {
         \\[daemon]
         \\max_threads = 4
         \\fail_closed = true
+        \\pcre_limit_fail_closed = true
         \\cache_size = "16M"
         \\big_window_budget = "128M"
         \\update_feeds = ["https://database.clamav.net/main.cvd", "https://database.clamav.net/daily.cvd"]
@@ -484,6 +495,7 @@ test "native TOML and environment overlays beat file values" {
 
     try std.testing.expectEqual(@as(u32, 4), cfg.max_threads);
     try std.testing.expect(cfg.fail_closed);
+    try std.testing.expect(cfg.pcre_limit_fail_closed);
     try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), cfg.cache_size_bytes);
     try std.testing.expectEqual(@as(u64, 128 * 1024 * 1024), cfg.big_window_budget_bytes);
     try std.testing.expectEqual(@as(usize, 2), cfg.update_feeds.items.len);
@@ -492,6 +504,7 @@ test "native TOML and environment overlays beat file values" {
         fn get(_: *const anyopaque, name: []const u8) ?[]const u8 {
             if (std.mem.eql(u8, name, "ZAVD_MAX_THREADS")) return "24";
             if (std.mem.eql(u8, name, "ZAVD_FAIL_CLOSED")) return "false";
+            if (std.mem.eql(u8, name, "ZAVD_PCRE_LIMIT_FAIL_CLOSED")) return "false";
             if (std.mem.eql(u8, name, "ZAVD_CACHE_SIZE")) return "32M";
             return null;
         }
@@ -501,6 +514,7 @@ test "native TOML and environment overlays beat file values" {
 
     try std.testing.expectEqual(@as(u32, 24), cfg.max_threads);
     try std.testing.expect(!cfg.fail_closed);
+    try std.testing.expect(!cfg.pcre_limit_fail_closed);
     try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), cfg.cache_size_bytes);
 }
 

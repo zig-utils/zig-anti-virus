@@ -182,6 +182,8 @@ pub fn runArgs(init: std.process.Init, args: []const [:0]const u8) !void {
         .db_path = db_file,
         .version_text = version_text,
         .stream_max_length = stream_max_length,
+        .fail_closed = cfg.fail_closed,
+        .pcre_limit_fail_closed = cfg.pcre_limit_fail_closed,
         .max_threads = @intCast(worker_count),
     };
 

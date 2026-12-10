@@ -386,6 +386,26 @@ pub const State = struct {
     /// Matches of a PCRE program starting in [lo, start_hi]: the first, or with `global` every
     /// non-overlapping one. Null (and `regex_limited`) when the step budget ran out first.
     fn searchPcre(s: *State, program: anytype, scratch: anytype, input: []const u8, lo: usize, start_hi: usize, global: bool) ?u32 {
+        // zig-regex's backtracking engine charges one step per skipped byte during prefilter
+        // scanning against a fixed default_step_budget (10M), so files >10 MB would always hit
+        // BudgetExceeded even with zero candidate hits. When the caller left the default budget
+        // intact, scale it linearly with input.len (capped at 256M) while keeping any explicit
+        // custom budget (such as tests calling setStepBudget) untouched.
+        const saved_bt_budget: ?u64 = if (scratch.bt) |*bt| blk: {
+            if (bt.step_budget == regex.bt.default_step_budget) {
+                const scaled = @max(regex.bt.default_step_budget, @min(@as(u64, input.len) *| 2, 256_000_000));
+                if (scaled > bt.step_budget) {
+                    const prev = bt.step_budget;
+                    bt.step_budget = scaled;
+                    break :blk prev;
+                }
+            }
+            break :blk null;
+        } else null;
+        defer if (saved_bt_budget) |prev| {
+            if (scratch.bt) |*bt| bt.step_budget = prev;
+        };
+
         var hits: u32 = 0;
         var pos = lo;
         while (pos <= input.len) {

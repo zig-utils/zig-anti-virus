@@ -185,6 +185,8 @@ pub const Server = struct {
     stream_max_length: usize = default_stream_max_length,
     stream_deadline_ns: u64 = 0,
     spill_dir: ?Io.Dir = null,
+    fail_closed: bool = true,
+    pcre_limit_fail_closed: bool = false,
     max_threads: u32 = 8,
     active_threads: std.atomic.Value(u32) = .init(0),
     queue_items: std.atomic.Value(u32) = .init(0),
@@ -810,7 +812,7 @@ fn executeCommand(
                     return true;
                 },
             };
-            try formatVerdictLine(gpa, out, req_id, term, "stream", &r);
+            try formatVerdictLine(server, gpa, out, req_id, term, "stream", &r);
             return false;
         },
         .fildes => {
@@ -837,11 +839,11 @@ fn executeCommand(
                     return false;
                 };
                 const r = pipeline.scanSource(.{ .memory = stream_buf.items }, label);
-                try formatVerdictLine(gpa, out, req_id, term, label, &r);
+                try formatVerdictLine(server, gpa, out, req_id, term, label, &r);
                 return false;
             };
             const r = pipeline.scanFile(file, st, label);
-            try formatVerdictLine(gpa, out, req_id, term, label, &r);
+            try formatVerdictLine(server, gpa, out, req_id, term, label, &r);
             return false;
         },
         .scan => |path| {
@@ -904,7 +906,7 @@ fn scanPath(
         defer file.close(io);
         _ = server.total_scans.fetchAdd(1, .monotonic);
         const r = pipeline.scanFile(file, st, path);
-        try formatVerdictLine(gpa, out, req_id, term, path, &r);
+        try formatVerdictLine(server, gpa, out, req_id, term, path, &r);
         return;
     }
 
@@ -931,7 +933,7 @@ fn scanPath(
             const r = pipeline.scanFile(f, fst, full_path);
             if (r.verdict == .found) {
                 hits += 1;
-                try formatVerdictLine(gpa, out, req_id, term, full_path, &r);
+                try formatVerdictLine(server, gpa, out, req_id, term, full_path, &r);
                 if (mode == .stop_on_first) return;
             }
         }
@@ -1042,7 +1044,26 @@ fn formatSigName(eng: *const layerscan.Engine, sig: u32, buf: []u8) []const u8 {
     return "unknown";
 }
 
+/// Whether `r`'s limited verdict comes solely from a PCRE step-budget exhaustion (`regex_steps`)
+/// without any coverage-limit event (such as MaxScanSize, MaxFileSize, MaxFiles, MaxRecursion,
+/// MaxScanTime, ratio, memory, or verifier budget). Matches libclamav's PCRE2_ERROR_MATCHLIMIT
+/// semantics, where a single pathological backtracking PCRE subsig hitting its match limit does
+/// not turn an otherwise clean scan into a file-level limit error.
+fn isOnlyRegexStepsLimit(r: *const result_mod.Result) bool {
+    if (r.limitEvent() != .regex_steps) return false;
+    const non_coverage_mask: u32 =
+        result_mod.eventBit(.regex_steps) |
+        result_mod.eventBit(.byte_compare_bounds) |
+        result_mod.eventBit(.html_normalize) |
+        result_mod.eventBit(.html_notags) |
+        result_mod.eventBit(.script_normalize) |
+        result_mod.eventBit(.hash_incomplete) |
+        result_mod.eventBit(.import_cap);
+    return (r.events & ~non_coverage_mask) == 0;
+}
+
 fn formatVerdictLine(
+    server: *const Server,
     gpa: Allocator,
     out: *std.ArrayList(u8),
     req_id: ?u64,
@@ -1062,6 +1083,12 @@ fn formatVerdictLine(
             try appendReplyLine(gpa, out, req_id, term, msg);
         },
         .limited => {
+            if (!server.fail_closed or (!server.pcre_limit_fail_closed and isOnlyRegexStepsLimit(r))) {
+                const msg = try std.fmt.allocPrint(gpa, "{s}: OK", .{label});
+                defer gpa.free(msg);
+                try appendReplyLine(gpa, out, req_id, term, msg);
+                return;
+            }
             const msg = try std.fmt.allocPrint(gpa, "{s}: Limit exceeded. ERROR", .{label});
             defer gpa.free(msg);
             try appendReplyLine(gpa, out, req_id, term, msg);
@@ -1614,4 +1641,60 @@ test "clamd golden transcripts, INSTREAM 2048-byte chunks, StreamMaxLength, IDSE
         defer gpa.free(r_shut);
         try std.testing.expect(server.isShuttingDown());
     }
+}
+
+test "clamd verdict formatting treats regex_steps like libclamav while failing closed on coverage limits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var server: Server = .{
+        .gpa = gpa,
+        .io = io,
+        .store = undefined,
+        .db_dir = std.Io.Dir.cwd(),
+        .db_path = "",
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    // 1. Pure regex_steps limit -> OK by default (matches libclamav PCRE2_ERROR_MATCHLIMIT).
+    const r_regex_only: result_mod.Result = .{
+        .verdict = .limited,
+        .limit = @backingInt(limits_mod.Event.regex_steps),
+        .events = result_mod.eventBit(.regex_steps) | result_mod.eventBit(.html_normalize),
+    };
+    try formatVerdictLine(&server, gpa, &out, null, 0, "stream", &r_regex_only);
+    try std.testing.expectEqualStrings("stream: OK\x00", out.items);
+
+    // 2. When pcre_limit_fail_closed = true, regex_steps reports Limit exceeded. ERROR.
+    out.clearRetainingCapacity();
+    server.pcre_limit_fail_closed = true;
+    try formatVerdictLine(&server, gpa, &out, null, 0, "stream", &r_regex_only);
+    try std.testing.expectEqualStrings("stream: Limit exceeded. ERROR\x00", out.items);
+    server.pcre_limit_fail_closed = false;
+
+    // 3. regex_steps combined with a real coverage limit (scan_size) still fails closed.
+    out.clearRetainingCapacity();
+    const r_regex_and_scan_size: result_mod.Result = .{
+        .verdict = .limited,
+        .limit = @backingInt(limits_mod.Event.regex_steps),
+        .events = result_mod.eventBit(.regex_steps) | result_mod.eventBit(.scan_size),
+    };
+    try formatVerdictLine(&server, gpa, &out, null, 0, "stream", &r_regex_and_scan_size);
+    try std.testing.expectEqualStrings("stream: Limit exceeded. ERROR\x00", out.items);
+
+    // 4. Coverage limit (files / scan_size) fails closed when fail_closed = true, OK when false.
+    out.clearRetainingCapacity();
+    const r_files: result_mod.Result = .{
+        .verdict = .limited,
+        .limit = @backingInt(limits_mod.Event.files),
+        .events = result_mod.eventBit(.files),
+    };
+    try formatVerdictLine(&server, gpa, &out, null, 0, "stream", &r_files);
+    try std.testing.expectEqualStrings("stream: Limit exceeded. ERROR\x00", out.items);
+
+    out.clearRetainingCapacity();
+    server.fail_closed = false;
+    try formatVerdictLine(&server, gpa, &out, null, 0, "stream", &r_files);
+    try std.testing.expectEqualStrings("stream: OK\x00", out.items);
 }
