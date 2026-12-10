@@ -835,5 +835,223 @@
     }
    }
   ]
+ },
+ "clamav_full_idle_trim": {
+  "note": "Same sweep as clamav_full after zavd's workers began trimming once after 1 s idle (src/daemon/workers.zig). idle_post is sampled 15 s after the load.",
+  "rows": [
+   {
+    "workers": 1,
+    "runs": 1,
+    "idle_pre": {
+     "median": 1.8,
+     "min": 1.8,
+     "max": 1.8
+    },
+    "plateau": {
+     "median": 3.59,
+     "min": 3.59,
+     "max": 3.59
+    },
+    "max": {
+     "median": 8.28,
+     "min": 8.28,
+     "max": 8.28
+    },
+    "idle_post": {
+     "median": 3.25,
+     "min": 3.25,
+     "max": 3.25
+    },
+    "scans_per_worker_min": 4999,
+    "errors": 0,
+    "stats_live_max": 2
+   },
+   {
+    "workers": 2,
+    "runs": 1,
+    "idle_pre": {
+     "median": 2.74,
+     "min": 2.74,
+     "max": 2.74
+    },
+    "plateau": {
+     "median": 7.62,
+     "min": 7.62,
+     "max": 7.62
+    },
+    "max": {
+     "median": 13.42,
+     "min": 13.42,
+     "max": 13.42
+    },
+    "idle_post": {
+     "median": 6.16,
+     "min": 6.16,
+     "max": 6.16
+    },
+    "scans_per_worker_min": 3508,
+    "errors": 0,
+    "stats_live_max": 4
+   },
+   {
+    "workers": 4,
+    "runs": 1,
+    "idle_pre": {
+     "median": 4.51,
+     "min": 4.51,
+     "max": 4.51
+    },
+    "plateau": {
+     "median": 15.15,
+     "min": 15.15,
+     "max": 15.15
+    },
+    "max": {
+     "median": 19.48,
+     "min": 19.48,
+     "max": 19.48
+    },
+    "idle_post": {
+     "median": 11.21,
+     "min": 11.21,
+     "max": 11.21
+    },
+    "scans_per_worker_min": 3520,
+    "errors": 0,
+    "stats_live_max": 8
+   },
+   {
+    "workers": 8,
+    "runs": 1,
+    "idle_pre": {
+     "median": 8.07,
+     "min": 8.07,
+     "max": 8.07
+    },
+    "plateau": {
+     "median": 26.95,
+     "min": 26.95,
+     "max": 26.95
+    },
+    "max": {
+     "median": 44.91,
+     "min": 44.91,
+     "max": 44.91
+    },
+    "idle_post": {
+     "median": 20.84,
+     "min": 20.84,
+     "max": 20.84
+    },
+    "scans_per_worker_min": 2098,
+    "errors": 0,
+    "stats_live_max": 16
+   },
+   {
+    "workers": 16,
+    "runs": 1,
+    "idle_pre": {
+     "median": 15.16,
+     "min": 15.16,
+     "max": 15.16
+    },
+    "plateau": {
+     "median": 51.9,
+     "min": 51.9,
+     "max": 51.9
+    },
+    "max": {
+     "median": 68.18,
+     "min": 68.18,
+     "max": 68.18
+    },
+    "idle_post": {
+     "median": 39.75,
+     "min": 39.75,
+     "max": 39.75
+    },
+    "scans_per_worker_min": 1424,
+    "errors": 0,
+    "stats_live_max": 32
+   }
+  ],
+  "fits": {
+   "idle_pre/all": {
+    "slope_mib": 0.889,
+    "intercept_mib": 0.95,
+    "r2": 1.0,
+    "points": 5
+   },
+   "plateau/all": {
+    "slope_mib": 3.18,
+    "intercept_mib": 1.33,
+    "r2": 0.9986,
+    "points": 5
+   },
+   "max/all": {
+    "slope_mib": 4.077,
+    "intercept_mib": 5.57,
+    "r2": 0.9764,
+    "points": 5
+   },
+   "idle_post/all": {
+    "slope_mib": 2.417,
+    "intercept_mib": 1.26,
+    "r2": 0.9996,
+    "points": 5
+   }
+  },
+  "runs": [
+   {
+    "run": "n1-r1",
+    "workers": 1,
+    "idle_pre_bytes": 1892352,
+    "plateau_bytes": 3768320,
+    "max_bytes": 8683520,
+    "idle_post_bytes": 3407872,
+    "scans": 4999,
+    "scans_err": 0
+   },
+   {
+    "run": "n16-r1",
+    "workers": 16,
+    "idle_pre_bytes": 15892480,
+    "plateau_bytes": 54423552,
+    "max_bytes": 71491584,
+    "idle_post_bytes": 41676800,
+    "scans": 22798,
+    "scans_err": 0
+   },
+   {
+    "run": "n2-r1",
+    "workers": 2,
+    "idle_pre_bytes": 2871296,
+    "plateau_bytes": 7991296,
+    "max_bytes": 14073856,
+    "idle_post_bytes": 6459392,
+    "scans": 7016,
+    "scans_err": 0
+   },
+   {
+    "run": "n4-r1",
+    "workers": 4,
+    "idle_pre_bytes": 4730880,
+    "plateau_bytes": 15884288,
+    "max_bytes": 20426752,
+    "idle_post_bytes": 11759616,
+    "scans": 14081,
+    "scans_err": 0
+   },
+   {
+    "run": "n8-r1",
+    "workers": 8,
+    "idle_pre_bytes": 8458240,
+    "plateau_bytes": 28262400,
+    "max_bytes": 47087616,
+    "idle_post_bytes": 21852160,
+    "scans": 16790,
+    "scans_err": 0
+   }
+  ]
  }
 }

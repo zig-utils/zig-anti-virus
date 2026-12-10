@@ -148,9 +148,34 @@ Resident pages of the probe's scratch reservation, MiB, macOS figures. Linux agr
 1. **Per-worker steady state is 3.2 MiB on the full database under this mix** (plateau slope 3.19 MiB macOS, 3.23 MiB Linux, R^2 >= 0.99), against the 2.4 MiB plus regex scratch estimate. That slope is the whole process's cost per added worker, not scratch alone. In `zavd` at 8 workers under load, a worker holds 2.25 MiB (Linux) to 2.40 MiB (macOS) of scratch, 0.24 to 0.25 MiB of thread stack, and the C heap grows by about 0.38 MiB (Linux) and 0.67 MiB (macOS) per worker over idle: 2.9 and 3.3 MiB in all, close to the slopes. On Linux the scratch is 1.02 MiB of the fixed carve, 0.77 MiB of regex scratch and 0.46 MiB of per-scan region on average (0.12 to 1.14 MiB between workers). The 2.4 MiB figure is the fixed carve's reservation (2.32 MiB), not what is resident: 1.02 MiB of it is.
 2. **Regex scratch:** 0.65 to 0.66 MiB per worker from the moment the engine is bound (the idle slope is 0.90 MiB with the full database and 0.24 MiB without a regex section, a 0.66 MiB difference on both platforms, matching the probe and the daemon split), 0.77 MiB after a mix that runs PCRE subsigs, and bounded by the 6.00 MiB carve the database sizes. The loaded slope difference between the two databases (3.19 - 1.84 = 1.35 MiB on macOS) is consistent with the probe's difference: 0.77 MiB of regex scratch plus 0.56 MiB more of the fixed carve touched by real signatures.
 3. **Idle before any scan:** 0.9 MiB per worker on the full database (0.84 MiB of it scratch, in the daemon and in the probe), 0.24 MiB on the built-in one.
-4. **"Trimmed when idle" does not hold for `zavd` today.** `zavd`'s workers never call `Pipeline.trim`; only the C API's queue wires it, as an idle hook of `rt/pool.zig`, which `zavd` does not use. Between scans a worker only releases its scratch to the mark and keeps the pages. The daemon split shows it: 15 s after the load each worker still holds 2.24 MiB (Linux) and 2.40 MiB (macOS) of scratch, against 0.84 MiB before the load. Process totals after a longer idle vary and do not settle the question on their own: at 8 workers after 60 s, one Linux run fell from 28.60 to 23.76 MiB; on macOS one run rose from 29.50 to 31.11 MiB and a second fell from 28.92 to 23.86 MiB. In that second run, `vmmap` about 20 s into the idle still showed 2.05 to 2.81 MiB of scratch per worker and about 1.4 MiB in `malloc` regions, against 6.4 to 6.9 MiB of `malloc` 15 s after the load in the split runs, so the falls are most likely the C allocator returning heap. That was not tracked within one run. Had `Pipeline.trim` run, the probe shows a worker would keep 1.80 MiB on the full database (`Pipeline.trim` gives back only pages above the fixed and regex carves, which are larger than its 2 MiB `default_keep`) and 0.47 MiB on the built-in one.
+4. **"Trimmed when idle" did not hold for `zavd` in these runs** (now fixed; see [After the idle trim](#after-the-idle-trim)). `zavd`'s workers never called `Pipeline.trim`; only the C API's queue wires it, as an idle hook of `rt/pool.zig`, which `zavd` did not use. Between scans a worker only released its scratch to the mark and kept the pages. The daemon split shows it: 15 s after the load each worker still holds 2.24 MiB (Linux) and 2.40 MiB (macOS) of scratch, against 0.84 MiB before the load. Process totals after a longer idle vary and do not settle the question on their own: at 8 workers after 60 s, one Linux run fell from 28.60 to 23.76 MiB; on macOS one run rose from 29.50 to 31.11 MiB and a second fell from 28.92 to 23.86 MiB. In that second run, `vmmap` about 20 s into the idle still showed 2.05 to 2.81 MiB of scratch per worker and about 1.4 MiB in `malloc` regions, against 6.4 to 6.9 MiB of `malloc` 15 s after the load in the split runs, so the falls are most likely the C allocator returning heap. That was not tracked within one run. Had `Pipeline.trim` run, the probe shows a worker would keep 1.80 MiB on the full database (`Pipeline.trim` gives back only pages above the fixed and regex carves, which are larger than its 2 MiB `default_keep`) and 0.47 MiB on the built-in one.
 5. **Transient peaks:** the max-sample slope is higher than the plateau slope (3.34 MiB macOS, 4.18 MiB Linux). The likely causes are per-connection heap for in-flight `INSTREAM`s and, on Linux, spill-file pages that count as private-dirty until written back (0.05 to 3.05 MiB in the load snapshots); the peaks themselves were not broken down.
 6. **Shared part:** the intercepts (1.5 to 2.2 MiB loaded) are the engine and process state; database pages stay clean (RSS was about 200 MiB at idle on the full database, private-dirty under 3 MiB at one worker).
+
+### After the idle trim
+
+A `zavd` worker that has served a connection and then waits 1 s with nothing queued now calls `Pipeline.trim` once (`src/daemon/workers.zig`; the single-worker daemon does the same from its accept loop). The full-database sweep was rerun with that build: 2 runs per worker count on macOS, 1 on Linux, otherwise as above. Private-dirty 15 s after the load, MiB, median:
+
+| Workers | macOS before | macOS after | Linux before | Linux after |
+|---:|---:|---:|---:|---:|
+| 1 | 5.19 | 4.73 | 4.26 | 3.25 |
+| 2 | 8.67 | 7.26 | 6.93 | 6.16 |
+| 4 | 13.55 | 10.63 | 14.11 | 11.21 |
+| 8 | 25.09 | 24.42 | 25.46 | 20.84 |
+| 16 | 46.94 | 40.87 | 48.33 | 39.75 |
+
+| Fit, 15 s after the load (MiB) | Slope per worker | Intercept | R^2 |
+|---|---:|---:|---:|
+| macOS before | 2.91 | 2.33 | 0.9664 |
+| macOS after | **2.46** | 2.33 | 0.9608 |
+| Linux before | 2.94 | 1.60 | 0.9984 |
+| Linux after | **2.42** | 1.26 | 0.9996 |
+
+- The trim gives back 0.45 MiB (macOS) and 0.52 MiB (Linux) per worker, the size of the per-scan region the daemon split measured (0.45 to 0.51 MiB). That is all a trim can return: `Pipeline.trim` keeps everything below `Pipeline.base`, the fixed and regex carves (1.8 MiB resident on the full database), because the next scan needs them.
+- What a worker still holds when idle is those carves, its thread stack, and its share of the C heap. Before the first scan it holds 0.9 MiB, so the carves' first-scan growth (1.02 MiB of the fixed carve against 0.19, 0.77 MiB of regex scratch against 0.65) stays resident.
+- The loaded figures did not change: plateau slopes 3.25 (macOS) and 3.18 MiB (Linux) against 3.19 and 3.23 before, and idle-before-scan slopes 0.90 and 0.89, within the spread of the first sweep.
+- The macOS fit is looser at 8 workers (24.42 MiB after, 25.09 before), where the swapping host made the first sweep vary most too.
+- Result files: `clamav_full_idle_trim` in both result JSONs.
 
 ### Caveats
 
