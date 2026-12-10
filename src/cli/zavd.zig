@@ -9,6 +9,7 @@ const posix = std.posix;
 const zav = @import("zav");
 const clamd = zav.daemon.clamd_proto;
 const clamd_conf = zav.daemon.clamd_conf;
+const workers = zav.daemon.workers;
 
 pub const std_options: std.Options = .{
     // Drop std's 256 KiB per-thread sigaltstack in ReleaseFast/ReleaseSmall (saving ~256 KiB of
@@ -193,7 +194,7 @@ pub fn runArgs(init: std.process.Init, args: []const [:0]const u8) !void {
         try openTcpListener(effective_tcp.?);
     defer _ = c.close(listen_fd);
 
-    var queue = try ConnQueue.init(gpa, queue_cap);
+    var queue = try workers.ConnQueue.init(gpa, queue_cap);
     defer queue.deinit(gpa);
 
     const limits = cfg.toLimits();
@@ -206,13 +207,18 @@ pub fn runArgs(init: std.process.Init, args: []const [:0]const u8) !void {
         pipeline.limits = limits;
         pipeline.budget = &shared_budget;
 
+        var idle: workers.IdleTrim = .{};
         while (!server.isShuttingDown()) {
-            const client_fd = acceptWithShutdown(listen_fd, &server) orelse continue;
+            const client_fd = acceptWithShutdown(listen_fd, &server) orelse {
+                idle.tick(io, pipeline);
+                continue;
+            };
             if (client_fd < 0) break;
             defer _ = c.close(client_fd);
             _ = server.active_threads.fetchAdd(1, .acq_rel);
             defer _ = server.active_threads.fetchSub(1, .acq_rel);
             clamd.handleConnection(&server, client_fd, 0, pipeline) catch {};
+            idle.served(io);
         }
         return;
     }
@@ -258,7 +264,7 @@ const WorkerArgs = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     server: *clamd.Server,
-    queue: *ConnQueue,
+    queue: *workers.ConnQueue,
     shared_budget: *zav.engine.budget.Budget,
     limits: zav.engine.limits.Limits,
     worker_id: usize,
@@ -274,81 +280,8 @@ fn workerMain(a: *const WorkerArgs) void {
     defer pipeline.deinit();
     pipeline.limits = a.limits;
     pipeline.budget = a.shared_budget;
-
-    while (a.queue.pop(a.io, a.server)) |client_fd| {
-        defer _ = c.close(client_fd);
-        _ = a.server.active_threads.fetchAdd(1, .acq_rel);
-        defer _ = a.server.active_threads.fetchSub(1, .acq_rel);
-        clamd.handleConnection(a.server, client_fd, a.worker_id, pipeline) catch {};
-        if (a.server.isShuttingDown()) {
-            a.queue.close(a.io);
-            break;
-        }
-    }
+    workers.serve(a.server, a.queue, pipeline, a.worker_id, .{});
 }
-
-const ConnQueue = struct {
-    mu: std.Io.Mutex = .init,
-    not_empty: std.Io.Condition = .init,
-    not_full: std.Io.Condition = .init,
-    ring: []posix.fd_t,
-    head: usize = 0,
-    tail: usize = 0,
-    len: usize = 0,
-    closed: bool = false,
-
-    fn init(gpa: std.mem.Allocator, cap: usize) !ConnQueue {
-        return .{ .ring = try gpa.alloc(posix.fd_t, @max(cap, 16)) };
-    }
-
-    fn deinit(q: *ConnQueue, gpa: std.mem.Allocator) void {
-        while (q.len > 0) {
-            const fd = q.ring[q.head];
-            q.head = (q.head + 1) % q.ring.len;
-            q.len -= 1;
-            _ = c.close(fd);
-        }
-        gpa.free(q.ring);
-    }
-
-    fn push(q: *ConnQueue, io: std.Io, fd: posix.fd_t, server: *clamd.Server) bool {
-        q.mu.lockUncancelable(io);
-        defer q.mu.unlock(io);
-        while (q.len == q.ring.len and !q.closed and !server.isShuttingDown()) {
-            q.not_full.waitUncancelable(io, &q.mu);
-        }
-        if (q.closed or server.isShuttingDown()) return false;
-        q.ring[q.tail] = fd;
-        q.tail = (q.tail + 1) % q.ring.len;
-        q.len += 1;
-        server.queue_items.store(@intCast(q.len), .release);
-        q.not_empty.signal(io);
-        return true;
-    }
-
-    fn pop(q: *ConnQueue, io: std.Io, server: *clamd.Server) ?posix.fd_t {
-        q.mu.lockUncancelable(io);
-        defer q.mu.unlock(io);
-        while (q.len == 0 and !q.closed and !server.isShuttingDown()) {
-            q.not_empty.waitUncancelable(io, &q.mu);
-        }
-        if (q.len == 0) return null;
-        const fd = q.ring[q.head];
-        q.head = (q.head + 1) % q.ring.len;
-        q.len -= 1;
-        server.queue_items.store(@intCast(q.len), .release);
-        q.not_full.signal(io);
-        return fd;
-    }
-
-    fn close(q: *ConnQueue, io: std.Io) void {
-        q.mu.lockUncancelable(io);
-        q.closed = true;
-        q.not_empty.broadcast(io);
-        q.not_full.broadcast(io);
-        q.mu.unlock(io);
-    }
-};
 
 fn acceptWithShutdown(listen_fd: posix.fd_t, server: *clamd.Server) ?posix.fd_t {
     var pfd = [_]posix.pollfd{.{ .fd = listen_fd, .events = posix.POLL.IN, .revents = 0 }};
