@@ -707,6 +707,11 @@ pub const LiveClient = struct {
         try DynamicLib.mapClientResult(self.lib.es_new_client(&client, &handler_block));
         const cl = client orelse return error.ClientInitFailed;
         errdefer _ = self.lib.es_delete_client(cl);
+        // Messages arrive on the handler queue as soon as es_subscribe takes effect, before it
+        // returns, and `respond` needs the client to answer them. Set after subscribing, a message
+        // in that window went unanswered and the kernel killed the client at its deadline.
+        self.client = cl;
+        errdefer self.client = null;
 
         if (self.sys.selfAuditToken()) |token| _ = self.lib.es_mute_process(cl, &token);
         for (processor.opts.excludes) |prefix| {
@@ -717,7 +722,6 @@ pub const LiveClient = struct {
             _ = self.lib.es_mute_path(cl, buf[0..prefix.len :0], ES_MUTE_PATH_TYPE_PREFIX);
         }
         if (self.lib.es_subscribe(cl, &events, events.len) != 0) return error.ClientInitFailed;
-        self.client = cl;
     }
 
     pub fn stop(self: *LiveClient) void {
@@ -1356,4 +1360,88 @@ test "endpoint security queues closes to a worker thread and drops them when the
     worker.stop();
     try testing.expectEqual(@as(u64, CloseWorker.capacity), proc.stats.notify_infected.load(.monotonic));
     try testing.expect(!worker.push(500, eicar_path));
+}
+
+test "endpoint security answers a message delivered before es_subscribe returns" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var comp = Compiler.init(gpa);
+    defer comp.deinit();
+    try comp.addBuiltin();
+    _ = try comp.write(io, tmp.dir, "race.zavdb", .{ .db_version = 1 });
+    var engine = try @import("../engine/layerscan.zig").Engine.open(gpa, io, tmp.dir, "race.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const pipeline = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer pipeline.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "clean.txt", .data = "ordinary text file\n" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_abs = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const clean_path = try std.fmt.allocPrint(gpa, "{s}/clean.txt", .{dir_abs});
+    defer gpa.free(clean_path);
+
+    const Race = struct {
+        var client_word: u8 = 0;
+        var answered: u32 = 0;
+        var msg: EsMessage = undefined;
+        fn newClient(out: *?*anyopaque, _: *const anyopaque) callconv(.c) u32 {
+            out.* = &client_word;
+            return ES_NEW_CLIENT_RESULT_SUCCESS;
+        }
+        // The kernel may deliver as soon as the subscription takes effect, before this returns.
+        fn subscribe(cl: *anyopaque, _: [*]const u32, _: u32) callconv(.c) u32 {
+            handler_block.invoke(&handler_block, cl, &msg);
+            return 0;
+        }
+        fn respondFlags(_: *anyopaque, _: *const anyopaque, _: u32, _: bool) callconv(.c) u32 {
+            answered += 1;
+            return 0;
+        }
+        fn respondAuth(_: *anyopaque, _: *const anyopaque, _: u32, _: bool) callconv(.c) u32 {
+            answered += 1;
+            return 0;
+        }
+    };
+
+    var file: EsFile = .{ .path = .{ .length = clean_path.len, .data = clean_path.ptr }, .path_truncated = false };
+    var opener: EsProcess = std.mem.zeroes(EsProcess);
+    opener.audit_token.val[5] = 500;
+    Race.msg = std.mem.zeroes(EsMessage);
+    Race.msg.process = &opener;
+    Race.msg.action_type = ES_ACTION_TYPE_AUTH;
+    Race.msg.event_type = ES_EVENT_TYPE_AUTH_OPEN;
+    Race.msg.event = .{ .open = .{ .fflag = 1, .file = &file } };
+    FakeEs.now = 1_000_000_000;
+    Race.msg.deadline = FakeEs.now + 30 * std.time.ns_per_s;
+
+    var dummy: u8 = 0;
+    var live: LiveClient = .{
+        .lib = .{
+            .handle = &dummy,
+            .es_respond_auth_result = Race.respondAuth,
+            .es_respond_flags_result = Race.respondFlags,
+            .es_subscribe = Race.subscribe,
+            .es_mute_path = FakeEs.unusedMute,
+            .es_delete_client = FakeEs.unusedDelete,
+            .es_new_client = Race.newClient,
+            .es_mute_process = FakeEs.unusedMuteProcess,
+        },
+        .sys = .{
+            .handle = &dummy,
+            .mach_absolute_time = FakeEs.machNow,
+            .mach_timebase_info = FakeEs.timebase,
+            .task_info = FakeEs.taskInfo,
+            .mach_task_self = &FakeEs.task_self,
+            .global_block_isa = &FakeEs.isa_word,
+        },
+        .io = io,
+        .pipeline = pipeline,
+    };
+    var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = live.backend() };
+    try live.start(&proc);
+    defer live.stop();
+    try testing.expectEqual(@as(u32, 1), Race.answered);
+    try testing.expectEqual(@as(u64, 1), proc.stats.auth_allowed_cached.load(.monotonic));
 }
