@@ -244,6 +244,12 @@ pub fn main(init: std.process.Init) !u8 {
     // Never scan our own log and status files on close.
     try excludes.append(gpa, std.fs.path.dirname(cfg.log) orelse cfg.log);
 
+    // Clean verdicts by file version (about 1 MiB), so a file the kernel asks about again for
+    // another program is answered without a second scan (see `es.VerdictCache`).
+    const verdicts = try gpa.create(es.VerdictCache);
+    defer gpa.destroy(verdicts);
+    verdicts.* = .{};
+
     var proc: es.Processor = .{
         .opts = .{
             .excludes = excludes.items,
@@ -253,6 +259,7 @@ pub fn main(init: std.process.Init) !u8 {
         },
         .self_pid = std.c.getpid(),
         .backend = live.backend(),
+        .cache = verdicts,
     };
 
     // Closes are scanned on worker threads, each with a pipeline of its own, so a slow scan never

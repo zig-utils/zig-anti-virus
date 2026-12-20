@@ -32,6 +32,7 @@ pub const supported = builtin.os.tag == .macos;
 pub const ES_EVENT_TYPE_AUTH_EXEC: u32 = 0;
 pub const ES_EVENT_TYPE_AUTH_OPEN: u32 = 1;
 pub const ES_EVENT_TYPE_NOTIFY_CLOSE: u32 = 12;
+pub const ES_EVENT_TYPE_NOTIFY_MMAP: u32 = 20;
 
 pub const ES_AUTH_RESULT_ALLOW: u32 = 0;
 pub const ES_AUTH_RESULT_DENY: u32 = 1;
@@ -131,6 +132,8 @@ pub const Stats = struct {
     notify_dropped: std.atomic.Value(u64) = .init(0),
     /// Modified-file closes merged into a close of the same path still waiting in the queue.
     notify_coalesced: std.atomic.Value(u64) = .init(0),
+    /// AUTH events answered from `VerdictCache` with no scan.
+    verdict_cache_hits: std.atomic.Value(u64) = .init(0),
     /// Microseconds spent scanning for AUTH answers, for closes, and in the ES handler as a
     /// whole: where the helper's CPU goes.
     auth_scan_us: std.atomic.Value(u64) = .init(0),
@@ -146,10 +149,111 @@ pub const Event = struct {
     remaining_deadline_ms: u32,
     /// Opaque pointer to the underlying `es_message_t` when driven by libEndpointSecurity.
     raw_msg: ?*const anyopaque = null,
+    /// The version of the regular file the message names, from its own `es_file_t` stat.
+    key: ?FileKey = null,
+};
+
+/// One version of one regular file: its device and inode, size, and modification and change
+/// times. A write through a descriptor moves the change time, which no caller can set back, so a
+/// later version never has the key of an earlier one. Writes through a shared mapping move it
+/// only when the pages are written back; `VerdictCache` hears of those mappings instead.
+pub const FileKey = struct {
+    dev: i64,
+    ino: u64,
+    size: i64,
+    mtime: [2]i64,
+    ctime: [2]i64,
+
+    pub fn eql(a: FileKey, b: FileKey) bool {
+        return std.meta.eql(a, b);
+    }
+
+    fn hash(k: FileKey) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&[2]u64{ @bitCast(k.dev), k.ino }));
+    }
+
+    /// The key of a regular file's stat, or null for anything else.
+    pub fn of(st: *const c.Stat) ?FileKey {
+        if (comptime !supported) return null;
+        if (st.mode & c.S.IFMT != c.S.IFREG) return null;
+        return .{
+            .dev = st.dev,
+            .ino = st.ino,
+            .size = st.size,
+            .mtime = .{ st.mtimespec.sec, st.mtimespec.nsec },
+            .ctime = .{ st.ctimespec.sec, st.ctimespec.nsec },
+        };
+    }
+};
+
+/// Clean verdicts the helper keeps itself, by file version (`FileKey`).
+///
+/// The kernel's own AUTH cache holds an answer per executable and file, so every new program that
+/// opens a file asks again, and a scan per ask was most of the helper's CPU. This cache answers
+/// those in place. It is in memory only, set-associative, and evicts round-robin within a set.
+///
+/// An entry is a file version the helper read itself: inserted only when the descriptor it
+/// scanned had the message's key before and after the read, on a local filesystem. A modified
+/// close forgets the file. A shared writable mapping (`NOTIFY_MMAP`) can change the bytes before
+/// the change time moves, so a mapped file is forgotten and held uncacheable while it stays in
+/// the uncacheable table. Accessed only from the ES handler queue, so it takes no lock.
+pub const VerdictCache = struct {
+    pub const sets = 4096;
+    pub const ways = 4;
+    const volatile_sets = 1024;
+
+    entries: [sets][ways]?FileKey = @splat(@splat(null)),
+    next_way: [sets]u8 = @splat(0),
+    uncacheable: [volatile_sets][ways]?[2]u64 = @splat(@splat(null)),
+    next_uncacheable: [volatile_sets]u8 = @splat(0),
+
+    pub fn contains(vc: *const VerdictCache, k: FileKey) bool {
+        for (vc.entries[k.hash() % sets]) |e| if (e) |x| if (x.eql(k)) return true;
+        return false;
+    }
+
+    pub fn insert(vc: *VerdictCache, k: FileKey) void {
+        if (vc.isUncacheable(k)) return;
+        const set = k.hash() % sets;
+        for (&vc.entries[set]) |*e| if (e.* == null or e.*.?.dev == k.dev and e.*.?.ino == k.ino) {
+            e.* = k;
+            return;
+        };
+        vc.entries[set][vc.next_way[set]] = k;
+        vc.next_way[set] = (vc.next_way[set] + 1) % ways;
+    }
+
+    /// Drop every version of the file.
+    pub fn forget(vc: *VerdictCache, k: FileKey) void {
+        for (&vc.entries[k.hash() % sets]) |*e| if (e.*) |x| if (x.dev == k.dev and x.ino == k.ino) {
+            e.* = null;
+        };
+    }
+
+    /// Forget the file and keep it out until the table needs its slot for another.
+    pub fn markUncacheable(vc: *VerdictCache, k: FileKey) void {
+        vc.forget(k);
+        if (vc.isUncacheable(k)) return;
+        const set = k.hash() % volatile_sets;
+        vc.uncacheable[set][vc.next_uncacheable[set]] = .{ @bitCast(k.dev), k.ino };
+        vc.next_uncacheable[set] = (vc.next_uncacheable[set] + 1) % ways;
+    }
+
+    fn isUncacheable(vc: *const VerdictCache, k: FileKey) bool {
+        const id: [2]u64 = .{ @bitCast(k.dev), k.ino };
+        for (vc.uncacheable[k.hash() % volatile_sets]) |e| if (e) |x| if (x[0] == id[0] and x[1] == id[1]) return true;
+        return false;
+    }
+
+    pub fn clear(vc: *VerdictCache) void {
+        vc.* = .{};
+    }
 };
 
 pub const ScanOutcome = union(enum) {
-    clean,
+    /// Clean. The key is the version read, when it can be cached: a regular file on a local
+    /// filesystem whose descriptor kept one version through the scan.
+    clean: ?FileKey,
     infected: []const u8,
     timed_out,
     err,
@@ -200,6 +304,8 @@ pub const Processor = struct {
     self_pid: i32,
     backend: Backend,
     stats: Stats = .{},
+    /// Clean verdicts by file version; null scans every AUTH event the kernel asks about.
+    cache: ?*VerdictCache = null,
 
     /// The event comes from a muted process or names an excluded path: answered without a scan.
     pub fn ignores(p: *const Processor, ev: Event) bool {
@@ -221,6 +327,11 @@ pub const Processor = struct {
         if (is_auth) {
             const t0: i96 = Io.Clock.awake.now(io).toNanoseconds();
             _ = p.stats.auth_events.fetchAdd(1, .monotonic);
+            if (p.cache) |vc| if (ev.key) |k| if (vc.contains(k)) {
+                _ = p.stats.verdict_cache_hits.fetchAdd(1, .monotonic);
+                p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
+                return;
+            };
             const budget_ms = computeScanBudgetMs(ev.remaining_deadline_ms, p.opts);
             if (budget_ms == 0) {
                 p.respondDeadline(ev, 0);
@@ -230,7 +341,9 @@ pub const Processor = struct {
             const elapsed_us: u64 = @intCast(@max(0, @divFloor(Io.Clock.awake.now(io).toNanoseconds() - t0, 1000)));
             _ = p.stats.auth_scan_us.fetchAdd(elapsed_us, .monotonic);
             switch (outcome) {
-                .clean => {
+                .clean => |read| {
+                    // Kept only when the bytes read are the version the message names.
+                    if (p.cache) |vc| if (ev.key) |k| if (read) |r| if (r.eql(k)) vc.insert(k);
                     _ = p.stats.auth_allowed_cached.fetchAdd(1, .monotonic);
                     p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
                     p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .allowed_cached, .elapsed_us = elapsed_us });
@@ -298,7 +411,8 @@ pub const Processor = struct {
 pub const SF_DATALESS: u32 = 0x40000000;
 
 const OpenForScan = union(enum) {
-    file: Io.File,
+    /// The open descriptor and its own stat.
+    file: struct { file: Io.File, st: c.Stat },
     /// Not a regular file (a directory, FIFO, socket or device): no contents to scan.
     not_file,
     /// A file-provider placeholder: its contents are not on disk yet.
@@ -314,7 +428,7 @@ const OpenForScan = union(enum) {
 /// open itself is O_NONBLOCK in case a FIFO is swapped in between the two.
 fn openForScan(io: Io, path: []const u8) OpenForScan {
     if (comptime builtin.os.tag == .windows) {
-        return .{ .file = Io.Dir.openFileAbsolute(io, path, .{}) catch return .err };
+        return .{ .file = .{ .file = Io.Dir.openFileAbsolute(io, path, .{}) catch return .err, .st = undefined } };
     }
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= buf.len) return .err;
@@ -331,7 +445,53 @@ fn openForScan(io: Io, path: []const u8) OpenForScan {
         _ = c.close(fd);
         return not_scannable;
     }
-    return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
+    return .{ .file = .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .st = st } };
+}
+
+/// `struct statfs` (<sys/mount.h>, 64-bit inode layout), for its `f_flags`.
+const StatFs = extern struct {
+    bsize: u32,
+    iosize: i32,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [2]i32,
+    owner: u32,
+    fs_type: u32,
+    flags: u32,
+    fssubtype: u32,
+    fstypename: [16]u8,
+    mntonname: [1024]u8,
+    mntfromname: [1024]u8,
+    flags_ext: u32,
+    reserved: [7]u32,
+};
+const MNT_LOCAL: u32 = 0x00001000;
+extern "c" fn fstatfs(fd: c.fd_t, buf: *StatFs) c_int;
+extern "c" fn @"fstatfs$INODE64"(fd: c.fd_t, buf: *StatFs) c_int;
+
+/// The descriptor is on a local filesystem, where every write to the file goes through this
+/// kernel and moves its change time. A network filesystem can serve another machine's write
+/// under the old attributes for a while.
+fn onLocalFs(fd: c.fd_t) bool {
+    if (comptime !supported) return false;
+    var sfs: StatFs = undefined;
+    const rc = if (comptime builtin.cpu.arch == .x86_64) @"fstatfs$INODE64"(fd, &sfs) else fstatfs(fd, &sfs);
+    return rc == 0 and sfs.flags & MNT_LOCAL != 0;
+}
+
+/// The key a clean scan may be cached under: the descriptor's version before the read, if it was
+/// still that version after it and the file is on a local filesystem.
+fn readKey(fd: c.fd_t, before: *const c.Stat) ?FileKey {
+    if (comptime !supported) return null;
+    const k = FileKey.of(before) orelse return null;
+    var after: c.Stat = undefined;
+    if (c.fstat(fd, &after) != 0) return null;
+    const k2 = FileKey.of(&after) orelse return null;
+    if (!k.eql(k2) or !onLocalFs(fd)) return null;
+    return k;
 }
 
 /// Null for a regular file whose contents are on disk; otherwise why it is not scanned.
@@ -343,23 +503,24 @@ fn classify(st: c.Stat) ?OpenForScan {
 
 /// Scan a file path through `Pipeline.scanFile` within `budget_ms`.
 pub fn scanFilePath(io: Io, pipeline: *scan_mod.Pipeline, path: []const u8, budget_ms: u32, name_buf: *[128]u8) ScanOutcome {
-    const file = switch (openForScan(io, path)) {
+    const opened = switch (openForScan(io, path)) {
         .file => |f| f,
         // Clean, so cached: the kernel drops the entry if it changes, and opens of directories
         // are a large share of all AUTH_OPEN traffic.
-        .not_file => return .clean,
+        .not_file => return .{ .clean = null },
         .placeholder => return .skipped,
         .err => return .err,
     };
+    const file = opened.file;
     defer file.close(io);
     const stat = file.stat(io) catch return .err;
-    if (stat.kind != .file) return .clean;
+    if (stat.kind != .file) return .{ .clean = null };
     const saved = pipeline.limits.max_scan_time_ms;
     defer pipeline.limits.max_scan_time_ms = saved;
     if (budget_ms > 0) pipeline.limits.max_scan_time_ms = budget_ms;
     const res = pipeline.scanFile(file, stat, path);
     switch (res.verdict) {
-        .clean => return .clean,
+        .clean => return .{ .clean = if (comptime supported) readKey(file.handle, &opened.st) else null },
         .found => {
             const txt = res.nameText();
             const n = @min(txt.len, name_buf.len);
@@ -368,7 +529,7 @@ pub fn scanFilePath(io: Io, pipeline: *scan_mod.Pipeline, path: []const u8, budg
         },
         .limited => {
             if (res.limitEvent() == .scan_time) return .timed_out;
-            return .clean;
+            return .{ .clean = null };
         },
     }
 }
@@ -471,7 +632,14 @@ pub const EsStringToken = extern struct {
 pub const EsFile = extern struct {
     path: EsStringToken,
     path_truncated: bool,
+    stat: EsStat = std.mem.zeroes(EsStat),
 };
+
+/// `struct stat` inside `es_file_t`.
+pub const EsStat = if (supported) c.Stat else extern struct { bytes: [144]u8 };
+
+const PROT_WRITE: i32 = 0x02;
+const MAP_SHARED: i32 = 0x0001;
 
 pub const EsProcess = extern struct {
     audit_token: AuditToken,
@@ -505,6 +673,7 @@ pub const EsMessage = extern struct {
         exec: extern struct { target: *const EsProcess },
         open: extern struct { fflag: i32, file: *const EsFile },
         close: extern struct { modified: bool, target: *const EsFile },
+        mmap: extern struct { protection: i32, max_protection: i32, flags: i32, file_pos: u64, source: *const EsFile },
     },
 };
 
@@ -543,7 +712,17 @@ pub fn eventFromMessage(msg: *const EsMessage, now_mach: u64, tb: Timebase) ?Eve
         .path = path,
         .remaining_deadline_ms = if (kind == .notify_close) 0 else remainingDeadlineMs(msg.deadline, now_mach, tb),
         .raw_msg = msg,
+        .key = if (comptime supported) FileKey.of(&file.stat) else null,
     };
+}
+
+/// A `NOTIFY_MMAP` that can write the file through shared pages: its key, else null.
+pub fn writableMapping(msg: *const EsMessage) ?FileKey {
+    if (comptime !supported) return null;
+    if (msg.event_type != ES_EVENT_TYPE_NOTIFY_MMAP) return null;
+    const m = msg.event.mmap;
+    if (m.max_protection & PROT_WRITE == 0 or m.flags & MAP_SHARED == 0) return null;
+    return FileKey.of(&m.source.stat);
 }
 
 /// libSystem pieces the live client needs, resolved at run time like libEndpointSecurity.
@@ -753,7 +932,7 @@ pub const LiveClient = struct {
     close_worker: ?*CloseWorker = null,
     sig_buf: [128]u8 = undefined,
 
-    pub const events = [_]u32{ ES_EVENT_TYPE_AUTH_EXEC, ES_EVENT_TYPE_AUTH_OPEN, ES_EVENT_TYPE_NOTIFY_CLOSE };
+    pub const events = [_]u32{ ES_EVENT_TYPE_AUTH_EXEC, ES_EVENT_TYPE_AUTH_OPEN, ES_EVENT_TYPE_NOTIFY_CLOSE, ES_EVENT_TYPE_NOTIFY_MMAP };
 
     pub fn init(io: Io, pipeline: *scan_mod.Pipeline) DynamicLib.Error!LiveClient {
         var lib = try DynamicLib.open();
@@ -822,7 +1001,13 @@ pub const LiveClient = struct {
         const proc = self.processor orelse return;
         const t0: i96 = Io.Clock.awake.now(self.io).toNanoseconds();
         defer _ = proc.stats.handler_us.fetchAdd(@intCast(@max(0, @divFloor(Io.Clock.awake.now(self.io).toNanoseconds() - t0, 1000))), .monotonic);
+        if (msg.event_type == ES_EVENT_TYPE_NOTIFY_MMAP) {
+            if (proc.cache) |vc| if (writableMapping(msg)) |k| vc.markUncacheable(k);
+            return;
+        }
         if (eventFromMessage(msg, self.sys.mach_absolute_time(), self.timebase)) |ev| {
+            // A modified file's cached verdict is for a version it no longer is.
+            if (ev.kind == .notify_close) if (proc.cache) |vc| if (ev.key) |k| vc.forget(k);
             if (ev.kind == .notify_close) if (self.close_worker) |worker| {
                 // Filtered here, so closes that would never be scanned take no queue slot.
                 if (proc.ignores(ev)) {
@@ -910,6 +1095,7 @@ pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, p
         .skipped = stats.auth_skipped.load(.monotonic),
         .notify_dropped = stats.notify_dropped.load(.monotonic),
         .notify_coalesced = stats.notify_coalesced.load(.monotonic),
+        .verdict_cache_hits = stats.verdict_cache_hits.load(.monotonic),
         .auth_scan_us = stats.auth_scan_us.load(.monotonic),
         .close_scan_us = stats.close_scan_us.load(.monotonic),
         .handler_us = stats.handler_us.load(.monotonic),
@@ -1363,9 +1549,9 @@ test "endpoint security scans never open a FIFO or a device, and allow a placeho
     // A FIFO nobody writes to: a plain open would wait here forever. Neither it nor a device has
     // contents to scan, so both are clean (and so cached), as directories are.
     var name: [128]u8 = undefined;
-    try testing.expectEqual(ScanOutcome.clean, scanFilePath(io, pipeline, fifo_path, 250, &name));
-    try testing.expectEqual(ScanOutcome.clean, scanFilePath(io, pipeline, "/dev/null", 250, &name));
-    try testing.expectEqual(ScanOutcome.clean, scanFilePath(io, pipeline, dir_abs, 250, &name));
+    try testing.expectEqual(ScanOutcome{ .clean = null }, scanFilePath(io, pipeline, fifo_path, 250, &name));
+    try testing.expectEqual(ScanOutcome{ .clean = null }, scanFilePath(io, pipeline, "/dev/null", 250, &name));
+    try testing.expectEqual(ScanOutcome{ .clean = null }, scanFilePath(io, pipeline, dir_abs, 250, &name));
     const missing = try std.fmt.allocPrint(gpa, "{s}/missing", .{dir_abs});
     defer gpa.free(missing);
     try testing.expectEqual(ScanOutcome.err, scanFilePath(io, pipeline, missing, 250, &name));
@@ -1604,4 +1790,126 @@ test "endpoint security answers a message delivered before es_subscribe returns"
     try testing.expectEqual(@as(usize, 2), Race.mute_count);
     try testing.expect(Race.muted("/private/var/vm", ES_MUTE_PATH_TYPE_TARGET_PREFIX));
     try testing.expect(Race.muted("/System/Library/Frameworks/", ES_MUTE_PATH_TYPE_PREFIX));
+}
+
+fn testKey(path: []const u8) !?FileKey {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    var st: c.Stat = undefined;
+    if (c.stat(buf[0..path.len :0], &st) != 0) return error.StatFailed;
+    return FileKey.of(&st);
+}
+
+test "endpoint security verdict cache answers repeat opens and never outlives the version it read" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var comp = Compiler.init(gpa);
+    defer comp.deinit();
+    try comp.addBuiltin();
+    _ = try comp.write(io, tmp.dir, "vc.zavdb", .{ .db_version = 1 });
+    var engine = try @import("../engine/layerscan.zig").Engine.open(gpa, io, tmp.dir, "vc.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const pipeline = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer pipeline.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tool", .data = "#!/bin/sh\necho ok\n" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_abs = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const path = try std.fmt.allocPrint(gpa, "{s}/tool", .{dir_abs});
+    defer gpa.free(path);
+
+    var mock: MockEs = .{ .io = io, .pipeline = pipeline, .gpa = gpa };
+    defer mock.deinit();
+    const vc = try gpa.create(VerdictCache);
+    defer gpa.destroy(vc);
+    vc.* = .{};
+    var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = mock.backend(), .cache = vc };
+
+    // First open scans and keeps the version it read; the next is answered without a scan.
+    const v1 = (try testKey(path)).?;
+    proc.handleEvent(io, .{ .kind = .auth_open, .pid = 9, .path = path, .remaining_deadline_ms = 5000, .key = v1 });
+    try testing.expect(vc.contains(v1));
+    proc.handleEvent(io, .{ .kind = .auth_exec, .pid = 10, .path = path, .remaining_deadline_ms = 5000, .key = v1 });
+    try testing.expectEqual(@as(u64, 1), proc.stats.verdict_cache_hits.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), proc.stats.auth_allowed_cached.load(.monotonic));
+    try testing.expectEqual(@as(usize, 2), mock.replies.items.len);
+    try testing.expect(mock.replies.items[1].cache and mock.replies.items[1].result == ES_AUTH_RESULT_ALLOW);
+
+    // Rewritten in place, it is a new version: scanned again and denied.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tool", .data = builtin_rules.eicar });
+    const v2 = (try testKey(path)).?;
+    try testing.expect(!v1.eql(v2));
+    proc.handleEvent(io, .{ .kind = .auth_exec, .pid = 11, .path = path, .remaining_deadline_ms = 5000, .key = v2 });
+    try testing.expectEqual(@as(u64, 1), proc.stats.auth_denied.load(.monotonic));
+    try testing.expect(!vc.contains(v2));
+
+    // A message naming one version while the path now holds another is scanned, never cached:
+    // the clean bytes read are not the version the message names.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tool", .data = "plain text again, longer than before\n" });
+    proc.handleEvent(io, .{ .kind = .auth_open, .pid = 12, .path = path, .remaining_deadline_ms = 5000, .key = v2 });
+    try testing.expect(!vc.contains(v2));
+    try testing.expectEqual(@as(u64, 1), proc.stats.verdict_cache_hits.load(.monotonic));
+
+    // A modified close forgets the file, and a writable shared mapping keeps it out.
+    const v3 = (try testKey(path)).?;
+    proc.handleEvent(io, .{ .kind = .auth_open, .pid = 13, .path = path, .remaining_deadline_ms = 5000, .key = v3 });
+    try testing.expect(vc.contains(v3));
+    vc.forget(v3);
+    try testing.expect(!vc.contains(v3));
+
+    var file: EsFile = .{ .path = .{ .length = path.len, .data = path.ptr }, .path_truncated = false };
+    file.stat = blk: {
+        var st: c.Stat = undefined;
+        var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+        @memcpy(zbuf[0..path.len], path);
+        zbuf[path.len] = 0;
+        try testing.expectEqual(@as(c_int, 0), c.stat(zbuf[0..path.len :0], &st));
+        break :blk st;
+    };
+    var msg = std.mem.zeroes(EsMessage);
+    msg.event_type = ES_EVENT_TYPE_NOTIFY_MMAP;
+    msg.event = .{ .mmap = .{ .protection = 0x1, .max_protection = 0x1 | PROT_WRITE, .flags = 0x2, .file_pos = 0, .source = &file } };
+    try testing.expect(writableMapping(&msg) == null); // private: writes never reach the file
+    msg.event.mmap.flags = MAP_SHARED;
+    const mapped = writableMapping(&msg).?;
+    try testing.expect(mapped.eql(v3));
+    vc.markUncacheable(mapped);
+    proc.handleEvent(io, .{ .kind = .auth_open, .pid = 14, .path = path, .remaining_deadline_ms = 5000, .key = v3 });
+    try testing.expect(!vc.contains(v3));
+    try testing.expectEqual(@as(u64, 1), proc.stats.verdict_cache_hits.load(.monotonic));
+}
+
+test "endpoint security verdict cache evicts within a set and keeps one version per file" {
+    const vc = try testing.allocator.create(VerdictCache);
+    defer testing.allocator.destroy(vc);
+    vc.* = .{};
+    const base: FileKey = .{ .dev = 1, .ino = 1, .size = 10, .mtime = .{ 1, 0 }, .ctime = .{ 1, 0 } };
+    vc.insert(base);
+    var newer = base;
+    newer.ctime = .{ 2, 0 };
+    vc.insert(newer);
+    try testing.expect(vc.contains(newer) and !vc.contains(base));
+
+    // Fill one set past its ways: the oldest goes, the rest stay.
+    var same_set: [VerdictCache.ways + 1]FileKey = undefined;
+    var found: usize = 0;
+    var ino: u64 = 2;
+    while (found < same_set.len) : (ino += 1) {
+        var k = base;
+        k.ino = ino;
+        if (k.hash() % VerdictCache.sets == base.hash() % VerdictCache.sets) {
+            same_set[found] = k;
+            found += 1;
+        }
+    }
+    for (same_set) |k| vc.insert(k);
+    var kept: usize = 0;
+    for (same_set) |k| kept += @intFromBool(vc.contains(k));
+    try testing.expectEqual(@as(usize, VerdictCache.ways), kept);
+    vc.clear();
+    try testing.expect(!vc.contains(same_set[VerdictCache.ways]));
 }
