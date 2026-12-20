@@ -10,6 +10,11 @@
 //! `--status` is rewritten every few seconds with the helper's state and counters, so the
 //! Guardian app can show blocking state and deadline fallbacks without an IPC channel.
 //!
+//! Without `--db`, the database is the system copy at `/Library/Application Support/Guardian/zav/`
+//! when it exists (an updater running as root keeps it current), and otherwise the copy shipped in
+//! the extension bundle at `Contents/Resources/guardian.zavdb`. sysextd launches the extension with
+//! no arguments, so these defaults are what a shipped extension uses.
+//!
 //! `--check` creates the client, writes the status and exits. Exit codes: 0 running (or check
 //! passed), 2 a usage or database error, 77 not root or not permitted, 78 not entitled,
 //! 69 unsupported platform. Without the entitlement, Guardian stays on FSEvents.
@@ -26,7 +31,7 @@ const status_interval_ms = 5_000;
 const max_log_bytes: u64 = 8 * 1024 * 1024;
 
 const Config = struct {
-    db: []const u8 = default_db,
+    db: ?[]const u8 = null,
     log: []const u8 = default_log,
     status: []const u8 = default_status,
     excludes: std.ArrayList([]const u8) = .empty,
@@ -147,6 +152,16 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8, cfg: *Config, e
     return true;
 }
 
+/// `--db`, else the system copy when present, else the copy bundled beside the executable
+/// (`<bundle>/Contents/MacOS/zav-es-helper` -> `<bundle>/Contents/Resources/guardian.zavdb`).
+fn resolveDb(io: Io, explicit: ?[]const u8, buf: []u8) []const u8 {
+    if (explicit) |p| return p;
+    if (Io.Dir.accessAbsolute(io, default_db, .{})) |_| return default_db else |_| {}
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.process.executableDirPath(io, &dir_buf) catch return default_db;
+    return std.fmt.bufPrint(buf, "{s}/../Resources/guardian.zavdb", .{dir_buf[0..n]}) catch default_db;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
@@ -167,8 +182,10 @@ pub fn main(init: std.process.Init) !u8 {
         return exitCode(.unsupported);
     }
 
-    var engine = zav.engine.scan.Engine.open(gpa, io, Io.Dir.cwd(), cfg.db, .{ .allow_unsigned = cfg.allow_unsigned }) catch |e| {
-        try err.print("zav-es-helper: cannot open {s}: {t}\n", .{ cfg.db, e });
+    var db_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = resolveDb(io, cfg.db, &db_buf);
+    var engine = zav.engine.scan.Engine.open(gpa, io, Io.Dir.cwd(), db_path, .{ .allow_unsigned = cfg.allow_unsigned }) catch |e| {
+        try err.print("zav-es-helper: cannot open {s}: {t}\n", .{ db_path, e });
         writeStatus(io, cfg.status, .failed, "database", started_ms, &stats_placeholder);
         return 2;
     };
