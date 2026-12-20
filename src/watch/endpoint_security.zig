@@ -83,9 +83,12 @@ pub const EventLog = struct {
 
 pub const LogFn = *const fn (ctx: ?*anyopaque, ev: EventLog) void;
 
+/// Paths never scanned: the sealed system volume, Apple's own components, devices and swap.
+pub const default_excludes = [_][]const u8{ "/System", "/Library/Apple", "/dev", "/private/var/vm" };
+
 pub const Options = struct {
     /// Excluded path prefixes or segments (passed to `es_mute_path` and checked in-process).
-    excludes: []const []const u8 = &.{ "/System", "/Library/Apple", "/dev", "/private/var/vm" },
+    excludes: []const []const u8 = &default_excludes,
     /// Process IDs muted in addition to the helper's own PID.
     muted_pids: []const i32 = &.{},
     /// Safety margin subtracted from `es_message_t.deadline` (ms) so verdicts are always sent
@@ -595,6 +598,54 @@ pub const LiveClient = struct {
     }
 };
 
+// Records -----------------------------------------------------------------------------------------
+
+/// One JSON line per handled event, the format `zav-es-helper` appends to its event log. Deadline
+/// fallbacks (`deadline_allow`, `deadline_deny`) are the missed-deadline record Guardian surfaces.
+pub fn writeEventJson(w: *Io.Writer, ev: EventLog, unix_ms: i64) Io.Writer.Error!void {
+    try std.json.Stringify.value(.{
+        .ts = unix_ms,
+        .kind = ev.kind,
+        .pid = ev.pid,
+        .path = ev.path,
+        .verdict = ev.verdict,
+        .signature = if (ev.sig_name.len > 0) ev.sig_name else null,
+        .elapsed_us = ev.elapsed_us,
+    }, .{}, w);
+    try w.writeByte('\n');
+}
+
+pub const HelperState = enum { running, not_entitled, not_privileged, not_permitted, unsupported, failed };
+
+pub fn stateForError(err: DynamicLib.Error) HelperState {
+    return switch (err) {
+        error.NotEntitled => .not_entitled,
+        error.NotPrivileged => .not_privileged,
+        error.NotPermitted => .not_permitted,
+        error.UnsupportedOs, error.LibraryNotFound => .unsupported,
+        else => .failed,
+    };
+}
+
+/// The helper's status document: its state and the processor counters, rewritten periodically.
+pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, pid: i32, started_ms: i64, now_ms: i64, stats: *const Stats) Io.Writer.Error!void {
+    try std.json.Stringify.value(.{
+        .state = state,
+        .detail = detail,
+        .pid = pid,
+        .started_at = started_ms,
+        .updated_at = now_ms,
+        .auth_events = stats.auth_events.load(.monotonic),
+        .allowed_cached = stats.auth_allowed_cached.load(.monotonic),
+        .denied = stats.auth_denied.load(.monotonic),
+        .deadline_fallbacks = stats.deadline_fallbacks.load(.monotonic),
+        .muted = stats.muted_events.load(.monotonic),
+        .notify_events = stats.notify_events.load(.monotonic),
+        .notify_infected = stats.notify_infected.load(.monotonic),
+    }, .{}, w);
+    try w.writeByte('\n');
+}
+
 // Tests -----------------------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -832,4 +883,25 @@ test "endpoint security live client refuses cleanly without the entitlement" {
         else => return err,
     }
     try testing.expect(live_instance == null);
+}
+
+test "endpoint security event and status records are one JSON document each" {
+    var buf: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try writeEventJson(&w, .{ .kind = .auth_exec, .pid = 9, .path = "/tmp/a \"b\"", .verdict = .denied, .sig_name = "Eicar-Test-Signature", .elapsed_us = 812 }, 1_700_000_000_000);
+    try testing.expectEqualStrings(
+        "{\"ts\":1700000000000,\"kind\":\"auth_exec\",\"pid\":9,\"path\":\"/tmp/a \\\"b\\\"\",\"verdict\":\"denied\",\"signature\":\"Eicar-Test-Signature\",\"elapsed_us\":812}\n",
+        w.buffered(),
+    );
+
+    w = .fixed(&buf);
+    try writeEventJson(&w, .{ .kind = .auth_open, .pid = 9, .path = "/x", .verdict = .deadline_allow }, 1);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"verdict\":\"deadline_allow\",\"signature\":null") != null);
+
+    var stats: Stats = .{};
+    _ = stats.deadline_fallbacks.fetchAdd(2, .monotonic);
+    w = .fixed(&buf);
+    try writeStatusJson(&w, stateForError(error.NotEntitled), "es_new_client", 77, 10, 20, &stats);
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"state\":\"not_entitled\",\"detail\":\"es_new_client\",\"pid\":77,"));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"deadline_fallbacks\":2,") != null);
 }

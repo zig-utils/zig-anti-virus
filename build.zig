@@ -74,6 +74,22 @@ pub fn build(b: *std.Build) void {
         b.step(b.fmt("run-{s}", .{exe_name}), b.fmt("Run {s}", .{exe_name})).dependOn(&run.step);
     }
 
+    // macOS Endpoint Security helper, shipped by Guardian as a separately signed system extension.
+    if (target.result.os.tag == .macos) {
+        const es_mod = b.createModule(.{
+            .root_source_file = b.path("src/cli/zav_es_helper.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zav", .module = zav }},
+        });
+        applyCompactOptions(es_mod, target, strip, compact);
+        const es_exe = b.addExecutable(.{ .name = "zav-es-helper", .root_module = es_mod });
+        if (compact) es_exe.link_gc_sections = true;
+        b.installArtifact(es_exe);
+        b.step("es-helper", "Build the macOS Endpoint Security helper").dependOn(&b.addInstallArtifact(es_exe, .{}).step);
+    }
+
     // C ABI: static and shared libzav plus include/zav.h.
     const static_lib = b.addLibrary(.{ .linkage = .static, .name = "zav", .root_module = capiModule(b, target, optimize, zav, strip, compact) });
     const shared_lib = b.addLibrary(.{ .linkage = .dynamic, .name = "zav", .root_module = capiModule(b, target, optimize, zav, strip, compact) });
