@@ -45,6 +45,9 @@ pub const ES_NEW_CLIENT_RESULT_ERR_TOO_MANY_CLIENTS: u32 = 6;
 pub const ES_OPEN_FLAGS_ALLOW_ALL: u32 = 0xffff_ffff;
 pub const ES_OPEN_FLAGS_DENY: u32 = 0;
 
+pub const ES_ACTION_TYPE_AUTH: u32 = 0;
+pub const ES_ACTION_TYPE_NOTIFY: u32 = 1;
+
 pub const ES_MUTE_PATH_TYPE_PREFIX: u32 = 0;
 pub const ES_MUTE_PATH_TYPE_LITERAL: u32 = 1;
 
@@ -287,6 +290,8 @@ pub const DynamicLib = struct {
     pub const SubscribeFn = *const fn (client: *anyopaque, events: [*]const u32, count: u32) callconv(.c) u32;
     pub const MutePathFn = *const fn (client: *anyopaque, path: [*:0]const u8, path_type: u32) callconv(.c) u32;
     pub const DeleteClientFn = *const fn (client: *anyopaque) callconv(.c) u32;
+    pub const NewClientFn = *const fn (client: *?*anyopaque, handler: *const anyopaque) callconv(.c) u32;
+    pub const MuteProcessFn = *const fn (client: *anyopaque, audit_token: *const AuditToken) callconv(.c) u32;
 
     handle: *anyopaque,
     es_respond_auth_result: RespondAuthFn,
@@ -294,6 +299,8 @@ pub const DynamicLib = struct {
     es_subscribe: SubscribeFn,
     es_mute_path: MutePathFn,
     es_delete_client: DeleteClientFn,
+    es_new_client: NewClientFn,
+    es_mute_process: MuteProcessFn,
 
     pub fn open() Error!DynamicLib {
         if (!supported) return error.UnsupportedOs;
@@ -304,6 +311,8 @@ pub const DynamicLib = struct {
         const sub_sym = c.dlsym(handle, "es_subscribe") orelse return error.SymbolMissing;
         const mute_sym = c.dlsym(handle, "es_mute_path") orelse return error.SymbolMissing;
         const del_sym = c.dlsym(handle, "es_delete_client") orelse return error.SymbolMissing;
+        const new_sym = c.dlsym(handle, "es_new_client") orelse return error.SymbolMissing;
+        const mute_proc_sym = c.dlsym(handle, "es_mute_process") orelse return error.SymbolMissing;
         return .{
             .handle = handle,
             .es_respond_auth_result = @ptrCast(@alignCast(respond_sym)),
@@ -311,6 +320,8 @@ pub const DynamicLib = struct {
             .es_subscribe = @ptrCast(@alignCast(sub_sym)),
             .es_mute_path = @ptrCast(@alignCast(mute_sym)),
             .es_delete_client = @ptrCast(@alignCast(del_sym)),
+            .es_new_client = @ptrCast(@alignCast(new_sym)),
+            .es_mute_process = @ptrCast(@alignCast(mute_proc_sym)),
         };
     }
 
@@ -327,6 +338,260 @@ pub const DynamicLib = struct {
             ES_NEW_CLIENT_RESULT_ERR_TOO_MANY_CLIENTS => error.TooManyClients,
             else => error.ClientInitFailed,
         };
+    }
+};
+
+// Live client -----------------------------------------------------------------------------------
+
+/// `audit_token_t`: eight 32-bit words; the PID is word 5 (`audit_token_to_pid`).
+pub const AuditToken = extern struct {
+    val: [8]u32,
+
+    pub fn pid(t: AuditToken) i32 {
+        return @bitCast(t.val[5]);
+    }
+};
+
+/// Leading fields of the ESMessageCore.h / ESMessage.h structs the helper reads. Only prefixes are
+/// mirrored, and only through pointers the kernel hands us, so trailing fields added by later
+/// message versions never matter. Offsets are pinned against the macOS SDK in the tests below.
+pub const EsStringToken = extern struct {
+    length: usize,
+    data: ?[*]const u8,
+
+    pub fn slice(t: EsStringToken) ?[]const u8 {
+        const d = t.data orelse return null;
+        return d[0..t.length];
+    }
+};
+
+pub const EsFile = extern struct {
+    path: EsStringToken,
+    path_truncated: bool,
+};
+
+pub const EsProcess = extern struct {
+    audit_token: AuditToken,
+    ppid: i32,
+    original_ppid: i32,
+    group_id: i32,
+    session_id: i32,
+    codesigning_flags: u32,
+    is_platform_binary: bool,
+    is_es_client: bool,
+    cdhash: [20]u8,
+    signing_id: EsStringToken,
+    team_id: EsStringToken,
+    executable: *const EsFile,
+};
+
+pub const EsMessage = extern struct {
+    version: u32,
+    time: extern struct { sec: i64, nsec: i64 },
+    mach_time: u64,
+    deadline: u64,
+    process: *const EsProcess,
+    seq_num: u64,
+    action_type: u32,
+    action: extern union {
+        auth: [32]u8,
+        notify: extern struct { result_type: u32, result: [32]u8 },
+    },
+    event_type: u32,
+    event: extern union {
+        exec: extern struct { target: *const EsProcess },
+        open: extern struct { fflag: i32, file: *const EsFile },
+        close: extern struct { modified: bool, target: *const EsFile },
+    },
+};
+
+/// `mach_timebase_info_data_t`: Mach absolute ticks * numer / denom = nanoseconds.
+pub const Timebase = extern struct {
+    numer: u32 = 1,
+    denom: u32 = 1,
+};
+
+/// Milliseconds left before `deadline` (Mach absolute time), 0 when it has already passed.
+pub fn remainingDeadlineMs(deadline: u64, now: u64, tb: Timebase) u32 {
+    if (deadline <= now or tb.denom == 0) return 0;
+    const ns: u128 = @as(u128, deadline - now) * tb.numer / tb.denom;
+    return @intCast(@min(ns / std.time.ns_per_ms, std.math.maxInt(u32)));
+}
+
+/// Map a kernel message onto a processor `Event`. Returns null for events the processor does not
+/// handle: other event types, a missing path, and closes of files that were not modified (a
+/// read-only close cannot have introduced anything new, and scanning every close on the system
+/// would cost far more than it finds).
+pub fn eventFromMessage(msg: *const EsMessage, now_mach: u64, tb: Timebase) ?Event {
+    const kind: EventKind, const file: *const EsFile = switch (msg.event_type) {
+        ES_EVENT_TYPE_AUTH_EXEC => .{ .auth_exec, msg.event.exec.target.executable },
+        ES_EVENT_TYPE_AUTH_OPEN => .{ .auth_open, msg.event.open.file },
+        ES_EVENT_TYPE_NOTIFY_CLOSE => blk: {
+            if (!msg.event.close.modified) return null;
+            break :blk .{ .notify_close, msg.event.close.target };
+        },
+        else => return null,
+    };
+    const path = file.path.slice() orelse return null;
+    if (path.len == 0) return null;
+    return .{
+        .kind = kind,
+        .pid = msg.process.audit_token.pid(),
+        .path = path,
+        .remaining_deadline_ms = if (kind == .notify_close) 0 else remainingDeadlineMs(msg.deadline, now_mach, tb),
+        .raw_msg = msg,
+    };
+}
+
+/// libSystem pieces the live client needs, resolved at run time like libEndpointSecurity.
+const SystemApi = struct {
+    handle: *anyopaque,
+    mach_absolute_time: *const fn () callconv(.c) u64,
+    mach_timebase_info: *const fn (*Timebase) callconv(.c) c_int,
+    task_info: *const fn (task: u32, flavor: c_int, info: *AuditToken, count: *u32) callconv(.c) c_int,
+    mach_task_self: *const u32,
+    global_block_isa: *const anyopaque,
+
+    const TASK_AUDIT_TOKEN: c_int = 15;
+
+    fn load() DynamicLib.Error!SystemApi {
+        if (!supported) return error.UnsupportedOs;
+        const handle = c.dlopen("/usr/lib/libSystem.B.dylib", .{ .LAZY = true }) orelse return error.LibraryNotFound;
+        errdefer _ = c.dlclose(handle);
+        return .{
+            .handle = handle,
+            .mach_absolute_time = @ptrCast(@alignCast(c.dlsym(handle, "mach_absolute_time") orelse return error.SymbolMissing)),
+            .mach_timebase_info = @ptrCast(@alignCast(c.dlsym(handle, "mach_timebase_info") orelse return error.SymbolMissing)),
+            .task_info = @ptrCast(@alignCast(c.dlsym(handle, "task_info") orelse return error.SymbolMissing)),
+            .mach_task_self = @ptrCast(@alignCast(c.dlsym(handle, "mach_task_self_") orelse return error.SymbolMissing)),
+            .global_block_isa = c.dlsym(handle, "_NSConcreteGlobalBlock") orelse return error.SymbolMissing,
+        };
+    }
+
+    fn selfAuditToken(api: SystemApi) ?AuditToken {
+        var token: AuditToken = .{ .val = @splat(0) };
+        var count: u32 = 8;
+        if (api.task_info(api.mach_task_self.*, TASK_AUDIT_TOKEN, &token, &count) != 0) return null;
+        return token;
+    }
+};
+
+/// A global (non-capturing) Clang block literal for `es_handler_block_t`. es_new_client takes a
+/// block; Block_copy of a BLOCK_IS_GLOBAL literal returns it unchanged, so a static literal whose
+/// `invoke` reads `live_instance` is a complete handler without an Objective-C compiler.
+const HandlerBlock = extern struct {
+    isa: ?*const anyopaque,
+    flags: c_int,
+    reserved: c_int = 0,
+    invoke: *const fn (block: *const HandlerBlock, client: *anyopaque, msg: *const EsMessage) callconv(.c) void,
+    descriptor: *const BlockDescriptor,
+};
+const BlockDescriptor = extern struct { reserved: c_ulong = 0, size: c_ulong };
+const BLOCK_IS_GLOBAL: c_int = 1 << 28;
+const handler_descriptor: BlockDescriptor = .{ .size = @sizeOf(HandlerBlock) };
+var handler_block: HandlerBlock = .{ .isa = null, .flags = BLOCK_IS_GLOBAL, .invoke = handlerInvoke, .descriptor = &handler_descriptor };
+/// One ES client per process: the handler block has no captures, so it finds the client here.
+var live_instance: ?*LiveClient = null;
+
+fn handlerInvoke(_: *const HandlerBlock, _: *anyopaque, msg: *const EsMessage) callconv(.c) void {
+    const live = live_instance orelse return;
+    live.dispatch(msg);
+}
+
+/// The live libEndpointSecurity client: subscribes to AUTH_EXEC, AUTH_OPEN and NOTIFY_CLOSE,
+/// answers each AUTH message through `Processor`, and mutes its own process so its own scan reads
+/// never come back to its serial handler queue (which would deadlock it into a missed deadline).
+pub const LiveClient = struct {
+    lib: DynamicLib,
+    sys: SystemApi,
+    io: Io,
+    pipeline: *scan_mod.Pipeline,
+    timebase: Timebase = .{},
+    client: ?*anyopaque = null,
+    processor: ?*Processor = null,
+    sig_buf: [128]u8 = undefined,
+
+    pub const events = [_]u32{ ES_EVENT_TYPE_AUTH_EXEC, ES_EVENT_TYPE_AUTH_OPEN, ES_EVENT_TYPE_NOTIFY_CLOSE };
+
+    pub fn init(io: Io, pipeline: *scan_mod.Pipeline) DynamicLib.Error!LiveClient {
+        var lib = try DynamicLib.open();
+        errdefer lib.close();
+        const sys = try SystemApi.load();
+        var tb: Timebase = .{};
+        if (sys.mach_timebase_info(&tb) != 0) tb = .{};
+        return .{ .lib = lib, .sys = sys, .io = io, .pipeline = pipeline, .timebase = tb };
+    }
+
+    pub fn deinit(self: *LiveClient) void {
+        self.stop();
+        _ = c.dlclose(self.sys.handle);
+        self.lib.close();
+    }
+
+    /// The backend a `Processor` uses to reply and scan through this client.
+    pub fn backend(self: *LiveClient) Backend {
+        return .{ .ctx = self, .respond_auth = respond, .scan_path = scan };
+    }
+
+    /// Create the ES client and subscribe. Fails with `error.NotEntitled` without Apple's
+    /// entitlement and `error.NotPrivileged` when not running as root; callers fall back to FSEvents.
+    pub fn start(self: *LiveClient, processor: *Processor) DynamicLib.Error!void {
+        if (live_instance != null) return error.TooManyClients;
+        self.processor = processor;
+        handler_block.isa = self.sys.global_block_isa;
+        live_instance = self;
+        errdefer live_instance = null;
+
+        var client: ?*anyopaque = null;
+        try DynamicLib.mapClientResult(self.lib.es_new_client(&client, &handler_block));
+        const cl = client orelse return error.ClientInitFailed;
+        errdefer _ = self.lib.es_delete_client(cl);
+
+        if (self.sys.selfAuditToken()) |token| _ = self.lib.es_mute_process(cl, &token);
+        for (processor.opts.excludes) |prefix| {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (prefix.len == 0 or prefix[0] != '/' or prefix.len >= buf.len) continue;
+            @memcpy(buf[0..prefix.len], prefix);
+            buf[prefix.len] = 0;
+            _ = self.lib.es_mute_path(cl, buf[0..prefix.len :0], ES_MUTE_PATH_TYPE_PREFIX);
+        }
+        if (self.lib.es_subscribe(cl, &events, events.len) != 0) return error.ClientInitFailed;
+        self.client = cl;
+    }
+
+    pub fn stop(self: *LiveClient) void {
+        if (self.client) |cl| _ = self.lib.es_delete_client(cl);
+        self.client = null;
+        if (live_instance == self) live_instance = null;
+    }
+
+    fn dispatch(self: *LiveClient, msg: *const EsMessage) void {
+        const proc = self.processor orelse return;
+        if (eventFromMessage(msg, self.sys.mach_absolute_time(), self.timebase)) |ev| {
+            proc.handleEvent(self.io, ev);
+            return;
+        }
+        // An AUTH message the processor cannot use (no path) still needs an answer, never cached.
+        if (msg.action_type == ES_ACTION_TYPE_AUTH) {
+            const kind: EventKind = if (msg.event_type == ES_EVENT_TYPE_AUTH_OPEN) .auth_open else .auth_exec;
+            respond(self, msg, .{ .kind = kind, .result = ES_AUTH_RESULT_ALLOW, .cache = false });
+        }
+    }
+
+    fn respond(ctx: *anyopaque, raw_msg: ?*const anyopaque, reply: AuthReply) void {
+        const self: *LiveClient = @ptrCast(@alignCast(ctx));
+        const cl = self.client orelse return;
+        const msg = raw_msg orelse return;
+        if (reply.usesFlags()) {
+            _ = self.lib.es_respond_flags_result(cl, msg, reply.openFlags(), reply.cache);
+        } else {
+            _ = self.lib.es_respond_auth_result(cl, msg, reply.result, reply.cache);
+        }
+    }
+
+    fn scan(ctx: *anyopaque, path: []const u8, budget_ms: u32) ScanOutcome {
+        const self: *LiveClient = @ptrCast(@alignCast(ctx));
+        return scanFilePath(self.io, self.pipeline, path, budget_ms, &self.sig_buf);
     }
 };
 
@@ -471,4 +736,100 @@ test "endpoint security event types match the ESTypes.h enum" {
     try testing.expectEqual(@as(u32, 12), ES_EVENT_TYPE_NOTIFY_CLOSE);
     const deny_open: AuthReply = .{ .kind = .auth_open, .result = ES_AUTH_RESULT_DENY, .cache = false };
     try testing.expectEqual(ES_OPEN_FLAGS_DENY, deny_open.openFlags());
+}
+
+test "endpoint security message mirrors match the macOS SDK offsets" {
+    // From offsetof() in a C program built against <EndpointSecurity/EndpointSecurity.h>.
+    try testing.expectEqual(@as(usize, 32), @offsetOf(EsMessage, "deadline"));
+    try testing.expectEqual(@as(usize, 40), @offsetOf(EsMessage, "process"));
+    try testing.expectEqual(@as(usize, 56), @offsetOf(EsMessage, "action_type"));
+    try testing.expectEqual(@as(usize, 96), @offsetOf(EsMessage, "event_type"));
+    try testing.expectEqual(@as(usize, 104), @offsetOf(EsMessage, "event"));
+    try testing.expectEqual(@as(usize, 80), @offsetOf(EsProcess, "signing_id"));
+    try testing.expectEqual(@as(usize, 112), @offsetOf(EsProcess, "executable"));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(EsFile, "path"));
+    const Ev = @FieldType(EsMessage, "event");
+    try testing.expectEqual(@as(usize, 8), @offsetOf(@FieldType(Ev, "open"), "file"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(@FieldType(Ev, "close"), "target"));
+    try testing.expectEqual(@as(usize, 32), @sizeOf(HandlerBlock));
+}
+
+test "endpoint security translates kernel messages into processor events" {
+    const exe_path = "/tmp/payload";
+    const file: EsFile = .{ .path = .{ .length = exe_path.len, .data = exe_path.ptr }, .path_truncated = false };
+    var token: AuditToken = .{ .val = @splat(0) };
+    token.val[5] = 4242;
+    const proc: EsProcess = .{
+        .audit_token = token,
+        .ppid = 1,
+        .original_ppid = 1,
+        .group_id = 0,
+        .session_id = 0,
+        .codesigning_flags = 0,
+        .is_platform_binary = false,
+        .is_es_client = false,
+        .cdhash = @splat(0),
+        .signing_id = .{ .length = 0, .data = null },
+        .team_id = .{ .length = 0, .data = null },
+        .executable = &file,
+    };
+    // Mach ticks of 125/3 ns (Apple silicon): 3_000_000 ticks = 125 ms.
+    const tb: Timebase = .{ .numer = 125, .denom = 3 };
+    var msg = std.mem.zeroes(EsMessage);
+    msg.process = &proc;
+    msg.deadline = 10_000_000;
+    msg.action_type = ES_ACTION_TYPE_AUTH;
+
+    msg.event_type = ES_EVENT_TYPE_AUTH_EXEC;
+    msg.event = .{ .exec = .{ .target = &proc } };
+    const exec_ev = eventFromMessage(&msg, 7_000_000, tb).?;
+    try testing.expectEqual(EventKind.auth_exec, exec_ev.kind);
+    try testing.expectEqual(@as(i32, 4242), exec_ev.pid);
+    try testing.expectEqualStrings(exe_path, exec_ev.path);
+    try testing.expectEqual(@as(u32, 125), exec_ev.remaining_deadline_ms);
+
+    msg.event_type = ES_EVENT_TYPE_AUTH_OPEN;
+    msg.event = .{ .open = .{ .fflag = 1, .file = &file } };
+    try testing.expectEqual(EventKind.auth_open, eventFromMessage(&msg, 7_000_000, tb).?.kind);
+    try testing.expectEqual(@as(u32, 0), eventFromMessage(&msg, 11_000_000, tb).?.remaining_deadline_ms);
+
+    msg.action_type = ES_ACTION_TYPE_NOTIFY;
+    msg.event_type = ES_EVENT_TYPE_NOTIFY_CLOSE;
+    msg.event = .{ .close = .{ .modified = false, .target = &file } };
+    try testing.expect(eventFromMessage(&msg, 0, tb) == null);
+    msg.event = .{ .close = .{ .modified = true, .target = &file } };
+    try testing.expectEqual(EventKind.notify_close, eventFromMessage(&msg, 0, tb).?.kind);
+
+    msg.event_type = 9; // NOTIFY_EXEC: not handled.
+    try testing.expect(eventFromMessage(&msg, 0, tb) == null);
+}
+
+test "endpoint security live client refuses cleanly without the entitlement" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var comp = Compiler.init(gpa);
+    defer comp.deinit();
+    try comp.addBuiltin();
+    _ = try comp.write(io, tmp.dir, "live.zavdb", .{ .db_version = 1 });
+    var engine = try @import("../engine/layerscan.zig").Engine.open(gpa, io, tmp.dir, "live.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const pipeline = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer pipeline.deinit();
+
+    var live = LiveClient.init(io, pipeline) catch return error.SkipZigTest;
+    defer live.deinit();
+    try testing.expect(live.timebase.denom != 0);
+    var proc: Processor = .{ .opts = .{}, .self_pid = 0, .backend = live.backend() };
+    // A test binary is never signed with the ES entitlement; es_new_client must refuse through
+    // the hand-built handler block without crashing, and the error must name why.
+    if (live.start(&proc)) |_| {
+        live.stop();
+    } else |err| switch (err) {
+        error.NotEntitled, error.NotPrivileged, error.NotPermitted => {},
+        else => return err,
+    }
+    try testing.expect(live_instance == null);
 }
