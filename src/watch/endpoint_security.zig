@@ -111,6 +111,9 @@ pub const Stats = struct {
     notify_infected: std.atomic.Value(u64) = .init(0),
     muted_events: std.atomic.Value(u64) = .init(0),
     deadline_fallbacks: std.atomic.Value(u64) = .init(0),
+    /// AUTH events allowed without a scan because the target is not a regular file with its
+    /// contents on disk (a FIFO, a device, a file-provider placeholder); see `openForScan`.
+    auth_skipped: std.atomic.Value(u64) = .init(0),
 };
 
 pub const Event = struct {
@@ -128,6 +131,8 @@ pub const ScanOutcome = union(enum) {
     infected: []const u8,
     timed_out,
     err,
+    /// Nothing to scan: the path is not a regular file with its contents on disk.
+    skipped,
 };
 
 pub const AuthReply = struct {
@@ -210,6 +215,11 @@ pub const Processor = struct {
                 .timed_out, .err => {
                     p.respondDeadline(ev, elapsed_us);
                 },
+                // Allowed, never cached: a placeholder's contents can arrive later.
+                .skipped => {
+                    _ = p.stats.auth_skipped.fetchAdd(1, .monotonic);
+                    p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = false });
+                },
             }
             return;
         }
@@ -226,7 +236,7 @@ pub const Processor = struct {
             .clean => {
                 p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .notify_clean, .elapsed_us = elapsed_us });
             },
-            .timed_out, .err => {},
+            .timed_out, .err, .skipped => {},
         }
     }
 
@@ -248,12 +258,55 @@ pub const Processor = struct {
     }
 };
 
+/// `SF_DATALESS` (<sys/stat.h>): the file's contents live with a file provider (iCloud Drive and
+/// the like), and reading it first downloads them, which can take any amount of time.
+pub const SF_DATALESS: u32 = 0x40000000;
+
+const OpenForScan = union(enum) { file: Io.File, skip, err };
+
+/// Open `path` for a scan without ever blocking the ES handler queue. Every AUTH message queued
+/// behind a blocked open misses its deadline, and the kernel then kills the whole client. A plain
+/// open blocks on a FIFO with no writer (the writer is the process waiting for this very reply),
+/// can block on a device, and downloads a file-provider placeholder. So only a regular file whose
+/// contents are on disk is opened, checked before the open and again on the descriptor, and the
+/// open itself is O_NONBLOCK in case a FIFO is swapped in between the two.
+fn openForScan(io: Io, path: []const u8) OpenForScan {
+    if (comptime builtin.os.tag == .windows) {
+        return .{ .file = Io.Dir.openFileAbsolute(io, path, .{}) catch return .err };
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= buf.len) return .err;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const z: [*:0]const u8 = buf[0..path.len :0];
+    var st: c.Stat = undefined;
+    if (c.stat(z, &st) != 0) return .err;
+    if (!scannable(st)) return .skip;
+    const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
+    if (fd < 0) return .err;
+    if (c.fstat(fd, &st) != 0 or !scannable(st)) {
+        _ = c.close(fd);
+        return .skip;
+    }
+    return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
+}
+
+fn scannable(st: c.Stat) bool {
+    if (st.mode & c.S.IFMT != c.S.IFREG) return false;
+    if (@hasField(c.Stat, "flags") and st.flags & SF_DATALESS != 0) return false;
+    return true;
+}
+
 /// Scan a file path through `Pipeline.scanFile` within `budget_ms`.
 pub fn scanFilePath(io: Io, pipeline: *scan_mod.Pipeline, path: []const u8, budget_ms: u32, name_buf: *[128]u8) ScanOutcome {
-    const file = Io.Dir.openFileAbsolute(io, path, .{}) catch return .err;
+    const file = switch (openForScan(io, path)) {
+        .file => |f| f,
+        .skip => return .skipped,
+        .err => return .err,
+    };
     defer file.close(io);
     const stat = file.stat(io) catch return .err;
-    if (stat.kind != .file) return .clean;
+    if (stat.kind != .file) return .skipped;
     const saved = pipeline.limits.max_scan_time_ms;
     defer pipeline.limits.max_scan_time_ms = saved;
     if (budget_ms > 0) pipeline.limits.max_scan_time_ms = budget_ms;
@@ -642,6 +695,7 @@ pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, p
         .muted = stats.muted_events.load(.monotonic),
         .notify_events = stats.notify_events.load(.monotonic),
         .notify_infected = stats.notify_infected.load(.monotonic),
+        .skipped = stats.auth_skipped.load(.monotonic),
     }, .{}, w);
     try w.writeByte('\n');
 }
@@ -1060,4 +1114,48 @@ test "endpoint security live dispatch denies an EICAR executable and answers cle
     try testing.expectEqual(@as(u32, 513), FakeEs.flags_calls);
     try testing.expect(!FakeEs.last_cache);
     try testing.expectEqual(@as(u64, 1), proc.stats.deadline_fallbacks.load(.monotonic));
+}
+
+test "endpoint security scans never open a FIFO or a device, and report a missing file" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var comp = Compiler.init(gpa);
+    defer comp.deinit();
+    try comp.addBuiltin();
+    _ = try comp.write(io, tmp.dir, "fifo.zavdb", .{ .db_version = 1 });
+    var engine = try @import("../engine/layerscan.zig").Engine.open(gpa, io, tmp.dir, "fifo.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const pipeline = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer pipeline.deinit();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_abs = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const fifo_path = try std.fmt.allocPrintSentinel(gpa, "{s}/pipe", .{dir_abs}, 0);
+    defer gpa.free(fifo_path);
+    const libc = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
+    };
+    try testing.expectEqual(@as(c_int, 0), libc.mkfifo(fifo_path, 0o600));
+
+    // A FIFO nobody writes to: a plain open would wait here forever.
+    var name: [128]u8 = undefined;
+    try testing.expectEqual(ScanOutcome.skipped, scanFilePath(io, pipeline, fifo_path, 250, &name));
+    try testing.expectEqual(ScanOutcome.skipped, scanFilePath(io, pipeline, "/dev/null", 250, &name));
+    const missing = try std.fmt.allocPrint(gpa, "{s}/missing", .{dir_abs});
+    defer gpa.free(missing);
+    try testing.expectEqual(ScanOutcome.err, scanFilePath(io, pipeline, missing, 250, &name));
+
+    // Through the processor, a skipped target is allowed, uncached, and is no deadline fallback.
+    var mock: MockEs = .{ .io = io, .pipeline = pipeline, .gpa = gpa };
+    defer mock.deinit();
+    var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = mock.backend() };
+    proc.handleEvent(io, .{ .kind = .auth_open, .pid = 500, .path = fifo_path, .remaining_deadline_ms = 30_000 });
+    try testing.expectEqual(@as(u64, 1), proc.stats.auth_skipped.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), proc.stats.deadline_fallbacks.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), mock.replies.items.len);
+    try testing.expectEqual(ES_AUTH_RESULT_ALLOW, mock.replies.items[0].result);
+    try testing.expect(!mock.replies.items[0].cache);
 }
