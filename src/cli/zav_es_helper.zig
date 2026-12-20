@@ -19,7 +19,8 @@
 //! `/Library/SystemExtensions`. The system copy, and any `--db`, still need a trusted signature
 //! unless `--allow-unsigned` is given.
 //!
-//! `--check` creates the client, writes the status and exits. Exit codes: 0 running (or check
+//! Until the user grants the extension Full Disk Access, the helper keeps retrying with its status
+//! at `not_permitted`. `--check` creates the client, writes the status and exits. Exit codes: 0 running (or check
 //! passed), 2 a usage or database error, 77 not root or not permitted, 78 not entitled,
 //! 69 unsupported platform. Without the entitlement, Guardian stays on FSEvents.
 const std = @import("std");
@@ -31,6 +32,8 @@ const default_db = "/Library/Application Support/Guardian/zav/guardian.zavdb";
 const default_log = "/Library/Logs/Guardian/endpoint-security.jsonl";
 const default_status = "/Library/Logs/Guardian/endpoint-security-status.json";
 const status_interval_ms = 5_000;
+/// How often to retry es_new_client while Full Disk Access has not been granted.
+const permission_retry_ms = 5_000;
 /// The event log is rolled to `<log>.1` past this size so it never grows without bound.
 const max_log_bytes: u64 = 8 * 1024 * 1024;
 
@@ -249,12 +252,27 @@ pub fn main(init: std.process.Init) !u8 {
         .backend = live.backend(),
     };
 
-    live.start(&proc) catch |e| {
-        const state = es.stateForError(e);
-        try err.print("zav-es-helper: es_new_client refused: {t}\n", .{e});
-        writeStatus(io, cfg.status, state, @errorName(e), started_ms, &proc.stats);
-        return exitCode(state);
-    };
+    // Without Full Disk Access, es_new_client answers NOT_PERMITTED. macOS lists the extension under
+    // Full Disk Access only after it has run, so a shipped extension waits here, reporting
+    // not_permitted, and starts blocking as soon as the user grants it, with no relaunch.
+    var waited = false;
+    while (true) {
+        live.start(&proc) catch |e| {
+            const state = es.stateForError(e);
+            if (state == .not_permitted and !cfg.check) {
+                if (!waited) try err.print("zav-es-helper: waiting for Full Disk Access ({t})\n", .{e});
+                err.flush() catch {};
+                waited = true;
+                writeStatus(io, cfg.status, state, @errorName(e), started_ms, &proc.stats);
+                io.sleep(.fromMilliseconds(permission_retry_ms), .awake) catch {};
+                continue;
+            }
+            try err.print("zav-es-helper: es_new_client refused: {t}\n", .{e});
+            writeStatus(io, cfg.status, state, @errorName(e), started_ms, &proc.stats);
+            return exitCode(state);
+        };
+        break;
+    }
     writeStatus(io, cfg.status, .running, null, started_ms, &proc.stats);
     if (cfg.check) {
         live.stop();
