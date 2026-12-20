@@ -505,8 +505,10 @@ uint32_t zav_poll(zav_queue*, zav_completion *out, uint32_t cap);
   - Closes of modified files are scanned on two worker lanes, never on the handler queue.
   - The kernel caches an answer only per executable and file, so the helper also keeps clean verdicts per file version, in memory: device, inode, size, and modification and change times, taken from the message's own `es_file_t` stat.
     - This is not the persisted scan cache, which stays off on macOS. A verdict is kept only when the descriptor it read had that key before and after the read, on a local filesystem.
-    - A modified close forgets the file. A shared writable mapping, whose writes can land before the change time moves, makes the file uncacheable.
-    - The cache starts empty on every helper start.
+    - A modified close forgets the file, and the close lane's clean scan of the version written keeps it, so a build output or download is not read again at its next open.
+    - A scan stopped by a fixed limit (file size, archive depth or count) is kept too, since the same bytes stop at the same place. One stopped by time, memory or a change during the read is not.
+    - A shared writable mapping, whose writes can land before the change time moves, makes the file uncacheable.
+    - 64Ki entries (4 MiB), set-associative. It starts empty on every helper start.
 
 ## 10. Module map
 
