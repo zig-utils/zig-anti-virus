@@ -555,8 +555,14 @@ pub fn scanFilePath(io: Io, pipeline: *scan_mod.Pipeline, path: []const u8, budg
             return .{ .infected = name_buf[0..n] };
         },
         .limited => {
-            if (res.limitEvent() == .scan_time) return .timed_out;
-            return .{ .clean = null };
+            const ev = res.limitEvent();
+            if (ev == .scan_time) return .timed_out;
+            // A fixed limit (file size, archive depth or count) stops a scan of the same bytes at
+            // the same place every time, so that answer is kept like a clean one and a large file
+            // or archive is not read again on each open. A limit that depended on time, memory or
+            // the file changing under the read says nothing about the next read.
+            if (res.flags.environmental or ev == .memory) return .{ .clean = null };
+            return .{ .clean = if (comptime supported) readKey(file.handle, &opened.st) else null };
         },
     }
 }
@@ -1951,4 +1957,34 @@ test "endpoint security verdict cache evicts within a set and keeps one version 
     try testing.expectEqual(@as(usize, VerdictCache.ways), kept);
     vc.clear();
     try testing.expect(!vc.contains(same_set[VerdictCache.ways]));
+}
+
+test "endpoint security keeps a scan stopped by a fixed limit under the version it read" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var comp = Compiler.init(gpa);
+    defer comp.deinit();
+    try comp.addBuiltin();
+    _ = try comp.write(io, tmp.dir, "lim.zavdb", .{ .db_version = 1 });
+    var engine = try @import("../engine/layerscan.zig").Engine.open(gpa, io, tmp.dir, "lim.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const pipeline = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer pipeline.deinit();
+
+    const big: [256]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.bin", .data = &big });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_abs = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const path = try std.fmt.allocPrint(gpa, "{s}/big.bin", .{dir_abs});
+    defer gpa.free(path);
+
+    // Over the size limit: stopped at the same place on every read, so the answer is kept.
+    pipeline.limits.max_file_size = 64;
+    var name_buf: [128]u8 = undefined;
+    const outcome = scanFilePath(io, pipeline, path, 5000, &name_buf);
+    try testing.expect(outcome == .clean);
+    try testing.expect(outcome.clean.?.eql((try testKey(path)).?));
 }
