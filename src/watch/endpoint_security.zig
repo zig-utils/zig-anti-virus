@@ -51,6 +51,8 @@ pub const ES_ACTION_TYPE_NOTIFY: u32 = 1;
 
 pub const ES_MUTE_PATH_TYPE_PREFIX: u32 = 0;
 pub const ES_MUTE_PATH_TYPE_LITERAL: u32 = 1;
+/// macOS 13+: match the path of the file an event is about, not the process's executable.
+pub const ES_MUTE_PATH_TYPE_TARGET_PREFIX: u32 = 2;
 
 pub const EventKind = enum {
     auth_exec,
@@ -87,9 +89,19 @@ pub const LogFn = *const fn (ctx: ?*anyopaque, ev: EventLog) void;
 /// Paths never scanned: the sealed system volume, Apple's own components, devices and swap.
 pub const default_excludes = [_][]const u8{ "/System", "/Library/Apple", "/dev", "/private/var/vm" };
 
+/// Executables whose every event is muted: Apple's framework daemons on the sealed system volume
+/// (Spotlight's indexers, iCloud and the like), which read most new files and would otherwise be a
+/// large share of all traffic. A decision about load, not trust in what they read: Finder, Safari,
+/// Mail, Terminal and every other app that brings files in live elsewhere and stay checked, and an
+/// exec always comes from launchd, xpcproxy or a shell, none of which are here.
+pub const default_muted_process_prefixes = [_][]const u8{ "/System/Library/Frameworks/", "/System/Library/PrivateFrameworks/" };
+
 pub const Options = struct {
-    /// Excluded path prefixes or segments (passed to `es_mute_path` and checked in-process).
+    /// Excluded file path prefixes or segments: absolute prefixes are muted as event targets in
+    /// the kernel (`ES_MUTE_PATH_TYPE_TARGET_PREFIX`), and all are checked in-process.
     excludes: []const []const u8 = &default_excludes,
+    /// Executable path prefixes whose processes are muted for every event (`ES_MUTE_PATH_TYPE_PREFIX`).
+    muted_process_prefixes: []const []const u8 = &default_muted_process_prefixes,
     /// Process IDs muted in addition to the helper's own PID.
     muted_pids: []const i32 = &.{},
     /// Safety margin subtracted from `es_message_t.deadline` (ms) so verdicts are always sent
@@ -776,14 +788,21 @@ pub const LiveClient = struct {
         errdefer self.client = null;
 
         if (self.sys.selfAuditToken()) |token| _ = self.lib.es_mute_process(cl, &token);
-        for (processor.opts.excludes) |prefix| {
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            if (prefix.len == 0 or prefix[0] != '/' or prefix.len >= buf.len) continue;
-            @memcpy(buf[0..prefix.len], prefix);
-            buf[prefix.len] = 0;
-            _ = self.lib.es_mute_path(cl, buf[0..prefix.len :0], ES_MUTE_PATH_TYPE_PREFIX);
-        }
+        // A PREFIX mute matches the process's executable, and a TARGET_PREFIX mute the file the
+        // event names. Excludes are files: muted as processes, they silenced every program under
+        // them and still let the files' own events through. Before macOS 13 the target mute is
+        // refused and the in-process check in `Processor.ignores` drops those events instead.
+        for (processor.opts.muted_process_prefixes) |prefix| self.mutePath(cl, prefix, ES_MUTE_PATH_TYPE_PREFIX);
+        for (processor.opts.excludes) |prefix| self.mutePath(cl, prefix, ES_MUTE_PATH_TYPE_TARGET_PREFIX);
         if (self.lib.es_subscribe(cl, &events, events.len) != 0) return error.ClientInitFailed;
+    }
+
+    fn mutePath(self: *LiveClient, cl: *anyopaque, prefix: []const u8, path_type: u32) void {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (prefix.len == 0 or prefix[0] != '/' or prefix.len >= buf.len) return;
+        @memcpy(buf[0..prefix.len], prefix);
+        buf[prefix.len] = 0;
+        _ = self.lib.es_mute_path(cl, buf[0..prefix.len :0], path_type);
     }
 
     pub fn stop(self: *LiveClient) void {
@@ -1508,6 +1527,19 @@ test "endpoint security answers a message delivered before es_subscribe returns"
             answered += 1;
             return 0;
         }
+        var mutes: [8]struct { path: [64]u8, len: usize, path_type: u32 } = undefined;
+        var mute_count: usize = 0;
+        fn mutePath(_: *anyopaque, path: [*:0]const u8, path_type: u32) callconv(.c) u32 {
+            const text = std.mem.span(path);
+            mutes[mute_count] = .{ .path = undefined, .len = text.len, .path_type = path_type };
+            @memcpy(mutes[mute_count].path[0..text.len], text);
+            mute_count += 1;
+            return 0;
+        }
+        fn muted(path: []const u8, path_type: u32) bool {
+            for (mutes[0..mute_count]) |*m| if (m.path_type == path_type and std.mem.eql(u8, m.path[0..m.len], path)) return true;
+            return false;
+        }
     };
 
     var file: EsFile = .{ .path = .{ .length = clean_path.len, .data = clean_path.ptr }, .path_truncated = false };
@@ -1528,7 +1560,7 @@ test "endpoint security answers a message delivered before es_subscribe returns"
             .es_respond_auth_result = Race.respondAuth,
             .es_respond_flags_result = Race.respondFlags,
             .es_subscribe = Race.subscribe,
-            .es_mute_path = FakeEs.unusedMute,
+            .es_mute_path = Race.mutePath,
             .es_delete_client = FakeEs.unusedDelete,
             .es_new_client = Race.newClient,
             .es_mute_process = FakeEs.unusedMuteProcess,
@@ -1544,9 +1576,19 @@ test "endpoint security answers a message delivered before es_subscribe returns"
         .io = io,
         .pipeline = pipeline,
     };
-    var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = live.backend() };
+    var proc: Processor = .{
+        .opts = .{ .excludes = &.{ "/private/var/vm", "node_modules" }, .muted_process_prefixes = &.{"/System/Library/Frameworks/"} },
+        .self_pid = 1,
+        .backend = live.backend(),
+    };
     try live.start(&proc);
     defer live.stop();
     try testing.expectEqual(@as(u32, 1), Race.answered);
     try testing.expectEqual(@as(u64, 1), proc.stats.auth_allowed_cached.load(.monotonic));
+
+    // Excluded files are muted as event targets and muted executables as processes; a segment
+    // exclude has no kernel form and is left to the in-process check.
+    try testing.expectEqual(@as(usize, 2), Race.mute_count);
+    try testing.expect(Race.muted("/private/var/vm", ES_MUTE_PATH_TYPE_TARGET_PREFIX));
+    try testing.expect(Race.muted("/System/Library/Frameworks/", ES_MUTE_PATH_TYPE_PREFIX));
 }
