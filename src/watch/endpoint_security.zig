@@ -134,6 +134,9 @@ pub const Stats = struct {
     notify_coalesced: std.atomic.Value(u64) = .init(0),
     /// AUTH events answered from `VerdictCache` with no scan.
     verdict_cache_hits: std.atomic.Value(u64) = .init(0),
+    /// AUTH scans of a regular file whose clean answer could not be kept: the bytes read were not
+    /// the version the message named, the file is not on a local disk, or a limit depended on time.
+    auth_uncached: std.atomic.Value(u64) = .init(0),
     /// Microseconds spent scanning for AUTH answers, for closes, and in the ES handler as a
     /// whole: where the helper's CPU goes.
     auth_scan_us: std.atomic.Value(u64) = .init(0),
@@ -367,7 +370,9 @@ pub const Processor = struct {
             switch (outcome) {
                 .clean => |read| {
                     // Kept only when the bytes read are the version the message names.
-                    if (p.cache) |vc| if (ev.key) |k| if (read) |r| if (r.eql(k)) vc.insert(k);
+                    if (p.cache) |vc| if (ev.key) |k| {
+                        if (read != null and read.?.eql(k)) vc.insert(k) else _ = p.stats.auth_uncached.fetchAdd(1, .monotonic);
+                    };
                     _ = p.stats.auth_allowed_cached.fetchAdd(1, .monotonic);
                     p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
                     p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .allowed_cached, .elapsed_us = elapsed_us });
@@ -1134,6 +1139,7 @@ pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, p
         .notify_dropped = stats.notify_dropped.load(.monotonic),
         .notify_coalesced = stats.notify_coalesced.load(.monotonic),
         .verdict_cache_hits = stats.verdict_cache_hits.load(.monotonic),
+        .auth_uncached = stats.auth_uncached.load(.monotonic),
         .auth_scan_us = stats.auth_scan_us.load(.monotonic),
         .close_scan_us = stats.close_scan_us.load(.monotonic),
         .handler_us = stats.handler_us.load(.monotonic),
@@ -1401,7 +1407,7 @@ test "endpoint security event and status records are one JSON document each" {
     try writeStatusJson(&w, stateForError(error.NotEntitled), "es_new_client", 77, 10, 20, &stats);
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"state\":\"not_entitled\",\"detail\":\"es_new_client\",\"pid\":77,"));
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"deadline_fallbacks\":2,") != null);
-    try testing.expect(std.mem.endsWith(u8, w.buffered(), "\"auth_scan_us\":0,\"close_scan_us\":0,\"handler_us\":0}\n"));
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "\"auth_uncached\":0,\"auth_scan_us\":0,\"close_scan_us\":0,\"handler_us\":0}\n"));
 }
 
 const FakeEs = struct {
