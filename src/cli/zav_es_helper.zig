@@ -13,7 +13,11 @@
 //! Without `--db`, the database is the system copy at `/Library/Application Support/Guardian/zav/`
 //! when it exists (an updater running as root keeps it current), and otherwise the copy shipped in
 //! the extension bundle at `Contents/Resources/guardian.zavdb`. sysextd launches the extension with
-//! no arguments, so these defaults are what a shipped extension uses.
+//! no arguments, so these defaults are what a shipped extension uses. The bundled copy is opened
+//! even when the database itself is unsigned: it is sealed by the extension's code signature, which
+//! sysextd verifies (notarization included) before staging the bundle into SIP-protected
+//! `/Library/SystemExtensions`. The system copy, and any `--db`, still need a trusted signature
+//! unless `--allow-unsigned` is given.
 //!
 //! `--check` creates the client, writes the status and exits. Exit codes: 0 running (or check
 //! passed), 2 a usage or database error, 77 not root or not permitted, 78 not entitled,
@@ -154,12 +158,33 @@ fn parseArgs(gpa: std.mem.Allocator, args: []const [:0]const u8, cfg: *Config, e
 
 /// `--db`, else the system copy when present, else the copy bundled beside the executable
 /// (`<bundle>/Contents/MacOS/zav-es-helper` -> `<bundle>/Contents/Resources/guardian.zavdb`).
-fn resolveDb(io: Io, explicit: ?[]const u8, buf: []u8) []const u8 {
-    if (explicit) |p| return p;
-    if (Io.Dir.accessAbsolute(io, default_db, .{})) |_| return default_db else |_| {}
+const DbSource = struct {
+    path: []const u8,
+    /// Inside the extension bundle, so covered by its code signature (see the file comment).
+    sealed: bool,
+};
+
+fn resolveDb(io: Io, explicit: ?[]const u8, buf: []u8) DbSource {
+    if (explicit) |p| return .{ .path = p, .sealed = false };
+    if (Io.Dir.accessAbsolute(io, default_db, .{})) |_| return .{ .path = default_db, .sealed = false } else |_| {}
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = std.process.executableDirPath(io, &dir_buf) catch return default_db;
-    return std.fmt.bufPrint(buf, "{s}/../Resources/guardian.zavdb", .{dir_buf[0..n]}) catch default_db;
+    const n = std.process.executableDirPath(io, &dir_buf) catch return .{ .path = default_db, .sealed = false };
+    return bundledDb(dir_buf[0..n], buf) orelse .{ .path = default_db, .sealed = false };
+}
+
+/// The database shipped beside the executable in its bundle (`Contents/MacOS/../Resources`).
+fn bundledDb(exe_dir: []const u8, buf: []u8) ?DbSource {
+    const path = std.fmt.bufPrint(buf, "{s}/../Resources/guardian.zavdb", .{exe_dir}) catch return null;
+    return .{ .path = path, .sealed = std.mem.endsWith(u8, exe_dir, "/Contents/MacOS") };
+}
+
+test "a database inside the extension bundle counts as sealed" {
+    var buf: [256]u8 = undefined;
+    const inside = bundledDb("/Library/SystemExtensions/X/com.stacksjs.guardian.endpoint-security.systemextension/Contents/MacOS", &buf).?;
+    try std.testing.expect(inside.sealed);
+    try std.testing.expect(std.mem.endsWith(u8, inside.path, "/Contents/MacOS/../Resources/guardian.zavdb"));
+    var buf2: [256]u8 = undefined;
+    try std.testing.expect(!bundledDb("/usr/local/bin", &buf2).?.sealed);
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -183,8 +208,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     var db_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const db_path = resolveDb(io, cfg.db, &db_buf);
-    var engine = zav.engine.scan.Engine.open(gpa, io, Io.Dir.cwd(), db_path, .{ .allow_unsigned = cfg.allow_unsigned }) catch |e| {
+    const db = resolveDb(io, cfg.db, &db_buf);
+    const db_path = db.path;
+    var engine = zav.engine.scan.Engine.open(gpa, io, Io.Dir.cwd(), db_path, .{ .allow_unsigned = cfg.allow_unsigned or db.sealed }) catch |e| {
         try err.print("zav-es-helper: cannot open {s}: {t}\n", .{ db_path, e });
         writeStatus(io, cfg.status, .failed, "database", started_ms, &stats_placeholder);
         return 2;
