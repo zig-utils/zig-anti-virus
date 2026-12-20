@@ -196,23 +196,39 @@ pub const FileKey = struct {
 /// scanned had the message's key before and after the read, on a local filesystem. A modified
 /// close forgets the file. A shared writable mapping (`NOTIFY_MMAP`) can change the bytes before
 /// the change time moves, so a mapped file is forgotten and held uncacheable while it stays in
-/// the uncacheable table. Accessed only from the ES handler queue, so it takes no lock.
+/// the uncacheable table. The ES handler queue and the close lanes (which insert the versions
+/// they scanned clean) share it under a spin lock held for a few compares.
 pub const VerdictCache = struct {
-    pub const sets = 4096;
+    /// 64Ki entries of 64 bytes, 4 MiB: a build or an editor session touches tens of
+    /// thousands of files an hour, and a smaller table evicted most of them before their next open.
+    pub const sets = 16384;
     pub const ways = 4;
     const volatile_sets = 1024;
 
+    busy: std.atomic.Value(bool) = .init(false),
     entries: [sets][ways]?FileKey = @splat(@splat(null)),
     next_way: [sets]u8 = @splat(0),
     uncacheable: [volatile_sets][ways]?[2]u64 = @splat(@splat(null)),
     next_uncacheable: [volatile_sets]u8 = @splat(0),
 
-    pub fn contains(vc: *const VerdictCache, k: FileKey) bool {
+    fn acquire(vc: *VerdictCache) void {
+        while (vc.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn release(vc: *VerdictCache) void {
+        vc.busy.store(false, .release);
+    }
+
+    pub fn contains(vc: *VerdictCache, k: FileKey) bool {
+        vc.acquire();
+        defer vc.release();
         for (vc.entries[k.hash() % sets]) |e| if (e) |x| if (x.eql(k)) return true;
         return false;
     }
 
     pub fn insert(vc: *VerdictCache, k: FileKey) void {
+        vc.acquire();
+        defer vc.release();
         if (vc.isUncacheable(k)) return;
         const set = k.hash() % sets;
         for (&vc.entries[set]) |*e| if (e.* == null or e.*.?.dev == k.dev and e.*.?.ino == k.ino) {
@@ -225,6 +241,12 @@ pub const VerdictCache = struct {
 
     /// Drop every version of the file.
     pub fn forget(vc: *VerdictCache, k: FileKey) void {
+        vc.acquire();
+        defer vc.release();
+        vc.forgetLocked(k);
+    }
+
+    fn forgetLocked(vc: *VerdictCache, k: FileKey) void {
         for (&vc.entries[k.hash() % sets]) |*e| if (e.*) |x| if (x.dev == k.dev and x.ino == k.ino) {
             e.* = null;
         };
@@ -232,7 +254,9 @@ pub const VerdictCache = struct {
 
     /// Forget the file and keep it out until the table needs its slot for another.
     pub fn markUncacheable(vc: *VerdictCache, k: FileKey) void {
-        vc.forget(k);
+        vc.acquire();
+        defer vc.release();
+        vc.forgetLocked(k);
         if (vc.isUncacheable(k)) return;
         const set = k.hash() % volatile_sets;
         vc.uncacheable[set][vc.next_uncacheable[set]] = .{ @bitCast(k.dev), k.ino };
@@ -370,6 +394,8 @@ pub const Processor = struct {
 
     /// NOTIFY_CLOSE of a modified file: a scan after the fact, with no reply. `scanner` is the
     /// backend that reads it, a `CloseWorker` lane's own when closes run off the handler queue.
+    /// A clean version is cached like an AUTH scan's, so the next open of a file just written
+    /// (a build's output, a download) is not read a second time.
     pub fn handleClose(p: *Processor, io: Io, ev: Event, scanner: Backend) void {
         const t0: i96 = Io.Clock.awake.now(io).toNanoseconds();
         _ = p.stats.notify_events.fetchAdd(1, .monotonic);
@@ -381,7 +407,8 @@ pub const Processor = struct {
                 _ = p.stats.notify_infected.fetchAdd(1, .monotonic);
                 p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .notify_infected, .sig_name = sig_name, .elapsed_us = elapsed_us });
             },
-            .clean => {
+            .clean => |read| {
+                if (p.cache) |vc| if (ev.key) |k| if (read) |r| if (r.eql(k)) vc.insert(k);
                 p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .notify_clean, .elapsed_us = elapsed_us });
             },
             .timed_out, .err, .skipped => {},
@@ -800,6 +827,8 @@ pub const CloseWorker = struct {
     const Slot = struct {
         hash: u64,
         pid: i32,
+        /// The version the newest close named, which a clean scan of it may be cached under.
+        key: ?FileKey,
         len: usize,
         path: [std.fs.max_path_bytes]u8,
     };
@@ -856,7 +885,7 @@ pub const CloseWorker = struct {
 
     /// Queue a close for scanning, or merge it into a queued close of the same path. Dropped when
     /// the queue is full, the worker is stopping, or the path cannot be held.
-    pub fn push(w: *CloseWorker, pid: i32, path: []const u8) Push {
+    pub fn push(w: *CloseWorker, pid: i32, path: []const u8, key: ?FileKey) Push {
         if (path.len > std.fs.max_path_bytes) return .dropped;
         const hash = std.hash.Wyhash.hash(0, path);
         w.lock.lockUncancelable(w.io);
@@ -868,6 +897,7 @@ pub const CloseWorker = struct {
             const slot = &w.slots[(w.head + i) % capacity];
             if (slot.hash == hash and std.mem.eql(u8, slot.path[0..slot.len], path)) {
                 slot.pid = pid;
+                slot.key = key;
                 w.lock.unlock(w.io);
                 return .coalesced;
             }
@@ -879,6 +909,7 @@ pub const CloseWorker = struct {
         const slot = &w.slots[(w.head + w.queued) % capacity];
         slot.hash = hash;
         slot.pid = pid;
+        slot.key = key;
         slot.len = path.len;
         @memcpy(slot.path[0..path.len], path);
         w.queued += 1;
@@ -899,13 +930,14 @@ pub const CloseWorker = struct {
             }
             const slot = &w.slots[w.head];
             const pid = slot.pid;
+            const key = slot.key;
             const len = slot.len;
             @memcpy(path_buf[0..len], slot.path[0..len]);
             w.head = (w.head + 1) % capacity;
             w.queued -= 1;
             w.lock.unlock(w.io);
             const proc = w.processor orelse continue;
-            proc.handleClose(w.io, .{ .kind = .notify_close, .pid = pid, .path = path_buf[0..len], .remaining_deadline_ms = 0 }, lane.backend());
+            proc.handleClose(w.io, .{ .kind = .notify_close, .pid = pid, .path = path_buf[0..len], .remaining_deadline_ms = 0, .key = key }, lane.backend());
         }
     }
 
@@ -1014,7 +1046,7 @@ pub const LiveClient = struct {
                     _ = proc.stats.muted_events.fetchAdd(1, .monotonic);
                     return;
                 }
-                switch (worker.push(ev.pid, ev.path)) {
+                switch (worker.push(ev.pid, ev.path, ev.key)) {
                     .queued => {},
                     .coalesced => _ = proc.stats.notify_coalesced.fetchAdd(1, .monotonic),
                     .dropped => _ = proc.stats.notify_dropped.fetchAdd(1, .monotonic),
@@ -1682,7 +1714,7 @@ test "endpoint security queues closes to worker lanes, merges repeats, filters e
     }
     worker.stop();
     try testing.expectEqual(@as(u64, CloseWorker.capacity), proc.stats.notify_infected.load(.monotonic));
-    try testing.expectEqual(CloseWorker.Push.dropped, worker.push(500, paths[0]));
+    try testing.expectEqual(CloseWorker.Push.dropped, worker.push(500, paths[0], null));
 }
 
 test "endpoint security answers a message delivered before es_subscribe returns" {
@@ -1860,6 +1892,13 @@ test "endpoint security verdict cache answers repeat opens and never outlives th
     try testing.expect(vc.contains(v3));
     vc.forget(v3);
     try testing.expect(!vc.contains(v3));
+
+    // A clean scan after a modified close caches the version written, so its next open is a hit;
+    // a close naming another version caches nothing.
+    proc.handleClose(io, .{ .kind = .notify_close, .pid = 15, .path = path, .remaining_deadline_ms = 0, .key = v2 }, mock.backend());
+    try testing.expect(!vc.contains(v2) and !vc.contains(v3));
+    proc.handleClose(io, .{ .kind = .notify_close, .pid = 15, .path = path, .remaining_deadline_ms = 0, .key = v3 }, mock.backend());
+    try testing.expect(vc.contains(v3));
 
     var file: EsFile = .{ .path = .{ .length = path.len, .data = path.ptr }, .path_truncated = false };
     file.stat = blk: {
