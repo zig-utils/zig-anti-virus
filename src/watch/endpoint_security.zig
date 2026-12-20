@@ -131,6 +131,11 @@ pub const Stats = struct {
     notify_dropped: std.atomic.Value(u64) = .init(0),
     /// Modified-file closes merged into a close of the same path still waiting in the queue.
     notify_coalesced: std.atomic.Value(u64) = .init(0),
+    /// Microseconds spent scanning for AUTH answers, for closes, and in the ES handler as a
+    /// whole: where the helper's CPU goes.
+    auth_scan_us: std.atomic.Value(u64) = .init(0),
+    close_scan_us: std.atomic.Value(u64) = .init(0),
+    handler_us: std.atomic.Value(u64) = .init(0),
 };
 
 pub const Event = struct {
@@ -223,6 +228,7 @@ pub const Processor = struct {
             }
             const outcome = p.backend.scan_path(p.backend.ctx, ev.path, budget_ms);
             const elapsed_us: u64 = @intCast(@max(0, @divFloor(Io.Clock.awake.now(io).toNanoseconds() - t0, 1000)));
+            _ = p.stats.auth_scan_us.fetchAdd(elapsed_us, .monotonic);
             switch (outcome) {
                 .clean => {
                     _ = p.stats.auth_allowed_cached.fetchAdd(1, .monotonic);
@@ -256,6 +262,7 @@ pub const Processor = struct {
         _ = p.stats.notify_events.fetchAdd(1, .monotonic);
         const outcome = scanner.scan_path(scanner.ctx, ev.path, p.opts.max_scan_ms);
         const elapsed_us: u64 = @intCast(@max(0, @divFloor(Io.Clock.awake.now(io).toNanoseconds() - t0, 1000)));
+        _ = p.stats.close_scan_us.fetchAdd(elapsed_us, .monotonic);
         switch (outcome) {
             .infected => |sig_name| {
                 _ = p.stats.notify_infected.fetchAdd(1, .monotonic);
@@ -813,6 +820,8 @@ pub const LiveClient = struct {
 
     fn dispatch(self: *LiveClient, msg: *const EsMessage) void {
         const proc = self.processor orelse return;
+        const t0: i96 = Io.Clock.awake.now(self.io).toNanoseconds();
+        defer _ = proc.stats.handler_us.fetchAdd(@intCast(@max(0, @divFloor(Io.Clock.awake.now(self.io).toNanoseconds() - t0, 1000))), .monotonic);
         if (eventFromMessage(msg, self.sys.mach_absolute_time(), self.timebase)) |ev| {
             if (ev.kind == .notify_close) if (self.close_worker) |worker| {
                 // Filtered here, so closes that would never be scanned take no queue slot.
@@ -901,6 +910,9 @@ pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, p
         .skipped = stats.auth_skipped.load(.monotonic),
         .notify_dropped = stats.notify_dropped.load(.monotonic),
         .notify_coalesced = stats.notify_coalesced.load(.monotonic),
+        .auth_scan_us = stats.auth_scan_us.load(.monotonic),
+        .close_scan_us = stats.close_scan_us.load(.monotonic),
+        .handler_us = stats.handler_us.load(.monotonic),
     }, .{}, w);
     try w.writeByte('\n');
 }
@@ -1165,6 +1177,7 @@ test "endpoint security event and status records are one JSON document each" {
     try writeStatusJson(&w, stateForError(error.NotEntitled), "es_new_client", 77, 10, 20, &stats);
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"state\":\"not_entitled\",\"detail\":\"es_new_client\",\"pid\":77,"));
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"deadline_fallbacks\":2,") != null);
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "\"auth_scan_us\":0,\"close_scan_us\":0,\"handler_us\":0}\n"));
 }
 
 const FakeEs = struct {
