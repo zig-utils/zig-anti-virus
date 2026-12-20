@@ -112,8 +112,8 @@ pub const Stats = struct {
     notify_infected: std.atomic.Value(u64) = .init(0),
     muted_events: std.atomic.Value(u64) = .init(0),
     deadline_fallbacks: std.atomic.Value(u64) = .init(0),
-    /// AUTH events allowed without a scan because the target is not a regular file with its
-    /// contents on disk (a FIFO, a device, a file-provider placeholder); see `openForScan`.
+    /// AUTH events allowed uncached without a scan: file-provider placeholders whose contents are
+    /// not on disk yet (see `openForScan`).
     auth_skipped: std.atomic.Value(u64) = .init(0),
     /// Modified-file closes not scanned because the close queue was full (see `CloseWorker`).
     notify_dropped: std.atomic.Value(u64) = .init(0),
@@ -134,7 +134,7 @@ pub const ScanOutcome = union(enum) {
     infected: []const u8,
     timed_out,
     err,
-    /// Nothing to scan: the path is not a regular file with its contents on disk.
+    /// Not scanned yet: a file-provider placeholder whose contents are not on disk.
     skipped,
 };
 
@@ -268,7 +268,14 @@ pub const Processor = struct {
 /// the like), and reading it first downloads them, which can take any amount of time.
 pub const SF_DATALESS: u32 = 0x40000000;
 
-const OpenForScan = union(enum) { file: Io.File, skip, err };
+const OpenForScan = union(enum) {
+    file: Io.File,
+    /// Not a regular file (a directory, FIFO, socket or device): no contents to scan.
+    not_file,
+    /// A file-provider placeholder: its contents are not on disk yet.
+    placeholder,
+    err,
+};
 
 /// Open `path` for a scan without ever blocking the ES handler queue. Every AUTH message queued
 /// behind a blocked open misses its deadline, and the kernel then kills the whole client. A plain
@@ -287,32 +294,37 @@ fn openForScan(io: Io, path: []const u8) OpenForScan {
     const z: [*:0]const u8 = buf[0..path.len :0];
     var st: c.Stat = undefined;
     if (c.stat(z, &st) != 0) return .err;
-    if (!scannable(st)) return .skip;
+    if (classify(st)) |not_scannable| return not_scannable;
     const fd = c.open(z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
     if (fd < 0) return .err;
-    if (c.fstat(fd, &st) != 0 or !scannable(st)) {
+    const swapped: ?OpenForScan = if (c.fstat(fd, &st) != 0) .err else classify(st);
+    if (swapped) |not_scannable| {
         _ = c.close(fd);
-        return .skip;
+        return not_scannable;
     }
     return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
 }
 
-fn scannable(st: c.Stat) bool {
-    if (st.mode & c.S.IFMT != c.S.IFREG) return false;
-    if (@hasField(c.Stat, "flags") and st.flags & SF_DATALESS != 0) return false;
-    return true;
+/// Null for a regular file whose contents are on disk; otherwise why it is not scanned.
+fn classify(st: c.Stat) ?OpenForScan {
+    if (st.mode & c.S.IFMT != c.S.IFREG) return .not_file;
+    if (@hasField(c.Stat, "flags") and st.flags & SF_DATALESS != 0) return .placeholder;
+    return null;
 }
 
 /// Scan a file path through `Pipeline.scanFile` within `budget_ms`.
 pub fn scanFilePath(io: Io, pipeline: *scan_mod.Pipeline, path: []const u8, budget_ms: u32, name_buf: *[128]u8) ScanOutcome {
     const file = switch (openForScan(io, path)) {
         .file => |f| f,
-        .skip => return .skipped,
+        // Clean, so cached: the kernel drops the entry if it changes, and opens of directories
+        // are a large share of all AUTH_OPEN traffic.
+        .not_file => return .clean,
+        .placeholder => return .skipped,
         .err => return .err,
     };
     defer file.close(io);
     const stat = file.stat(io) catch return .err;
-    if (stat.kind != .file) return .skipped;
+    if (stat.kind != .file) return .clean;
     const saved = pipeline.limits.max_scan_time_ms;
     defer pipeline.limits.max_scan_time_ms = saved;
     if (budget_ms > 0) pipeline.limits.max_scan_time_ms = budget_ms;
@@ -826,6 +838,7 @@ const MockEs = struct {
     replies: std.ArrayList(AuthReply) = .empty,
     logs: std.ArrayList(EventLog) = .empty,
     force_timeout: bool = false,
+    force_skip: bool = false,
     sig_buf: [128]u8 = undefined,
     gpa: std.mem.Allocator,
 
@@ -850,6 +863,7 @@ const MockEs = struct {
     fn scanPath(ctx: *anyopaque, path: []const u8, budget_ms: u32) ScanOutcome {
         const m: *MockEs = @ptrCast(@alignCast(ctx));
         if (m.force_timeout) return .timed_out;
+        if (m.force_skip) return .skipped;
         return scanFilePath(m.io, m.pipeline, path, budget_ms, &m.sig_buf);
     }
 
@@ -1230,7 +1244,7 @@ test "endpoint security live dispatch denies an EICAR executable and answers cle
     try testing.expectEqual(@as(u64, 1), proc.stats.deadline_fallbacks.load(.monotonic));
 }
 
-test "endpoint security scans never open a FIFO or a device, and report a missing file" {
+test "endpoint security scans never open a FIFO or a device, and allow a placeholder uncached" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1254,16 +1268,19 @@ test "endpoint security scans never open a FIFO or a device, and report a missin
     };
     try testing.expectEqual(@as(c_int, 0), libc.mkfifo(fifo_path, 0o600));
 
-    // A FIFO nobody writes to: a plain open would wait here forever.
+    // A FIFO nobody writes to: a plain open would wait here forever. Neither it nor a device has
+    // contents to scan, so both are clean (and so cached), as directories are.
     var name: [128]u8 = undefined;
-    try testing.expectEqual(ScanOutcome.skipped, scanFilePath(io, pipeline, fifo_path, 250, &name));
-    try testing.expectEqual(ScanOutcome.skipped, scanFilePath(io, pipeline, "/dev/null", 250, &name));
+    try testing.expectEqual(ScanOutcome.clean, scanFilePath(io, pipeline, fifo_path, 250, &name));
+    try testing.expectEqual(ScanOutcome.clean, scanFilePath(io, pipeline, "/dev/null", 250, &name));
+    try testing.expectEqual(ScanOutcome.clean, scanFilePath(io, pipeline, dir_abs, 250, &name));
     const missing = try std.fmt.allocPrint(gpa, "{s}/missing", .{dir_abs});
     defer gpa.free(missing);
     try testing.expectEqual(ScanOutcome.err, scanFilePath(io, pipeline, missing, 250, &name));
 
-    // Through the processor, a skipped target is allowed, uncached, and is no deadline fallback.
-    var mock: MockEs = .{ .io = io, .pipeline = pipeline, .gpa = gpa };
+    // Through the processor, a skipped placeholder is allowed, uncached, and is no deadline
+    // fallback. (A real placeholder needs a file provider, so the outcome is forced here.)
+    var mock: MockEs = .{ .io = io, .pipeline = pipeline, .gpa = gpa, .force_skip = true };
     defer mock.deinit();
     var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = mock.backend() };
     proc.handleEvent(io, .{ .kind = .auth_open, .pid = 500, .path = fifo_path, .remaining_deadline_ms = 30_000 });
