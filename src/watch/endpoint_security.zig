@@ -117,6 +117,8 @@ pub const Stats = struct {
     auth_skipped: std.atomic.Value(u64) = .init(0),
     /// Modified-file closes not scanned because the close queue was full (see `CloseWorker`).
     notify_dropped: std.atomic.Value(u64) = .init(0),
+    /// Modified-file closes merged into a close of the same path still waiting in the queue.
+    notify_coalesced: std.atomic.Value(u64) = .init(0),
 };
 
 pub const Event = struct {
@@ -181,13 +183,16 @@ pub const Processor = struct {
     self_pid: i32,
     backend: Backend,
     stats: Stats = .{},
-    /// Scans closes through this backend when set, so they can run off the AUTH reply path.
-    close_backend: ?Backend = null,
+
+    /// The event comes from a muted process or names an excluded path: answered without a scan.
+    pub fn ignores(p: *const Processor, ev: Event) bool {
+        return isMutedPid(ev.pid, p.self_pid, p.opts.muted_pids) or fsevents.isExcluded(ev.path, p.opts.excludes);
+    }
 
     pub fn handleEvent(p: *Processor, io: Io, ev: Event) void {
         const is_auth = ev.kind == .auth_exec or ev.kind == .auth_open;
 
-        if (isMutedPid(ev.pid, p.self_pid, p.opts.muted_pids) or fsevents.isExcluded(ev.path, p.opts.excludes)) {
+        if (p.ignores(ev)) {
             _ = p.stats.muted_events.fetchAdd(1, .monotonic);
             if (is_auth) {
                 p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
@@ -196,8 +201,8 @@ pub const Processor = struct {
             return;
         }
 
-        const t0: i96 = Io.Clock.awake.now(io).toNanoseconds();
         if (is_auth) {
+            const t0: i96 = Io.Clock.awake.now(io).toNanoseconds();
             _ = p.stats.auth_events.fetchAdd(1, .monotonic);
             const budget_ms = computeScanBudgetMs(ev.remaining_deadline_ms, p.opts);
             if (budget_ms == 0) {
@@ -229,9 +234,14 @@ pub const Processor = struct {
             return;
         }
 
-        // NOTIFY_CLOSE: asynchronous post-close scan (no auth response required).
+        p.handleClose(io, ev, p.backend);
+    }
+
+    /// NOTIFY_CLOSE of a modified file: a scan after the fact, with no reply. `scanner` is the
+    /// backend that reads it, a `CloseWorker` lane's own when closes run off the handler queue.
+    pub fn handleClose(p: *Processor, io: Io, ev: Event, scanner: Backend) void {
+        const t0: i96 = Io.Clock.awake.now(io).toNanoseconds();
         _ = p.stats.notify_events.fetchAdd(1, .monotonic);
-        const scanner = p.close_backend orelse p.backend;
         const outcome = scanner.scan_path(scanner.ctx, ev.path, p.opts.max_scan_ms);
         const elapsed_us: u64 = @intCast(@max(0, @divFloor(Io.Clock.awake.now(io).toNanoseconds() - t0, 1000)));
         switch (outcome) {
@@ -572,75 +582,115 @@ fn handlerInvoke(_: *const HandlerBlock, _: *anyopaque, msg: *const EsMessage) c
     live.dispatch(msg);
 }
 
-/// Scans of modified files after they close, on a thread and a pipeline of their own.
+/// Scans of modified files after they close, on threads and pipelines of their own.
 ///
 /// The ES handler queue is serial. A close scan done on it (up to `max_scan_ms` each) holds every
 /// AUTH message queued behind it, and a busy build or download pushes one of them past its kernel
 /// deadline, which gets the whole client killed. The handler only copies the path into this
-/// bounded queue. When the queue is full the close is dropped and counted (`notify_dropped`),
-/// never waited for: a close needs no reply, so a dropped one costs only that late scan.
+/// bounded queue, which `max_lanes` threads drain, each scanning through a pipeline of its own.
+///
+/// A close of a path still waiting in the queue is merged into it (`notify_coalesced`): the scan
+/// reads the file as it is when it starts, so one scan covers both. When the queue is full the
+/// close is dropped and counted (`notify_dropped`), never waited for: a close needs no reply, and
+/// the file is still scanned at its next open or exec.
 pub const CloseWorker = struct {
-    pub const capacity = 256;
+    pub const capacity = 1024;
+    pub const max_lanes = 4;
+
+    pub const Push = enum { queued, coalesced, dropped };
 
     const Slot = struct {
+        hash: u64,
         pid: i32,
         len: usize,
         path: [std.fs.max_path_bytes]u8,
     };
 
+    /// One draining thread and the pipeline it scans with.
+    const Lane = struct {
+        worker: *CloseWorker,
+        pipeline: *scan_mod.Pipeline,
+        sig_buf: [128]u8 = undefined,
+        thread: ?std.Thread = null,
+
+        fn backend(lane: *Lane) Backend {
+            return .{ .ctx = lane, .respond_auth = noReply, .scan_path = scan };
+        }
+    };
+
     io: Io,
-    pipeline: *scan_mod.Pipeline,
     processor: ?*Processor = null,
-    sig_buf: [128]u8 = undefined,
+    lanes: [max_lanes]Lane = undefined,
+    lane_count: usize = 0,
     lock: Io.Mutex = .init,
     ready: Io.Condition = .init,
     slots: [capacity]Slot = undefined,
     head: usize = 0,
     queued: usize = 0,
     closing: bool = false,
-    thread: ?std.Thread = null,
 
-    /// The backend for `Processor.close_backend`: scans through this worker's own pipeline.
-    pub fn backend(w: *CloseWorker) Backend {
-        return .{ .ctx = w, .respond_auth = noReply, .scan_path = scan };
+    /// A worker that scans with one lane per pipeline (at most `max_lanes`).
+    pub fn init(w: *CloseWorker, io: Io, pipelines: []const *scan_mod.Pipeline) void {
+        w.* = .{ .io = io };
+        for (pipelines[0..@min(pipelines.len, max_lanes)]) |pl| {
+            w.lanes[w.lane_count] = .{ .worker = w, .pipeline = pl };
+            w.lane_count += 1;
+        }
     }
 
     pub fn start(w: *CloseWorker, processor: *Processor) std.Thread.SpawnError!void {
         w.processor = processor;
-        w.thread = try std.Thread.spawn(.{}, run, .{w});
+        errdefer w.stop();
+        for (w.lanes[0..w.lane_count]) |*lane| lane.thread = try std.Thread.spawn(.{}, run, .{lane});
     }
 
-    /// Finish the scan in hand, drop what is still queued, and join the thread.
+    /// Finish the scans in hand, drop what is still queued, and join the threads.
     pub fn stop(w: *CloseWorker) void {
-        const thread = w.thread orelse return;
         w.lock.lockUncancelable(w.io);
         w.closing = true;
         w.lock.unlock(w.io);
         w.ready.broadcast(w.io);
-        thread.join();
-        w.thread = null;
+        for (w.lanes[0..w.lane_count]) |*lane| if (lane.thread) |t| {
+            t.join();
+            lane.thread = null;
+        };
     }
 
-    /// Queue a close for scanning. False when the queue is full, the worker is stopping, or the
-    /// path cannot be held; the caller counts that as a dropped close.
-    pub fn push(w: *CloseWorker, pid: i32, path: []const u8) bool {
-        if (path.len > std.fs.max_path_bytes) return false;
+    /// Queue a close for scanning, or merge it into a queued close of the same path. Dropped when
+    /// the queue is full, the worker is stopping, or the path cannot be held.
+    pub fn push(w: *CloseWorker, pid: i32, path: []const u8) Push {
+        if (path.len > std.fs.max_path_bytes) return .dropped;
+        const hash = std.hash.Wyhash.hash(0, path);
         w.lock.lockUncancelable(w.io);
-        if (w.queued == capacity or w.closing) {
+        if (w.closing) {
             w.lock.unlock(w.io);
-            return false;
+            return .dropped;
+        }
+        for (0..w.queued) |i| {
+            const slot = &w.slots[(w.head + i) % capacity];
+            if (slot.hash == hash and std.mem.eql(u8, slot.path[0..slot.len], path)) {
+                slot.pid = pid;
+                w.lock.unlock(w.io);
+                return .coalesced;
+            }
+        }
+        if (w.queued == capacity) {
+            w.lock.unlock(w.io);
+            return .dropped;
         }
         const slot = &w.slots[(w.head + w.queued) % capacity];
+        slot.hash = hash;
         slot.pid = pid;
         slot.len = path.len;
         @memcpy(slot.path[0..path.len], path);
         w.queued += 1;
         w.lock.unlock(w.io);
         w.ready.signal(w.io);
-        return true;
+        return .queued;
     }
 
-    fn run(w: *CloseWorker) void {
+    fn run(lane: *Lane) void {
+        const w = lane.worker;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         while (true) {
             w.lock.lockUncancelable(w.io);
@@ -657,13 +707,13 @@ pub const CloseWorker = struct {
             w.queued -= 1;
             w.lock.unlock(w.io);
             const proc = w.processor orelse continue;
-            proc.handleEvent(w.io, .{ .kind = .notify_close, .pid = pid, .path = path_buf[0..len], .remaining_deadline_ms = 0 });
+            proc.handleClose(w.io, .{ .kind = .notify_close, .pid = pid, .path = path_buf[0..len], .remaining_deadline_ms = 0 }, lane.backend());
         }
     }
 
     fn scan(ctx: *anyopaque, path: []const u8, budget_ms: u32) ScanOutcome {
-        const w: *CloseWorker = @ptrCast(@alignCast(ctx));
-        return scanFilePath(w.io, w.pipeline, path, budget_ms, &w.sig_buf);
+        const lane: *Lane = @ptrCast(@alignCast(ctx));
+        return scanFilePath(lane.worker.io, lane.pipeline, path, budget_ms, &lane.sig_buf);
     }
 
     fn noReply(_: *anyopaque, _: ?*const anyopaque, _: AuthReply) void {}
@@ -746,7 +796,16 @@ pub const LiveClient = struct {
         const proc = self.processor orelse return;
         if (eventFromMessage(msg, self.sys.mach_absolute_time(), self.timebase)) |ev| {
             if (ev.kind == .notify_close) if (self.close_worker) |worker| {
-                if (!worker.push(ev.pid, ev.path)) _ = proc.stats.notify_dropped.fetchAdd(1, .monotonic);
+                // Filtered here, so closes that would never be scanned take no queue slot.
+                if (proc.ignores(ev)) {
+                    _ = proc.stats.muted_events.fetchAdd(1, .monotonic);
+                    return;
+                }
+                switch (worker.push(ev.pid, ev.path)) {
+                    .queued => {},
+                    .coalesced => _ = proc.stats.notify_coalesced.fetchAdd(1, .monotonic),
+                    .dropped => _ = proc.stats.notify_dropped.fetchAdd(1, .monotonic),
+                }
                 return;
             };
             proc.handleEvent(self.io, ev);
@@ -822,6 +881,7 @@ pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, p
         .notify_infected = stats.notify_infected.load(.monotonic),
         .skipped = stats.auth_skipped.load(.monotonic),
         .notify_dropped = stats.notify_dropped.load(.monotonic),
+        .notify_coalesced = stats.notify_coalesced.load(.monotonic),
     }, .{}, w);
     try w.writeByte('\n');
 }
@@ -1291,7 +1351,7 @@ test "endpoint security scans never open a FIFO or a device, and allow a placeho
     try testing.expect(!mock.replies.items[0].cache);
 }
 
-test "endpoint security queues closes to a worker thread and drops them when the queue is full" {
+test "endpoint security queues closes to worker lanes, merges repeats, filters excludes and drops overflow" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1305,14 +1365,26 @@ test "endpoint security queues closes to a worker thread and drops them when the
     defer engine.close(gpa);
     const auth_pipeline = try scan_mod.Pipeline.init(gpa, io, &engine);
     defer auth_pipeline.deinit();
-    const close_pipeline = try scan_mod.Pipeline.init(gpa, io, &engine);
-    defer close_pipeline.deinit();
+    const lane_a = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer lane_a.deinit();
+    const lane_b = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer lane_b.deinit();
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "dropped.com", .data = builtin_rules.eicar });
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_abs = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
-    const eicar_path = try std.fmt.allocPrint(gpa, "{s}/dropped.com", .{dir_abs});
-    defer gpa.free(eicar_path);
+    // One more file than the queue holds, each a distinct path to the test signature.
+    var paths: [CloseWorker.capacity + 1][]u8 = undefined;
+    for (&paths, 0..) |*path, i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "d{d}.com", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = builtin_rules.eicar });
+        path.* = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_abs, name });
+    }
+    defer for (paths) |path| gpa.free(path);
+    const excluded = try std.fmt.allocPrint(gpa, "{s}/skip", .{dir_abs});
+    defer gpa.free(excluded);
+    const excluded_file = try std.fmt.allocPrint(gpa, "{s}/skip/x.com", .{dir_abs});
+    defer gpa.free(excluded_file);
 
     var dummy: u8 = 0;
     var live: LiveClient = .{
@@ -1340,19 +1412,19 @@ test "endpoint security queues closes to a worker thread and drops them when the
     };
     const worker = try gpa.create(CloseWorker);
     defer gpa.destroy(worker);
-    worker.* = .{ .io = io, .pipeline = close_pipeline };
+    worker.init(io, &.{ lane_a, lane_b });
+    try testing.expectEqual(@as(usize, 2), worker.lane_count);
     var proc: Processor = .{
-        .opts = .{ .excludes = &.{} },
+        .opts = .{ .excludes = &.{excluded} },
         .self_pid = 1,
         .backend = live.backend(),
-        .close_backend = worker.backend(),
     };
     live.processor = &proc;
     live.close_worker = worker;
     live_instance = &live;
     defer live_instance = null;
 
-    var file: EsFile = .{ .path = .{ .length = eicar_path.len, .data = eicar_path.ptr }, .path_truncated = false };
+    var file: EsFile = .{ .path = .{ .length = paths[0].len, .data = paths[0].ptr }, .path_truncated = false };
     var writer: EsProcess = std.mem.zeroes(EsProcess);
     writer.audit_token.val[5] = 500;
     var msg = std.mem.zeroes(EsMessage);
@@ -1361,14 +1433,30 @@ test "endpoint security queues closes to a worker thread and drops them when the
     msg.event_type = ES_EVENT_TYPE_NOTIFY_CLOSE;
     msg.event = .{ .close = .{ .modified = true, .target = &file } };
 
-    // With the worker not yet running, the handler only queues: nothing is scanned on its
+    const close = struct {
+        fn of(client: *anyopaque, f: *EsFile, m: *EsMessage, path: []const u8) void {
+            f.path = .{ .length = path.len, .data = path.ptr };
+            handler_block.invoke(&handler_block, client, m);
+        }
+    };
+
+    // With the lanes not yet running, the handler only queues: nothing is scanned on its
     // thread, a full queue takes no more, and the overflow is counted rather than waited for.
-    for (0..CloseWorker.capacity + 1) |_| handler_block.invoke(&handler_block, &dummy, &msg);
+    for (paths) |path| close.of(&dummy, &file, &msg, path);
     try testing.expectEqual(@as(usize, CloseWorker.capacity), worker.queued);
     try testing.expectEqual(@as(u64, 1), proc.stats.notify_dropped.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), proc.stats.notify_events.load(.monotonic));
 
-    // The worker scans every queued close on its own thread and finds each one.
+    // A path already waiting is merged even into a full queue, and an excluded path never
+    // takes a slot.
+    close.of(&dummy, &file, &msg, paths[0]);
+    try testing.expectEqual(@as(u64, 1), proc.stats.notify_coalesced.load(.monotonic));
+    close.of(&dummy, &file, &msg, excluded_file);
+    try testing.expectEqual(@as(u64, 1), proc.stats.muted_events.load(.monotonic));
+    try testing.expectEqual(@as(usize, CloseWorker.capacity), worker.queued);
+    try testing.expectEqual(@as(u64, 1), proc.stats.notify_dropped.load(.monotonic));
+
+    // The lanes scan every queued close on their own threads and find each one.
     try worker.start(&proc);
     var waited_ms: u32 = 0;
     while (proc.stats.notify_infected.load(.monotonic) < CloseWorker.capacity and waited_ms < 20_000) : (waited_ms += 5) {
@@ -1376,7 +1464,7 @@ test "endpoint security queues closes to a worker thread and drops them when the
     }
     worker.stop();
     try testing.expectEqual(@as(u64, CloseWorker.capacity), proc.stats.notify_infected.load(.monotonic));
-    try testing.expect(!worker.push(500, eicar_path));
+    try testing.expectEqual(CloseWorker.Push.dropped, worker.push(500, paths[0]));
 }
 
 test "endpoint security answers a message delivered before es_subscribe returns" {

@@ -255,15 +255,17 @@ pub fn main(init: std.process.Init) !u8 {
         .backend = live.backend(),
     };
 
-    // Closes are scanned on a worker thread with a pipeline of its own, so a slow scan never holds
-    // the serial queue every AUTH reply goes through (see `es.CloseWorker`).
-    const close_pipeline = try zav.engine.scan.Pipeline.init(gpa, io, &engine);
-    defer close_pipeline.deinit();
+    // Closes are scanned on worker threads, each with a pipeline of its own, so a slow scan never
+    // holds the serial queue every AUTH reply goes through (see `es.CloseWorker`). Two lanes keep
+    // up with build and install bursts for about 3 MiB more than one.
+    const close_a = try zav.engine.scan.Pipeline.init(gpa, io, &engine);
+    defer close_a.deinit();
+    const close_b = try zav.engine.scan.Pipeline.init(gpa, io, &engine);
+    defer close_b.deinit();
     const closer = try gpa.create(es.CloseWorker);
     defer gpa.destroy(closer);
-    closer.* = .{ .io = io, .pipeline = close_pipeline };
+    closer.init(io, &.{ close_a, close_b });
     if (!cfg.check) {
-        proc.close_backend = closer.backend();
         try closer.start(&proc);
         live.close_worker = closer;
     }
