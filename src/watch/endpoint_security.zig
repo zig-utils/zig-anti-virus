@@ -905,3 +905,159 @@ test "endpoint security event and status records are one JSON document each" {
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"state\":\"not_entitled\",\"detail\":\"es_new_client\",\"pid\":77,"));
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"deadline_fallbacks\":2,") != null);
 }
+
+const FakeEs = struct {
+    var auth_calls: u32 = 0;
+    var flags_calls: u32 = 0;
+    var last_result: u32 = 99;
+    var last_flags: u32 = 99;
+    var last_cache: bool = false;
+
+    fn respondAuth(_: *anyopaque, _: *const anyopaque, result: u32, cache: bool) callconv(.c) u32 {
+        auth_calls += 1;
+        last_result = result;
+        last_cache = cache;
+        return 0;
+    }
+    fn respondFlags(_: *anyopaque, _: *const anyopaque, flags: u32, cache: bool) callconv(.c) u32 {
+        flags_calls += 1;
+        last_flags = flags;
+        last_cache = cache;
+        return 0;
+    }
+    fn unused4(_: *anyopaque, _: [*]const u32, _: u32) callconv(.c) u32 {
+        return 0;
+    }
+    fn unusedMute(_: *anyopaque, _: [*:0]const u8, _: u32) callconv(.c) u32 {
+        return 0;
+    }
+    fn unusedDelete(_: *anyopaque) callconv(.c) u32 {
+        return 0;
+    }
+    fn unusedNew(_: *?*anyopaque, _: *const anyopaque) callconv(.c) u32 {
+        return ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED;
+    }
+    fn unusedMuteProcess(_: *anyopaque, _: *const AuditToken) callconv(.c) u32 {
+        return 0;
+    }
+    var now: u64 = 0;
+    fn machNow() callconv(.c) u64 {
+        return now;
+    }
+    fn timebase(tb: *Timebase) callconv(.c) c_int {
+        tb.* = .{ .numer = 1, .denom = 1 };
+        return 0;
+    }
+    fn taskInfo(_: u32, _: c_int, _: *AuditToken, _: *u32) callconv(.c) c_int {
+        return 1;
+    }
+    var task_self: u32 = 0;
+    var isa_word: usize = 0;
+};
+
+test "endpoint security live dispatch denies an EICAR executable and answers clean files in time" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var comp = Compiler.init(gpa);
+    defer comp.deinit();
+    try comp.addBuiltin();
+    _ = try comp.write(io, tmp.dir, "dispatch.zavdb", .{ .db_version = 1 });
+    var engine = try @import("../engine/layerscan.zig").Engine.open(gpa, io, tmp.dir, "dispatch.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const pipeline = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer pipeline.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "eicar.command", .data = builtin_rules.eicar });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_abs = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const eicar_path = try std.fmt.allocPrint(gpa, "{s}/eicar.command", .{dir_abs});
+    defer gpa.free(eicar_path);
+
+    // The live client with libEndpointSecurity and libSystem replaced by recording fakes: every
+    // step after the kernel hands over a message is the production path, block invoke included.
+    var dummy: u8 = 0;
+    var live: LiveClient = .{
+        .lib = .{
+            .handle = &dummy,
+            .es_respond_auth_result = FakeEs.respondAuth,
+            .es_respond_flags_result = FakeEs.respondFlags,
+            .es_subscribe = FakeEs.unused4,
+            .es_mute_path = FakeEs.unusedMute,
+            .es_delete_client = FakeEs.unusedDelete,
+            .es_new_client = FakeEs.unusedNew,
+            .es_mute_process = FakeEs.unusedMuteProcess,
+        },
+        .sys = .{
+            .handle = &dummy,
+            .mach_absolute_time = FakeEs.machNow,
+            .mach_timebase_info = FakeEs.timebase,
+            .task_info = FakeEs.taskInfo,
+            .mach_task_self = &FakeEs.task_self,
+            .global_block_isa = &FakeEs.isa_word,
+        },
+        .io = io,
+        .pipeline = pipeline,
+        .client = &dummy,
+    };
+    var proc: Processor = .{ .opts = .{ .excludes = &.{"/System"} }, .self_pid = 1, .backend = live.backend() };
+    live.processor = &proc;
+    live_instance = &live;
+    defer live_instance = null;
+
+    const file_of = struct {
+        fn make(p: []const u8) EsFile {
+            return .{ .path = .{ .length = p.len, .data = p.ptr }, .path_truncated = false };
+        }
+    }.make;
+    var token: AuditToken = .{ .val = @splat(0) };
+    token.val[5] = 500;
+    var exe_file = file_of(eicar_path);
+    var target: EsProcess = std.mem.zeroes(EsProcess);
+    target.audit_token = token;
+    target.executable = &exe_file;
+    var msg = std.mem.zeroes(EsMessage);
+    msg.process = &target;
+    msg.action_type = ES_ACTION_TYPE_AUTH;
+    msg.event_type = ES_EVENT_TYPE_AUTH_EXEC;
+    msg.event = .{ .exec = .{ .target = &target } };
+    // A real-looking deadline: 30 s of Mach time ahead (timebase 1:1, so ticks are nanoseconds).
+    FakeEs.now = 1_000_000_000;
+    msg.deadline = FakeEs.now + 30 * std.time.ns_per_s;
+
+    handler_block.invoke(&handler_block, &dummy, &msg);
+    try testing.expectEqual(@as(u32, 1), FakeEs.auth_calls);
+    try testing.expectEqual(ES_AUTH_RESULT_DENY, FakeEs.last_result);
+    try testing.expect(!FakeEs.last_cache);
+    try testing.expectEqual(@as(u64, 1), proc.stats.auth_denied.load(.monotonic));
+
+    // Many opens of ordinary files, each answered through es_respond_flags_result, allowed and
+    // cached, with no deadline fallback: the workload a soak would exercise, in miniature.
+    var names: [64][]u8 = undefined;
+    for (&names, 0..) |*n, i| {
+        n.* = try std.fmt.allocPrint(gpa, "{s}/doc{d}.txt", .{ dir_abs, i });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = n.*, .data = "ordinary text file\n" });
+    }
+    defer for (names) |n| gpa.free(n);
+    msg.event_type = ES_EVENT_TYPE_AUTH_OPEN;
+    for (0..8) |_| for (names) |n| {
+        var f = file_of(n);
+        msg.event = .{ .open = .{ .fflag = 1, .file = &f } };
+        handler_block.invoke(&handler_block, &dummy, &msg);
+        try testing.expectEqual(ES_OPEN_FLAGS_ALLOW_ALL, FakeEs.last_flags);
+        try testing.expect(FakeEs.last_cache);
+    };
+    try testing.expectEqual(@as(u32, 512), FakeEs.flags_calls);
+    try testing.expectEqual(@as(u32, 1), FakeEs.auth_calls);
+    try testing.expectEqual(@as(u64, 0), proc.stats.deadline_fallbacks.load(.monotonic));
+    try testing.expectEqual(@as(u64, 512), proc.stats.auth_allowed_cached.load(.monotonic));
+
+    // Past its deadline, a message is still answered at once (uncached allow), never left waiting.
+    FakeEs.now = msg.deadline + 1;
+    handler_block.invoke(&handler_block, &dummy, &msg);
+    try testing.expectEqual(@as(u32, 513), FakeEs.flags_calls);
+    try testing.expect(!FakeEs.last_cache);
+    try testing.expectEqual(@as(u64, 1), proc.stats.deadline_fallbacks.load(.monotonic));
+}
