@@ -47,14 +47,15 @@ const Config = struct {
     check: bool = false,
 };
 
-/// Event log sink. ES delivers a client's messages serially on one queue, so only that queue
-/// writes here and no lock is needed.
+/// Event log sink. Two threads write here, the ES handler queue (AUTH verdicts) and the close
+/// worker (close scans), so each record is written under `lock`.
 const EventSink = struct {
     io: Io,
     path: []const u8,
     file: ?Io.File = null,
     written: u64 = 0,
     buf: [4096]u8 = undefined,
+    lock: Io.Mutex = .init,
 
     fn open(sink: *EventSink) void {
         const dir = std.fs.path.dirname(sink.path) orelse "/";
@@ -77,6 +78,8 @@ const EventSink = struct {
         const sink: *EventSink = @ptrCast(@alignCast(ctx.?));
         // Clean cached allows are the common case and carry no information worth a log line.
         if (ev.verdict == .allowed_cached or ev.verdict == .muted or ev.verdict == .notify_clean) return;
+        sink.lock.lockUncancelable(sink.io);
+        defer sink.lock.unlock(sink.io);
         if (sink.written >= max_log_bytes) sink.roll();
         const file = sink.file orelse return;
         var w = file.writerStreaming(sink.io, &sink.buf);
@@ -252,6 +255,24 @@ pub fn main(init: std.process.Init) !u8 {
         .backend = live.backend(),
     };
 
+    // Closes are scanned on a worker thread with a pipeline of its own, so a slow scan never holds
+    // the serial queue every AUTH reply goes through (see `es.CloseWorker`).
+    const close_pipeline = try zav.engine.scan.Pipeline.init(gpa, io, &engine);
+    defer close_pipeline.deinit();
+    const closer = try gpa.create(es.CloseWorker);
+    defer gpa.destroy(closer);
+    closer.* = .{ .io = io, .pipeline = close_pipeline };
+    if (!cfg.check) {
+        proc.close_backend = closer.backend();
+        try closer.start(&proc);
+        live.close_worker = closer;
+    }
+    // The ES client goes first, so nothing is queued to the worker once it has stopped.
+    defer {
+        live.stop();
+        closer.stop();
+    }
+
     // Without Full Disk Access, es_new_client answers NOT_PERMITTED. macOS lists the extension under
     // Full Disk Access only after it has run, so a shipped extension waits here, reporting
     // not_permitted, and starts blocking as soon as the user grants it, with no relaunch.
@@ -279,7 +300,8 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    // The ES queue does the work; this thread only refreshes the status document.
+    // The ES queue answers AUTH messages and the close worker scans closes; this thread only
+    // refreshes the status document.
     while (true) {
         io.sleep(.fromMilliseconds(status_interval_ms), .awake) catch {};
         writeStatus(io, cfg.status, .running, null, started_ms, &proc.stats);
