@@ -25,9 +25,11 @@ const scan_mod = @import("../engine/scan.zig");
 
 pub const supported = builtin.os.tag == .macos;
 
-// EndpointSecurity C ABI constants (from <EndpointSecurity/ESTypes.h>).
-pub const ES_EVENT_TYPE_AUTH_EXEC: u32 = 9;
-pub const ES_EVENT_TYPE_AUTH_OPEN: u32 = 10;
+// EndpointSecurity C ABI constants (from <EndpointSecurity/ESTypes.h>). `es_event_type_t` is a
+// plain C enum starting at AUTH_EXEC = 0, so 9 and 10 are NOTIFY_EXEC and NOTIFY_OPEN, which
+// carry no auth deadline and can never block anything.
+pub const ES_EVENT_TYPE_AUTH_EXEC: u32 = 0;
+pub const ES_EVENT_TYPE_AUTH_OPEN: u32 = 1;
 pub const ES_EVENT_TYPE_NOTIFY_CLOSE: u32 = 12;
 
 pub const ES_AUTH_RESULT_ALLOW: u32 = 0;
@@ -36,6 +38,12 @@ pub const ES_AUTH_RESULT_DENY: u32 = 1;
 pub const ES_NEW_CLIENT_RESULT_SUCCESS: u32 = 0;
 pub const ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED: u32 = 3;
 pub const ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED: u32 = 4;
+pub const ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED: u32 = 5;
+pub const ES_NEW_CLIENT_RESULT_ERR_TOO_MANY_CLIENTS: u32 = 6;
+
+/// `es_respond_flags_result` flags for AUTH_OPEN: every `fflag` bit authorised, or none.
+pub const ES_OPEN_FLAGS_ALLOW_ALL: u32 = 0xffff_ffff;
+pub const ES_OPEN_FLAGS_DENY: u32 = 0;
 
 pub const ES_MUTE_PATH_TYPE_PREFIX: u32 = 0;
 pub const ES_MUTE_PATH_TYPE_LITERAL: u32 = 1;
@@ -117,8 +125,21 @@ pub const ScanOutcome = union(enum) {
 };
 
 pub const AuthReply = struct {
+    kind: EventKind,
     result: u32,
     cache: bool,
+
+    /// AUTH_OPEN must be answered with `es_respond_flags_result`; every other AUTH event with
+    /// `es_respond_auth_result` (ESTypes.h). The kernel rejects the wrong one with
+    /// ES_RESPOND_RESULT_ERR_EVENT_TYPE and the message then runs into its deadline.
+    pub fn usesFlags(r: AuthReply) bool {
+        return r.kind == .auth_open;
+    }
+
+    /// Flags to authorise for an AUTH_OPEN reply.
+    pub fn openFlags(r: AuthReply) u32 {
+        return if (r.result == ES_AUTH_RESULT_ALLOW) ES_OPEN_FLAGS_ALLOW_ALL else ES_OPEN_FLAGS_DENY;
+    }
 };
 
 /// Abstract backend shared between the live macOS `libEndpointSecurity.dylib` client and unit tests.
@@ -153,7 +174,7 @@ pub const Processor = struct {
         if (isMutedPid(ev.pid, p.self_pid, p.opts.muted_pids) or fsevents.isExcluded(ev.path, p.opts.excludes)) {
             _ = p.stats.muted_events.fetchAdd(1, .monotonic);
             if (is_auth) {
-                p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .result = ES_AUTH_RESULT_ALLOW, .cache = true });
+                p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
             }
             p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .muted });
             return;
@@ -172,12 +193,12 @@ pub const Processor = struct {
             switch (outcome) {
                 .clean => {
                     _ = p.stats.auth_allowed_cached.fetchAdd(1, .monotonic);
-                    p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .result = ES_AUTH_RESULT_ALLOW, .cache = true });
+                    p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
                     p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .allowed_cached, .elapsed_us = elapsed_us });
                 },
                 .infected => |sig_name| {
                     _ = p.stats.auth_denied.fetchAdd(1, .monotonic);
-                    p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .result = ES_AUTH_RESULT_DENY, .cache = false });
+                    p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_DENY, .cache = false });
                     p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .denied, .sig_name = sig_name, .elapsed_us = elapsed_us });
                 },
                 .timed_out, .err => {
@@ -207,7 +228,7 @@ pub const Processor = struct {
         _ = p.stats.deadline_fallbacks.fetchAdd(1, .monotonic);
         const res = p.opts.deadline_policy.authResult();
         // Never cache a deadline fallback verdict.
-        p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .result = res, .cache = false });
+        p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = res, .cache = false });
         if (res == ES_AUTH_RESULT_ALLOW) {
             p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .deadline_allow, .elapsed_us = elapsed_us });
         } else {
@@ -256,16 +277,20 @@ pub const DynamicLib = struct {
         SymbolMissing,
         NotEntitled,
         NotPermitted,
+        NotPrivileged,
+        TooManyClients,
         ClientInitFailed,
     };
 
     pub const RespondAuthFn = *const fn (client: *anyopaque, msg: *const anyopaque, result: u32, cache: bool) callconv(.c) u32;
+    pub const RespondFlagsFn = *const fn (client: *anyopaque, msg: *const anyopaque, authorized_flags: u32, cache: bool) callconv(.c) u32;
     pub const SubscribeFn = *const fn (client: *anyopaque, events: [*]const u32, count: u32) callconv(.c) u32;
     pub const MutePathFn = *const fn (client: *anyopaque, path: [*:0]const u8, path_type: u32) callconv(.c) u32;
     pub const DeleteClientFn = *const fn (client: *anyopaque) callconv(.c) u32;
 
     handle: *anyopaque,
     es_respond_auth_result: RespondAuthFn,
+    es_respond_flags_result: RespondFlagsFn,
     es_subscribe: SubscribeFn,
     es_mute_path: MutePathFn,
     es_delete_client: DeleteClientFn,
@@ -275,12 +300,14 @@ pub const DynamicLib = struct {
         const handle = c.dlopen("/usr/lib/libEndpointSecurity.dylib", .{ .LAZY = true }) orelse return error.LibraryNotFound;
         errdefer _ = c.dlclose(handle);
         const respond_sym = c.dlsym(handle, "es_respond_auth_result") orelse return error.SymbolMissing;
+        const flags_sym = c.dlsym(handle, "es_respond_flags_result") orelse return error.SymbolMissing;
         const sub_sym = c.dlsym(handle, "es_subscribe") orelse return error.SymbolMissing;
         const mute_sym = c.dlsym(handle, "es_mute_path") orelse return error.SymbolMissing;
         const del_sym = c.dlsym(handle, "es_delete_client") orelse return error.SymbolMissing;
         return .{
             .handle = handle,
             .es_respond_auth_result = @ptrCast(@alignCast(respond_sym)),
+            .es_respond_flags_result = @ptrCast(@alignCast(flags_sym)),
             .es_subscribe = @ptrCast(@alignCast(sub_sym)),
             .es_mute_path = @ptrCast(@alignCast(mute_sym)),
             .es_delete_client = @ptrCast(@alignCast(del_sym)),
@@ -296,6 +323,8 @@ pub const DynamicLib = struct {
             ES_NEW_CLIENT_RESULT_SUCCESS => {},
             ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED => error.NotEntitled,
             ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED => error.NotPermitted,
+            ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED => error.NotPrivileged,
+            ES_NEW_CLIENT_RESULT_ERR_TOO_MANY_CLIENTS => error.TooManyClients,
             else => error.ClientInitFailed,
         };
     }
@@ -408,6 +437,10 @@ test "endpoint security denies EICAR AUTH_EXEC, caches clean AUTH_EXEC, handles 
     try testing.expectEqual(@as(u64, 2), proc.stats.muted_events.load(.monotonic));
     try testing.expectEqual(ES_AUTH_RESULT_ALLOW, mock.replies.items[2].result);
     try testing.expectEqual(ES_AUTH_RESULT_ALLOW, mock.replies.items[3].result);
+    // AUTH_OPEN answers go through es_respond_flags_result; AUTH_EXEC through es_respond_auth_result.
+    try testing.expect(mock.replies.items[2].usesFlags());
+    try testing.expectEqual(ES_OPEN_FLAGS_ALLOW_ALL, mock.replies.items[2].openFlags());
+    try testing.expect(!mock.replies.items[0].usesFlags());
 
     // 4. NOTIFY_CLOSE detects EICAR asynchronously with no auth response.
     proc.handleEvent(io, .{ .kind = .notify_close, .pid = 1234, .path = eicar_path, .remaining_deadline_ms = 0 });
@@ -427,4 +460,15 @@ test "endpoint security dynamic library loads cleanly on macOS when present" {
     var lib = DynamicLib.open() catch return;
     defer lib.close();
     try testing.expectError(error.NotEntitled, DynamicLib.mapClientResult(ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED));
+    try testing.expectError(error.NotPrivileged, DynamicLib.mapClientResult(ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED));
+}
+
+test "endpoint security event types match the ESTypes.h enum" {
+    // es_event_type_t: AUTH_EXEC, AUTH_OPEN, ..., AUTH_UNLINK (8), NOTIFY_EXEC (9), NOTIFY_OPEN (10),
+    // NOTIFY_FORK (11), NOTIFY_CLOSE (12). Checked against the macOS SDK header.
+    try testing.expectEqual(@as(u32, 0), ES_EVENT_TYPE_AUTH_EXEC);
+    try testing.expectEqual(@as(u32, 1), ES_EVENT_TYPE_AUTH_OPEN);
+    try testing.expectEqual(@as(u32, 12), ES_EVENT_TYPE_NOTIFY_CLOSE);
+    const deny_open: AuthReply = .{ .kind = .auth_open, .result = ES_AUTH_RESULT_DENY, .cache = false };
+    try testing.expectEqual(ES_OPEN_FLAGS_DENY, deny_open.openFlags());
 }
