@@ -502,7 +502,7 @@ uint32_t zav_poll(zav_queue*, zav_completion *out, uint32_t cap);
 - FSEvents for unprivileged scanning after changes.
 - Endpoint Security (`AUTH_EXEC`, `AUTH_OPEN`, `NOTIFY_CLOSE`, `NOTIFY_MMAP`) for blocking. It needs Apple's entitlement and a system extension, and must answer before each message's deadline.
   - It mutes itself, mutes excluded paths as event targets, and mutes Apple's framework daemons by executable path to keep load down.
-  - Closes of modified files are scanned on two worker lanes, never on the handler queue.
+  - Closes of modified files are scanned on two worker lanes, never on the handler queue, 2 s after a path's first close: closes inside that window merge into one scan, so a file rewritten many times a second is not rescanned on each close.
   - The kernel caches an answer only per executable and file, so the helper also keeps clean verdicts per file version, in memory: device, inode, size, and modification and change times, taken from the message's own `es_file_t` stat.
     - This is not the persisted scan cache, which stays off on macOS. A verdict is kept only when the descriptor it read had that key before and after the read, on a local filesystem.
     - A modified close forgets the file, and the close lane's clean scan of the version written keeps it, so a build output or download is not read again at its next open.
