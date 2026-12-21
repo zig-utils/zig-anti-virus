@@ -19,6 +19,7 @@ const Source = @import("../engine/source.zig").Source;
 const Walker = container.Walker;
 const Error = container.Error;
 const lzx = @import("lzx.zig");
+const sigsearch = @import("sigsearch.zig");
 const flate = std.compress.flate;
 
 pub const max_name = 256;
@@ -32,7 +33,7 @@ const flag_reserve = 4;
 pub fn findEmbedded(data: []const u8) ?usize {
     if (data.len < header_len + 1) return null;
     var pos: usize = 1;
-    while (std.mem.indexOfPos(u8, data, pos, "MSCF\x00\x00\x00\x00")) |off| : (pos = off + 4) {
+    while (sigsearch.indexOfAnchored(data, pos, "MSCF\x00\x00\x00\x00", 3)) |off| : (pos = off + 4) {
         if (off + header_len > data.len) break;
         const cb_cabinet = Le.u32at(data, off + 8);
         const reserved2 = Le.u32at(data, off + 12);

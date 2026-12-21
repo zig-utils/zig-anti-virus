@@ -40,6 +40,8 @@ pub const pdf = @import("pdf.zig");
 pub const js_norm = @import("js_norm.zig");
 pub const rtf = @import("rtf.zig");
 pub const sevenzip = @import("sevenzip.zig");
+/// Vectorized search for short record signatures (embedded ZIP, CAB and 7z headers).
+pub const sigsearch = @import("sigsearch.zig");
 pub const bcj = @import("bcj.zig");
 pub const pdf_filter = @import("pdf_filter.zig");
 pub const pdf_crypt = @import("pdf_crypt.zig");
@@ -51,6 +53,7 @@ pub const docs = @import("fixtures/docs.zig");
 pub const adversarial = @import("adversarial.zig");
 
 test {
+    _ = sigsearch;
     _ = types;
     _ = ftm;
     _ = subtype;

@@ -21,6 +21,7 @@ const Walker = container.Walker;
 const Error = container.Error;
 const decode = @import("decode.zig");
 const ooxml = @import("ooxml.zig");
+const sigsearch = @import("sigsearch.zig");
 
 const sig_local = 0x04034b50;
 const sig_central = 0x02014b50;
@@ -176,7 +177,7 @@ pub fn hasTrailer(w: *Walker, src: Source) bool {
 pub fn findEmbedded(data: []const u8) ?usize {
     if (data.len < 30 + eocd_len + 1) return null;
     var pos: usize = 1;
-    while (std.mem.indexOfPos(u8, data, pos, "PK\x03\x04")) |off| : (pos = off + 4) {
+    while (sigsearch.indexOfAnchored(data, pos, "PK\x03\x04", 2)) |off| : (pos = off + 4) {
         if (off + 30 + eocd_len > data.len) break;
         const ver = Le.u16at(data, off + 4);
         const method = Le.u16at(data, off + 8);
@@ -188,7 +189,7 @@ pub fn findEmbedded(data: []const u8) ?usize {
             else => continue,
         }
         if (off + 30 + @as(usize, name_len) + @as(usize, extra_len) > data.len) continue;
-        if (std.mem.indexOfPos(u8, data, off + 30, "PK\x05\x06") != null) return off;
+        if (sigsearch.indexOfAnchored(data, off + 30, "PK\x05\x06", 2) != null) return off;
     }
     return null;
 }

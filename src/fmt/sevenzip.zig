@@ -15,6 +15,7 @@
 //! `max_coders` coders per folder and MaxFiles files are kept, dictionaries take big-window
 //! tokens, and every folder's output goes through a `Meter` (ratio, MaxFileSize, total output).
 const std = @import("std");
+const sigsearch = @import("sigsearch.zig");
 const Io = std.Io;
 const container = @import("../engine/container.zig");
 const Source = @import("../engine/source.zig").Source;
@@ -36,7 +37,7 @@ const max_names = 64 * 1024;
 pub fn findEmbedded(data: []const u8) ?usize {
     if (data.len < 33) return null;
     var pos: usize = 1;
-    while (std.mem.indexOfPos(u8, data, pos, signature)) |off| : (pos = off + signature.len) {
+    while (sigsearch.indexOfAnchored(data, pos, signature, 5)) |off| : (pos = off + signature.len) {
         if (off + 32 > data.len) break;
         if (data[off + 6] != 0) continue;
         const stored_crc = std.mem.readInt(u32, data[off + 8 ..][0..4], .little);
