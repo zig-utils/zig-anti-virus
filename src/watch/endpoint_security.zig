@@ -137,6 +137,8 @@ pub const Stats = struct {
     /// AUTH scans of a regular file whose clean answer could not be kept: the bytes read were not
     /// the version the message named, the file is not on a local disk, or a limit depended on time.
     auth_uncached: std.atomic.Value(u64) = .init(0),
+    /// AUTH opens of something other than a regular file, allowed from the message's own stat.
+    auth_not_file: std.atomic.Value(u64) = .init(0),
     /// Microseconds spent scanning for AUTH answers, for closes, and in the ES handler as a
     /// whole: where the helper's CPU goes.
     auth_scan_us: std.atomic.Value(u64) = .init(0),
@@ -154,6 +156,9 @@ pub const Event = struct {
     raw_msg: ?*const anyopaque = null,
     /// The version of the regular file the message names, from its own `es_file_t` stat.
     key: ?FileKey = null,
+    /// The message's own stat says this is not a regular file (a directory, FIFO, socket or
+    /// device): it has no contents to scan, and its type never changes.
+    not_file: bool = false,
 };
 
 /// One version of one regular file: its device and inode, size, and modification and change
@@ -354,6 +359,11 @@ pub const Processor = struct {
         if (is_auth) {
             const t0: i96 = Io.Clock.awake.now(io).toNanoseconds();
             _ = p.stats.auth_events.fetchAdd(1, .monotonic);
+            if (ev.not_file) {
+                _ = p.stats.auth_not_file.fetchAdd(1, .monotonic);
+                p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
+                return;
+            }
             if (p.cache) |vc| if (ev.key) |k| if (vc.contains(k)) {
                 _ = p.stats.verdict_cache_hits.fetchAdd(1, .monotonic);
                 p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
@@ -751,7 +761,14 @@ pub fn eventFromMessage(msg: *const EsMessage, now_mach: u64, tb: Timebase) ?Eve
         .remaining_deadline_ms = if (kind == .notify_close) 0 else remainingDeadlineMs(msg.deadline, now_mach, tb),
         .raw_msg = msg,
         .key = if (comptime supported) FileKey.of(&file.stat) else null,
+        .not_file = if (comptime supported) notFile(&file.stat) else false,
     };
+}
+
+/// The stat names a type other than a regular file. A stat with no type at all names nothing.
+fn notFile(st: *const c.Stat) bool {
+    const t = st.mode & c.S.IFMT;
+    return t != 0 and t != c.S.IFREG;
 }
 
 /// A `NOTIFY_MMAP` that can write the file through shared pages: its key, else null.
@@ -1158,6 +1175,7 @@ pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, p
         .notify_coalesced = stats.notify_coalesced.load(.monotonic),
         .verdict_cache_hits = stats.verdict_cache_hits.load(.monotonic),
         .auth_uncached = stats.auth_uncached.load(.monotonic),
+        .auth_not_file = stats.auth_not_file.load(.monotonic),
         .auth_scan_us = stats.auth_scan_us.load(.monotonic),
         .close_scan_us = stats.close_scan_us.load(.monotonic),
         .handler_us = stats.handler_us.load(.monotonic),
@@ -1364,6 +1382,20 @@ test "endpoint security translates kernel messages into processor events" {
     msg.event = .{ .open = .{ .fflag = 1, .file = &file } };
     try testing.expectEqual(EventKind.auth_open, eventFromMessage(&msg, 7_000_000, tb).?.kind);
     try testing.expectEqual(@as(u32, 0), eventFromMessage(&msg, 11_000_000, tb).?.remaining_deadline_ms);
+    try testing.expect(!eventFromMessage(&msg, 7_000_000, tb).?.not_file);
+    if (supported) {
+        var dir = file;
+        dir.stat.mode = c.S.IFDIR | 0o755;
+        msg.event = .{ .open = .{ .fflag = 1, .file = &dir } };
+        const dir_ev = eventFromMessage(&msg, 7_000_000, tb).?;
+        try testing.expect(dir_ev.not_file and dir_ev.key == null);
+        var reg = file;
+        reg.stat.mode = c.S.IFREG | 0o644;
+        msg.event = .{ .open = .{ .fflag = 1, .file = &reg } };
+        const reg_ev = eventFromMessage(&msg, 7_000_000, tb).?;
+        try testing.expect(!reg_ev.not_file and reg_ev.key != null);
+        msg.event = .{ .open = .{ .fflag = 1, .file = &file } };
+    }
 
     msg.action_type = ES_ACTION_TYPE_NOTIFY;
     msg.event_type = ES_EVENT_TYPE_NOTIFY_CLOSE;
@@ -1425,7 +1457,7 @@ test "endpoint security event and status records are one JSON document each" {
     try writeStatusJson(&w, stateForError(error.NotEntitled), "es_new_client", 77, 10, 20, &stats);
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"state\":\"not_entitled\",\"detail\":\"es_new_client\",\"pid\":77,"));
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"deadline_fallbacks\":2,") != null);
-    try testing.expect(std.mem.endsWith(u8, w.buffered(), "\"auth_uncached\":0,\"auth_scan_us\":0,\"close_scan_us\":0,\"handler_us\":0}\n"));
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "\"auth_uncached\":0,\"auth_not_file\":0,\"auth_scan_us\":0,\"close_scan_us\":0,\"handler_us\":0}\n"));
 }
 
 const FakeEs = struct {
@@ -2055,4 +2087,18 @@ test "endpoint security close worker waits out the settle window and merges clos
     try testing.expect(waited_ms >= 100);
     try testing.expectEqual(@as(u64, 1), proc.stats.notify_events.load(.monotonic));
     try testing.expectEqual(@as(u64, 1), proc.stats.notify_infected.load(.monotonic));
+}
+
+test "endpoint security allows an open of something that is not a file without reading it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // A scan would time out, so an answer here proves none ran.
+    var mock: MockEs = .{ .io = io, .pipeline = undefined, .gpa = gpa, .force_timeout = true };
+    defer mock.deinit();
+    var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = mock.backend() };
+    proc.handleEvent(io, .{ .kind = .auth_open, .pid = 9, .path = "/no/such/dir", .remaining_deadline_ms = 5000, .not_file = true });
+    try testing.expectEqual(@as(u64, 1), proc.stats.auth_not_file.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), proc.stats.deadline_fallbacks.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), mock.replies.items.len);
+    try testing.expect(mock.replies.items[0].cache and mock.replies.items[0].result == ES_AUTH_RESULT_ALLOW);
 }
