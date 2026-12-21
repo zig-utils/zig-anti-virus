@@ -504,6 +504,7 @@ uint32_t zav_poll(zav_queue*, zav_completion *out, uint32_t cap);
   - It mutes itself, mutes excluded paths as event targets, and mutes Apple's framework daemons by executable path to keep load down.
   - Opens of directories, devices and other things that are not regular files are allowed from the message's own stat, with nothing opened or read.
   - Closes of modified files are scanned on two worker lanes, never on the handler queue, 2 s after a path's first close: closes inside that window merge into one scan, so a file rewritten many times a second is not rescanned on each close.
+    - A large file waits longer, one more millisecond per 4 KiB up to 60 s, so a database or log rewritten every few seconds is not read in full each time. Only this scan after the fact waits: an open of a version not yet scanned is still scanned before it is answered.
     - Once half the 4,096-slot queue is waiting, the lanes stop waiting out the window, so a burst of new files (a checkout, a build) is scanned as it comes rather than overflowing the queue.
     - A close naming a version already cached clean, typically because a program opened the file inside the window and its AUTH scan read it, is not scanned again.
   - The kernel caches an answer only per executable and file, so the helper also keeps clean verdicts per file version, in memory: device, inode, size, and modification and change times, taken from the message's own `es_file_t` stat.
@@ -511,7 +512,7 @@ uint32_t zav_poll(zav_queue*, zav_completion *out, uint32_t cap);
     - A modified close forgets the file, and the close lane's clean scan of the version written keeps it, so a build output or download is not read again at its next open.
     - A scan stopped by a fixed limit (file size, archive depth or count) is kept too, since the same bytes stop at the same place. One stopped by time, memory or a change during the read is not.
     - A shared writable mapping, whose writes can land before the change time moves, makes the file uncacheable.
-    - 64Ki entries (4 MiB), set-associative. It starts empty on every helper start.
+    - 512Ki entries of 16 bytes (8 MiB), set-associative. An entry holds two SipHash values, of the file (device and inode) and of the whole version, under a key drawn at random on every helper start, when the table also starts empty. Nobody outside the helper knows the key, so nobody can choose a version that hashes like a cached one.
 
 ## 10. Module map
 
