@@ -938,12 +938,12 @@ pub const CloseWorker = struct {
     /// Past this many queued closes the lanes stop waiting out the settle window, so a burst of
     /// new files (a checkout, a build) is scanned as it comes rather than overflowing the queue.
     pub const pressure = capacity / 2;
-    /// A large file waits longer: one more millisecond per `settle_bytes_per_ms` bytes, up to
-    /// `max_settle_ms`. A 77 MB database rewritten every few seconds was otherwise read in full
-    /// every 2 s. Only the scan after the fact waits: an open of a new version is still scanned
-    /// before it is answered.
-    pub const settle_bytes_per_ms = 4096;
-    pub const max_settle_ms = 60_000;
+    /// A large file waits longer: one more millisecond per `settle_bytes_per_ms` bytes (a second
+    /// per MiB), up to `max_settle_ms`. Logs and databases of tens of megabytes rewritten every
+    /// few seconds were otherwise most of the close lanes' work. Only the scan after the fact
+    /// waits: an open that reads a version not yet scanned is still scanned before it is answered.
+    pub const settle_bytes_per_ms = 1024;
+    pub const max_settle_ms = 300_000;
 
     pub const Push = enum { queued, coalesced, dropped };
 
