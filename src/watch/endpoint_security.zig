@@ -922,14 +922,18 @@ pub const CloseWorker = struct {
     /// Past this many queued closes the lanes stop waiting out the settle window, so a burst of
     /// new files (a checkout, a build) is scanned as it comes rather than overflowing the queue.
     pub const pressure = capacity / 2;
+    /// A large file waits longer: one more millisecond per `settle_bytes_per_ms` bytes, up to
+    /// `max_settle_ms`. A 77 MB database rewritten every few seconds was otherwise read in full
+    /// every 2 s. Only the scan after the fact waits: an open of a new version is still scanned
+    /// before it is answered.
+    pub const settle_bytes_per_ms = 4096;
+    pub const max_settle_ms = 60_000;
 
     pub const Push = enum { queued, coalesced, dropped };
 
     const Slot = struct {
         hash: u64,
         pid: i32,
-        /// When the lanes may scan it (awake clock, nanoseconds): its first close plus the window.
-        due_ns: i96,
         /// The version the newest close named, which a clean scan of it may be cached under.
         key: ?FileKey,
         len: usize,
@@ -956,6 +960,9 @@ pub const CloseWorker = struct {
     lock: Io.Mutex = .init,
     ready: Io.Condition = .init,
     slots: [capacity]Slot = undefined,
+    /// When the lanes may scan each slot (awake clock, nanoseconds): its first close plus its
+    /// window. Apart from `slots` so finding the next one due reads 64 KiB, not 4 MiB.
+    due: [capacity]i96 = undefined,
     head: usize = 0,
     queued: usize = 0,
     closing: bool = false,
@@ -1014,7 +1021,7 @@ pub const CloseWorker = struct {
         const slot = &w.slots[(w.head + w.queued) % capacity];
         slot.hash = hash;
         slot.pid = pid;
-        slot.due_ns = Io.Clock.awake.now(w.io).toNanoseconds() + w.settle_ns;
+        w.due[(w.head + w.queued) % capacity] = Io.Clock.awake.now(w.io).toNanoseconds() + w.settleFor(key);
         slot.key = key;
         slot.len = path.len;
         @memcpy(slot.path[0..path.len], path);
@@ -1034,25 +1041,53 @@ pub const CloseWorker = struct {
                 w.lock.unlock(w.io);
                 return;
             }
-            // Slots are queued in arrival order and a merge keeps the first due time, so the head
-            // is always the next one due.
-            const due = w.slots[w.head].due_ns;
-            if (w.queued < pressure and Io.Clock.awake.now(w.io).toNanoseconds() < due) {
-                w.ready.waitTimeout(w.io, &w.lock, .{ .deadline = .{ .raw = .fromNanoseconds(due), .clock = .awake } }) catch {};
+            // Under pressure the oldest goes first, due or not. Otherwise the first one due; a
+            // merge keeps a slot's first due time, so no close waits past its own window.
+            const at = if (w.queued >= pressure) w.head else w.nextDue() orelse {
+                w.ready.waitTimeout(w.io, &w.lock, .{ .deadline = .{ .raw = .fromNanoseconds(w.earliestDue()), .clock = .awake } }) catch {};
                 w.lock.unlock(w.io);
                 continue;
-            }
-            const slot = &w.slots[w.head];
+            };
+            const slot = &w.slots[at];
             const pid = slot.pid;
             const key = slot.key;
             const len = slot.len;
             @memcpy(path_buf[0..len], slot.path[0..len]);
+            // The head fills the hole, so the queue stays one run from `head`.
+            if (at != w.head) {
+                w.slots[at] = w.slots[w.head];
+                w.due[at] = w.due[w.head];
+            }
             w.head = (w.head + 1) % capacity;
             w.queued -= 1;
             w.lock.unlock(w.io);
             const proc = w.processor orelse continue;
             proc.handleClose(w.io, .{ .kind = .notify_close, .pid = pid, .path = path_buf[0..len], .remaining_deadline_ms = 0, .key = key }, lane.backend());
         }
+    }
+
+    /// The window for a close naming `key`: the base window, longer for a large file.
+    fn settleFor(w: *const CloseWorker, key: ?FileKey) i96 {
+        if (w.settle_ns == 0) return 0;
+        const size: u64 = if (key) |k| @intCast(@max(0, k.size)) else 0;
+        const by_size: i96 = @as(i96, @min(size / settle_bytes_per_ms, max_settle_ms)) * std.time.ns_per_ms;
+        return @max(w.settle_ns, by_size);
+    }
+
+    /// The oldest queued slot that is due now, under `lock`.
+    fn nextDue(w: *const CloseWorker) ?usize {
+        const now = Io.Clock.awake.now(w.io).toNanoseconds();
+        for (0..w.queued) |i| {
+            const at = (w.head + i) % capacity;
+            if (w.due[at] <= now) return at;
+        }
+        return null;
+    }
+
+    fn earliestDue(w: *const CloseWorker) i96 {
+        var min: i96 = std.math.maxInt(i96);
+        for (0..w.queued) |i| min = @min(min, w.due[(w.head + i) % capacity]);
+        return min;
     }
 
     fn scan(ctx: *anyopaque, path: []const u8, budget_ms: u32) ScanOutcome {
@@ -2240,4 +2275,53 @@ test "endpoint security close worker stops waiting out the settle window when th
         io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
     try testing.expect(proc.stats.notify_events.load(.monotonic) > 0);
+}
+
+test "endpoint security close worker holds a large file longer than a small one" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var comp = Compiler.init(gpa);
+    defer comp.deinit();
+    try comp.addBuiltin();
+    _ = try comp.write(io, tmp.dir, "size.zavdb", .{ .db_version = 1 });
+    var engine = try @import("../engine/layerscan.zig").Engine.open(gpa, io, tmp.dir, "size.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const lane = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer lane.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "small", .data = builtin_rules.eicar });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_abs = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const small = try std.fmt.allocPrint(gpa, "{s}/small", .{dir_abs});
+    defer gpa.free(small);
+
+    var mock: MockEs = .{ .io = io, .pipeline = lane, .gpa = gpa };
+    defer mock.deinit();
+    var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = mock.backend() };
+    const worker = try gpa.create(CloseWorker);
+    defer gpa.destroy(worker);
+    worker.init(io, &.{lane}, 100);
+
+    const s1 = 77 * 1000 * 1000;
+    const big: FileKey = .{ .dev = 1, .ino = 2, .size = s1, .mtime = .{ 1, 0 }, .ctime = .{ 1, 0 } };
+    try testing.expectEqual(@as(i96, 100 * std.time.ns_per_ms), worker.settleFor(null));
+    try testing.expectEqual(@as(i96, s1 / CloseWorker.settle_bytes_per_ms) * std.time.ns_per_ms, worker.settleFor(big));
+    var huge = big;
+    huge.size = 1 << 40;
+    try testing.expectEqual(@as(i96, CloseWorker.max_settle_ms) * std.time.ns_per_ms, worker.settleFor(huge));
+
+    try worker.start(&proc);
+    defer worker.stop();
+    // The large file queued first still waits while the small one behind it is scanned.
+    try testing.expectEqual(CloseWorker.Push.queued, worker.push(7, "/nonexistent/big.sqlite", big));
+    try testing.expectEqual(CloseWorker.Push.queued, worker.push(7, small, null));
+    var waited_ms: u32 = 0;
+    while (proc.stats.notify_infected.load(.monotonic) == 0 and waited_ms < 5_000) : (waited_ms += 10) {
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expectEqual(@as(u64, 1), proc.stats.notify_infected.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), proc.stats.notify_events.load(.monotonic));
 }
