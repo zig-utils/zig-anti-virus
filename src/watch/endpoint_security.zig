@@ -861,6 +861,9 @@ fn handlerInvoke(_: *const HandlerBlock, _: *anyopaque, msg: *const EsMessage) c
 pub const CloseWorker = struct {
     pub const capacity = 4096;
     pub const max_lanes = 4;
+    /// Past this many queued closes the lanes stop waiting out the settle window, so a burst of
+    /// new files (a checkout, a build) is scanned as it comes rather than overflowing the queue.
+    pub const pressure = capacity / 2;
 
     pub const Push = enum { queued, coalesced, dropped };
 
@@ -976,7 +979,7 @@ pub const CloseWorker = struct {
             // Slots are queued in arrival order and a merge keeps the first due time, so the head
             // is always the next one due.
             const due = w.slots[w.head].due_ns;
-            if (Io.Clock.awake.now(w.io).toNanoseconds() < due) {
+            if (w.queued < pressure and Io.Clock.awake.now(w.io).toNanoseconds() < due) {
                 w.ready.waitTimeout(w.io, &w.lock, .{ .deadline = .{ .raw = .fromNanoseconds(due), .clock = .awake } }) catch {};
                 w.lock.unlock(w.io);
                 continue;
@@ -2114,4 +2117,47 @@ test "endpoint security allows an open of something that is not a file without r
     try testing.expectEqual(@as(u64, 0), proc.stats.deadline_fallbacks.load(.monotonic));
     try testing.expectEqual(@as(usize, 1), mock.replies.items.len);
     try testing.expect(mock.replies.items[0].cache and mock.replies.items[0].result == ES_AUTH_RESULT_ALLOW);
+}
+
+test "endpoint security close worker stops waiting out the settle window when the queue fills" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var comp = Compiler.init(gpa);
+    defer comp.deinit();
+    try comp.addBuiltin();
+    _ = try comp.write(io, tmp.dir, "burst.zavdb", .{ .db_version = 1 });
+    var engine = try @import("../engine/layerscan.zig").Engine.open(gpa, io, tmp.dir, "burst.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const lane = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer lane.deinit();
+
+    var mock: MockEs = .{ .io = io, .pipeline = lane, .gpa = gpa };
+    defer mock.deinit();
+    var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = mock.backend() };
+    const worker = try gpa.create(CloseWorker);
+    defer gpa.destroy(worker);
+    worker.init(io, &.{lane}, 60_000);
+    try worker.start(&proc);
+    defer worker.stop();
+
+    // Below the pressure mark the window holds every close back.
+    var name_buf: [64]u8 = undefined;
+    for (0..CloseWorker.pressure - 1) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "/nonexistent/burst/{d}", .{i});
+        try testing.expectEqual(CloseWorker.Push.queued, worker.push(7, name, null));
+    }
+    io.sleep(.fromMilliseconds(50), .awake) catch {};
+    try testing.expectEqual(@as(u64, 0), proc.stats.notify_events.load(.monotonic));
+
+    // At the mark the lanes drain without waiting for a 60-second window.
+    const name = try std.fmt.bufPrint(&name_buf, "/nonexistent/burst/last", .{});
+    try testing.expectEqual(CloseWorker.Push.queued, worker.push(7, name, null));
+    var waited_ms: u32 = 0;
+    while (proc.stats.notify_events.load(.monotonic) == 0 and waited_ms < 5_000) : (waited_ms += 10) {
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(proc.stats.notify_events.load(.monotonic) > 0);
 }
