@@ -132,6 +132,9 @@ pub const Stats = struct {
     notify_dropped: std.atomic.Value(u64) = .init(0),
     /// Modified-file closes merged into a close of the same path still waiting in the queue.
     notify_coalesced: std.atomic.Value(u64) = .init(0),
+    /// Modified-file closes not scanned because the version they name was already cached clean,
+    /// most often by an AUTH scan of a program that opened it inside the settle window.
+    notify_cached: std.atomic.Value(u64) = .init(0),
     /// AUTH events answered from `VerdictCache` with no scan.
     verdict_cache_hits: std.atomic.Value(u64) = .init(0),
     /// AUTH scans of a regular file whose clean answer could not be kept: the bytes read were not
@@ -414,6 +417,10 @@ pub const Processor = struct {
     pub fn handleClose(p: *Processor, io: Io, ev: Event, scanner: Backend) void {
         const t0: i96 = Io.Clock.awake.now(io).toNanoseconds();
         _ = p.stats.notify_events.fetchAdd(1, .monotonic);
+        if (p.cache) |vc| if (ev.key) |k| if (vc.contains(k)) {
+            _ = p.stats.notify_cached.fetchAdd(1, .monotonic);
+            return;
+        };
         const outcome = scanner.scan_path(scanner.ctx, ev.path, p.opts.max_scan_ms);
         const elapsed_us: u64 = @intCast(@max(0, @divFloor(Io.Clock.awake.now(io).toNanoseconds() - t0, 1000)));
         _ = p.stats.close_scan_us.fetchAdd(elapsed_us, .monotonic);
@@ -1173,6 +1180,7 @@ pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, p
         .skipped = stats.auth_skipped.load(.monotonic),
         .notify_dropped = stats.notify_dropped.load(.monotonic),
         .notify_coalesced = stats.notify_coalesced.load(.monotonic),
+        .notify_cached = stats.notify_cached.load(.monotonic),
         .verdict_cache_hits = stats.verdict_cache_hits.load(.monotonic),
         .auth_uncached = stats.auth_uncached.load(.monotonic),
         .auth_not_file = stats.auth_not_file.load(.monotonic),
@@ -1961,6 +1969,11 @@ test "endpoint security verdict cache answers repeat opens and never outlives th
     try testing.expect(!vc.contains(v2) and !vc.contains(v3));
     proc.handleClose(io, .{ .kind = .notify_close, .pid = 15, .path = path, .remaining_deadline_ms = 0, .key = v3 }, mock.backend());
     try testing.expect(vc.contains(v3));
+    // Another close naming a version already cached clean is not read again.
+    const logged = mock.logs.items.len;
+    proc.handleClose(io, .{ .kind = .notify_close, .pid = 16, .path = path, .remaining_deadline_ms = 0, .key = v3 }, mock.backend());
+    try testing.expectEqual(@as(u64, 1), proc.stats.notify_cached.load(.monotonic));
+    try testing.expectEqual(logged, mock.logs.items.len);
 
     var file: EsFile = .{ .path = .{ .length = path.len, .data = path.ptr }, .path_truncated = false };
     file.stat = blk: {
