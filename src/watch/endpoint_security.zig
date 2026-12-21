@@ -142,6 +142,9 @@ pub const Stats = struct {
     auth_uncached: std.atomic.Value(u64) = .init(0),
     /// AUTH opens of something other than a regular file, allowed from the message's own stat.
     auth_not_file: std.atomic.Value(u64) = .init(0),
+    /// Write-only AUTH opens, allowed uncached with no scan: nothing is read through them, and
+    /// the close after the write is scanned.
+    auth_write_only: std.atomic.Value(u64) = .init(0),
     /// Clean versions `VerdictCache` let go of to keep another: a high rate next to few hits
     /// means the working set is larger than the table.
     verdict_cache_evictions: std.atomic.Value(u64) = .init(0),
@@ -165,7 +168,13 @@ pub const Event = struct {
     /// The message's own stat says this is not a regular file (a directory, FIFO, socket or
     /// device): it has no contents to scan, and its type never changes.
     not_file: bool = false,
+    /// For AUTH_OPEN: the open can read the file (`FREAD` in `fflag`). A write-only open, such
+    /// as an append to a log or a truncate before a rewrite, cannot see what is there.
+    reads: bool = true,
 };
+
+/// `FREAD` in an `es_event_open_t.fflag` (kernel `fflag` bits, as in <sys/fcntl.h>).
+pub const FREAD: i32 = 0x1;
 
 /// One version of one regular file: its device and inode, size, and modification and change
 /// times. A write through a descriptor moves the change time, which no caller can set back, so a
@@ -419,6 +428,12 @@ pub const Processor = struct {
             if (ev.not_file) {
                 _ = p.stats.auth_not_file.fetchAdd(1, .monotonic);
                 p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
+                return;
+            }
+            // Uncached, so the kernel asks again when this program opens it to read.
+            if (ev.kind == .auth_open and !ev.reads) {
+                _ = p.stats.auth_write_only.fetchAdd(1, .monotonic);
+                p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = false });
                 return;
             }
             if (p.cache) |vc| if (ev.key) |k| if (vc.contains(k)) {
@@ -827,6 +842,7 @@ pub fn eventFromMessage(msg: *const EsMessage, now_mach: u64, tb: Timebase) ?Eve
         .raw_msg = msg,
         .key = if (comptime supported) FileKey.of(&file.stat) else null,
         .not_file = if (comptime supported) notFile(&file.stat) else false,
+        .reads = kind != .auth_open or msg.event.open.fflag & FREAD != 0,
     };
 }
 
@@ -1280,6 +1296,7 @@ pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, p
         .verdict_cache_hits = stats.verdict_cache_hits.load(.monotonic),
         .auth_uncached = stats.auth_uncached.load(.monotonic),
         .auth_not_file = stats.auth_not_file.load(.monotonic),
+        .auth_write_only = stats.auth_write_only.load(.monotonic),
         .verdict_cache_evictions = stats.verdict_cache_evictions.load(.monotonic),
         .auth_scan_us = stats.auth_scan_us.load(.monotonic),
         .close_scan_us = stats.close_scan_us.load(.monotonic),
@@ -1488,6 +1505,12 @@ test "endpoint security translates kernel messages into processor events" {
     try testing.expectEqual(EventKind.auth_open, eventFromMessage(&msg, 7_000_000, tb).?.kind);
     try testing.expectEqual(@as(u32, 0), eventFromMessage(&msg, 11_000_000, tb).?.remaining_deadline_ms);
     try testing.expect(!eventFromMessage(&msg, 7_000_000, tb).?.not_file);
+    try testing.expect(eventFromMessage(&msg, 7_000_000, tb).?.reads);
+    msg.event = .{ .open = .{ .fflag = 0x2 | 0x8, .file = &file } }; // FWRITE | FAPPEND
+    try testing.expect(!eventFromMessage(&msg, 7_000_000, tb).?.reads);
+    msg.event = .{ .open = .{ .fflag = 0x3, .file = &file } }; // FREAD | FWRITE
+    try testing.expect(eventFromMessage(&msg, 7_000_000, tb).?.reads);
+    msg.event = .{ .open = .{ .fflag = 1, .file = &file } };
     if (supported) {
         var dir = file;
         dir.stat.mode = c.S.IFDIR | 0o755;
@@ -1562,7 +1585,7 @@ test "endpoint security event and status records are one JSON document each" {
     try writeStatusJson(&w, stateForError(error.NotEntitled), "es_new_client", 77, 10, 20, &stats);
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"state\":\"not_entitled\",\"detail\":\"es_new_client\",\"pid\":77,"));
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"deadline_fallbacks\":2,") != null);
-    try testing.expect(std.mem.endsWith(u8, w.buffered(), "\"auth_uncached\":0,\"auth_not_file\":0,\"verdict_cache_evictions\":0,\"auth_scan_us\":0,\"close_scan_us\":0,\"handler_us\":0}\n"));
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "\"auth_uncached\":0,\"auth_not_file\":0,\"auth_write_only\":0,\"verdict_cache_evictions\":0,\"auth_scan_us\":0,\"close_scan_us\":0,\"handler_us\":0}\n"));
 }
 
 const FakeEs = struct {
@@ -2324,4 +2347,20 @@ test "endpoint security close worker holds a large file longer than a small one"
     }
     try testing.expectEqual(@as(u64, 1), proc.stats.notify_infected.load(.monotonic));
     try testing.expectEqual(@as(u64, 1), proc.stats.notify_events.load(.monotonic));
+}
+
+test "endpoint security allows a write-only open uncached without reading the file" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // A scan would time out, so an answer here proves none ran.
+    var mock: MockEs = .{ .io = io, .pipeline = undefined, .gpa = gpa, .force_timeout = true };
+    defer mock.deinit();
+    var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = mock.backend() };
+    proc.handleEvent(io, .{ .kind = .auth_open, .pid = 9, .path = "/var/log/app.log", .remaining_deadline_ms = 5000, .reads = false });
+    try testing.expectEqual(@as(u64, 1), proc.stats.auth_write_only.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), proc.stats.deadline_fallbacks.load(.monotonic));
+    try testing.expect(!mock.replies.items[0].cache and mock.replies.items[0].result == ES_AUTH_RESULT_ALLOW);
+    // An exec is never write-only, whatever the field says.
+    proc.handleEvent(io, .{ .kind = .auth_exec, .pid = 9, .path = "/tmp/tool", .remaining_deadline_ms = 5000, .reads = false });
+    try testing.expectEqual(@as(u64, 1), proc.stats.deadline_fallbacks.load(.monotonic));
 }
