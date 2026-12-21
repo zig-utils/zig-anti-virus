@@ -142,6 +142,9 @@ pub const Stats = struct {
     auth_uncached: std.atomic.Value(u64) = .init(0),
     /// AUTH opens of something other than a regular file, allowed from the message's own stat.
     auth_not_file: std.atomic.Value(u64) = .init(0),
+    /// Clean versions `VerdictCache` let go of to keep another: a high rate next to few hits
+    /// means the working set is larger than the table.
+    verdict_cache_evictions: std.atomic.Value(u64) = .init(0),
     /// Microseconds spent scanning for AUTH answers, for closes, and in the ES handler as a
     /// whole: where the helper's CPU goes.
     auth_scan_us: std.atomic.Value(u64) = .init(0),
@@ -237,17 +240,19 @@ pub const VerdictCache = struct {
         return false;
     }
 
-    pub fn insert(vc: *VerdictCache, k: FileKey) void {
+    /// Keep a clean version. True when that pushed out another file's clean version.
+    pub fn insert(vc: *VerdictCache, k: FileKey) bool {
         vc.acquire();
         defer vc.release();
-        if (vc.isUncacheable(k)) return;
+        if (vc.isUncacheable(k)) return false;
         const set = k.hash() % sets;
         for (&vc.entries[set]) |*e| if (e.* == null or e.*.?.dev == k.dev and e.*.?.ino == k.ino) {
             e.* = k;
-            return;
+            return false;
         };
         vc.entries[set][vc.next_way[set]] = k;
         vc.next_way[set] = (vc.next_way[set] + 1) % ways;
+        return true;
     }
 
     /// Drop every version of the file.
@@ -384,7 +389,7 @@ pub const Processor = struct {
                 .clean => |read| {
                     // Kept only when the bytes read are the version the message names.
                     if (p.cache) |vc| if (ev.key) |k| {
-                        if (read != null and read.?.eql(k)) vc.insert(k) else _ = p.stats.auth_uncached.fetchAdd(1, .monotonic);
+                        if (read != null and read.?.eql(k)) p.keep(vc, k) else _ = p.stats.auth_uncached.fetchAdd(1, .monotonic);
                     };
                     _ = p.stats.auth_allowed_cached.fetchAdd(1, .monotonic);
                     p.backend.respond_auth(p.backend.ctx, ev.raw_msg, .{ .kind = ev.kind, .result = ES_AUTH_RESULT_ALLOW, .cache = true });
@@ -430,11 +435,15 @@ pub const Processor = struct {
                 p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .notify_infected, .sig_name = sig_name, .elapsed_us = elapsed_us });
             },
             .clean => |read| {
-                if (p.cache) |vc| if (ev.key) |k| if (read) |r| if (r.eql(k)) vc.insert(k);
+                if (p.cache) |vc| if (ev.key) |k| if (read) |r| if (r.eql(k)) p.keep(vc, k);
                 p.log(.{ .kind = ev.kind, .pid = ev.pid, .path = ev.path, .verdict = .notify_clean, .elapsed_us = elapsed_us });
             },
             .timed_out, .err, .skipped => {},
         }
+    }
+
+    fn keep(p: *Processor, vc: *VerdictCache, k: FileKey) void {
+        if (vc.insert(k)) _ = p.stats.verdict_cache_evictions.fetchAdd(1, .monotonic);
     }
 
     fn respondDeadline(p: *Processor, ev: Event, elapsed_us: u64) void {
@@ -1187,6 +1196,7 @@ pub fn writeStatusJson(w: *Io.Writer, state: HelperState, detail: ?[]const u8, p
         .verdict_cache_hits = stats.verdict_cache_hits.load(.monotonic),
         .auth_uncached = stats.auth_uncached.load(.monotonic),
         .auth_not_file = stats.auth_not_file.load(.monotonic),
+        .verdict_cache_evictions = stats.verdict_cache_evictions.load(.monotonic),
         .auth_scan_us = stats.auth_scan_us.load(.monotonic),
         .close_scan_us = stats.close_scan_us.load(.monotonic),
         .handler_us = stats.handler_us.load(.monotonic),
@@ -1468,7 +1478,7 @@ test "endpoint security event and status records are one JSON document each" {
     try writeStatusJson(&w, stateForError(error.NotEntitled), "es_new_client", 77, 10, 20, &stats);
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"state\":\"not_entitled\",\"detail\":\"es_new_client\",\"pid\":77,"));
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"deadline_fallbacks\":2,") != null);
-    try testing.expect(std.mem.endsWith(u8, w.buffered(), "\"auth_uncached\":0,\"auth_not_file\":0,\"auth_scan_us\":0,\"close_scan_us\":0,\"handler_us\":0}\n"));
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "\"auth_uncached\":0,\"auth_not_file\":0,\"verdict_cache_evictions\":0,\"auth_scan_us\":0,\"close_scan_us\":0,\"handler_us\":0}\n"));
 }
 
 const FakeEs = struct {
@@ -2005,10 +2015,10 @@ test "endpoint security verdict cache evicts within a set and keeps one version 
     defer testing.allocator.destroy(vc);
     vc.* = .{};
     const base: FileKey = .{ .dev = 1, .ino = 1, .size = 10, .mtime = .{ 1, 0 }, .ctime = .{ 1, 0 } };
-    vc.insert(base);
+    try testing.expect(!vc.insert(base));
     var newer = base;
     newer.ctime = .{ 2, 0 };
-    vc.insert(newer);
+    try testing.expect(!vc.insert(newer));
     try testing.expect(vc.contains(newer) and !vc.contains(base));
 
     // Fill one set past its ways: the oldest goes, the rest stay.
@@ -2023,7 +2033,10 @@ test "endpoint security verdict cache evicts within a set and keeps one version 
             found += 1;
         }
     }
-    for (same_set) |k| vc.insert(k);
+    var evicted: usize = 0;
+    for (same_set) |k| evicted += @intFromBool(vc.insert(k));
+    // `newer` already held one way, so five more push out two.
+    try testing.expectEqual(@as(usize, 2), evicted);
     var kept: usize = 0;
     for (same_set) |k| kept += @intFromBool(vc.contains(k));
     try testing.expectEqual(@as(usize, VerdictCache.ways), kept);
