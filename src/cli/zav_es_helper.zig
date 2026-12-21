@@ -37,6 +37,9 @@ const permission_retry_ms = 5_000;
 /// A modified file waits this long after its first close before its scan, so repeated closes
 /// of one file in the window cost one scan (see `es.CloseWorker`).
 const close_settle_ms = 2_000;
+/// A clean scan that took at least this long is logged, so the files that cost the most CPU can
+/// be found. Faster clean answers are the common case and are not logged.
+const slow_scan_us: u64 = 50_000;
 /// The event log is rolled to `<log>.1` past this size so it never grows without bound.
 const max_log_bytes: u64 = 8 * 1024 * 1024;
 
@@ -79,8 +82,10 @@ const EventSink = struct {
 
     fn record(ctx: ?*anyopaque, ev: es.EventLog) void {
         const sink: *EventSink = @ptrCast(@alignCast(ctx.?));
-        // Clean cached allows are the common case and carry no information worth a log line.
-        if (ev.verdict == .allowed_cached or ev.verdict == .muted or ev.verdict == .notify_clean) return;
+        // Clean answers are the common case and carry no information worth a log line, unless
+        // the scan was slow enough to matter for CPU use.
+        if (ev.verdict == .muted) return;
+        if ((ev.verdict == .allowed_cached or ev.verdict == .notify_clean) and ev.elapsed_us < slow_scan_us) return;
         sink.lock.lockUncancelable(sink.io);
         defer sink.lock.unlock(sink.io);
         if (sink.written >= max_log_bytes) sink.roll();
