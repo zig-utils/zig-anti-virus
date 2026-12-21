@@ -829,8 +829,13 @@ fn handlerInvoke(_: *const HandlerBlock, _: *anyopaque, msg: *const EsMessage) c
 /// reads the file as it is when it starts, so one scan covers both. When the queue is full the
 /// close is dropped and counted (`notify_dropped`), never waited for: a close needs no reply, and
 /// the file is still scanned at its next open or exec.
+///
+/// A queued close waits `settle_ms` after the first close of its path before it is scanned. A
+/// database, log or cache rewritten many times a second is then scanned once per window, not
+/// once per close, and a temporary file removed within the window costs a failed open. The
+/// window delays detection at write time only; AUTH answers are unaffected.
 pub const CloseWorker = struct {
-    pub const capacity = 1024;
+    pub const capacity = 4096;
     pub const max_lanes = 4;
 
     pub const Push = enum { queued, coalesced, dropped };
@@ -838,6 +843,8 @@ pub const CloseWorker = struct {
     const Slot = struct {
         hash: u64,
         pid: i32,
+        /// When the lanes may scan it (awake clock, nanoseconds): its first close plus the window.
+        due_ns: i96,
         /// The version the newest close named, which a clean scan of it may be cached under.
         key: ?FileKey,
         len: usize,
@@ -857,6 +864,7 @@ pub const CloseWorker = struct {
     };
 
     io: Io,
+    settle_ns: i96 = 0,
     processor: ?*Processor = null,
     lanes: [max_lanes]Lane = undefined,
     lane_count: usize = 0,
@@ -867,9 +875,10 @@ pub const CloseWorker = struct {
     queued: usize = 0,
     closing: bool = false,
 
-    /// A worker that scans with one lane per pipeline (at most `max_lanes`).
-    pub fn init(w: *CloseWorker, io: Io, pipelines: []const *scan_mod.Pipeline) void {
-        w.* = .{ .io = io };
+    /// A worker that scans with one lane per pipeline (at most `max_lanes`), each close at least
+    /// `settle_ms` after its path's first queued close.
+    pub fn init(w: *CloseWorker, io: Io, pipelines: []const *scan_mod.Pipeline, settle_ms: u32) void {
+        w.* = .{ .io = io, .settle_ns = @as(i96, settle_ms) * std.time.ns_per_ms };
         for (pipelines[0..@min(pipelines.len, max_lanes)]) |pl| {
             w.lanes[w.lane_count] = .{ .worker = w, .pipeline = pl };
             w.lane_count += 1;
@@ -920,6 +929,7 @@ pub const CloseWorker = struct {
         const slot = &w.slots[(w.head + w.queued) % capacity];
         slot.hash = hash;
         slot.pid = pid;
+        slot.due_ns = Io.Clock.awake.now(w.io).toNanoseconds() + w.settle_ns;
         slot.key = key;
         slot.len = path.len;
         @memcpy(slot.path[0..path.len], path);
@@ -938,6 +948,14 @@ pub const CloseWorker = struct {
             if (w.closing) {
                 w.lock.unlock(w.io);
                 return;
+            }
+            // Slots are queued in arrival order and a merge keeps the first due time, so the head
+            // is always the next one due.
+            const due = w.slots[w.head].due_ns;
+            if (Io.Clock.awake.now(w.io).toNanoseconds() < due) {
+                w.ready.waitTimeout(w.io, &w.lock, .{ .deadline = .{ .raw = .fromNanoseconds(due), .clock = .awake } }) catch {};
+                w.lock.unlock(w.io);
+                continue;
             }
             const slot = &w.slots[w.head];
             const pid = slot.pid;
@@ -1674,7 +1692,7 @@ test "endpoint security queues closes to worker lanes, merges repeats, filters e
     };
     const worker = try gpa.create(CloseWorker);
     defer gpa.destroy(worker);
-    worker.init(io, &.{ lane_a, lane_b });
+    worker.init(io, &.{ lane_a, lane_b }, 0);
     try testing.expectEqual(@as(usize, 2), worker.lane_count);
     var proc: Processor = .{
         .opts = .{ .excludes = &.{excluded} },
@@ -1993,4 +2011,48 @@ test "endpoint security keeps a scan stopped by a fixed limit under the version 
     const outcome = scanFilePath(io, pipeline, path, 5000, &name_buf);
     try testing.expect(outcome == .clean);
     try testing.expect(outcome.clean.?.eql((try testKey(path)).?));
+}
+
+test "endpoint security close worker waits out the settle window and merges closes inside it" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var comp = Compiler.init(gpa);
+    defer comp.deinit();
+    try comp.addBuiltin();
+    _ = try comp.write(io, tmp.dir, "settle.zavdb", .{ .db_version = 1 });
+    var engine = try @import("../engine/layerscan.zig").Engine.open(gpa, io, tmp.dir, "settle.zavdb", .{ .allow_unsigned = true });
+    defer engine.close(gpa);
+    const lane = try scan_mod.Pipeline.init(gpa, io, &engine);
+    defer lane.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "db.sqlite", .data = builtin_rules.eicar });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_abs = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const path = try std.fmt.allocPrint(gpa, "{s}/db.sqlite", .{dir_abs});
+    defer gpa.free(path);
+
+    var mock: MockEs = .{ .io = io, .pipeline = lane, .gpa = gpa };
+    defer mock.deinit();
+    var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = mock.backend() };
+    const worker = try gpa.create(CloseWorker);
+    defer gpa.destroy(worker);
+    worker.init(io, &.{lane}, 300);
+    try worker.start(&proc);
+    defer worker.stop();
+
+    // Closes inside the window merge into one scan, which waits for the window to pass.
+    try testing.expectEqual(CloseWorker.Push.queued, worker.push(7, path, null));
+    io.sleep(.fromMilliseconds(100), .awake) catch {};
+    try testing.expectEqual(CloseWorker.Push.coalesced, worker.push(7, path, null));
+    try testing.expectEqual(@as(u64, 0), proc.stats.notify_events.load(.monotonic));
+    var waited_ms: u32 = 0;
+    while (proc.stats.notify_infected.load(.monotonic) == 0 and waited_ms < 5_000) : (waited_ms += 10) {
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(waited_ms >= 100);
+    try testing.expectEqual(@as(u64, 1), proc.stats.notify_events.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), proc.stats.notify_infected.load(.monotonic));
 }

@@ -34,6 +34,9 @@ const default_status = "/Library/Logs/Guardian/endpoint-security-status.json";
 const status_interval_ms = 5_000;
 /// How often to retry es_new_client while Full Disk Access has not been granted.
 const permission_retry_ms = 5_000;
+/// A modified file waits this long after its first close before its scan, so repeated closes
+/// of one file in the window cost one scan (see `es.CloseWorker`).
+const close_settle_ms = 2_000;
 /// The event log is rolled to `<log>.1` past this size so it never grows without bound.
 const max_log_bytes: u64 = 8 * 1024 * 1024;
 
@@ -271,7 +274,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer close_b.deinit();
     const closer = try gpa.create(es.CloseWorker);
     defer gpa.destroy(closer);
-    closer.init(io, &.{ close_a, close_b });
+    closer.init(io, &.{ close_a, close_b }, close_settle_ms);
     if (!cfg.check) {
         try closer.start(&proc);
         live.close_worker = closer;
