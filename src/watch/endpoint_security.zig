@@ -182,10 +182,6 @@ pub const FileKey = struct {
         return std.meta.eql(a, b);
     }
 
-    fn hash(k: FileKey) u64 {
-        return std.hash.Wyhash.hash(0, std.mem.asBytes(&[2]u64{ @bitCast(k.dev), k.ino }));
-    }
-
     /// The key of a regular file's stat, or null for anything else.
     pub fn of(st: *const c.Stat) ?FileKey {
         if (comptime !supported) return null;
@@ -213,17 +209,39 @@ pub const FileKey = struct {
 /// the uncacheable table. The ES handler queue and the close lanes (which insert the versions
 /// they scanned clean) share it under a spin lock held for a few compares.
 pub const VerdictCache = struct {
-    /// 64Ki entries of 64 bytes, 4 MiB: a build or an editor session touches tens of
-    /// thousands of files an hour, and a smaller table evicted most of them before their next open.
-    pub const sets = 16384;
+    /// 512Ki entries of 16 bytes, 8 MiB: a soak of a busy developer machine pushed a version out
+    /// for nearly every one kept in a 64Ki-entry table, so most files were read again at their
+    /// next open.
+    pub const sets = 131072;
     pub const ways = 4;
     const volatile_sets = 1024;
 
-    busy: std.atomic.Value(bool) = .init(false),
-    entries: [sets][ways]?FileKey = @splat(@splat(null)),
-    next_way: [sets]u8 = @splat(0),
-    uncacheable: [volatile_sets][ways]?[2]u64 = @splat(@splat(null)),
-    next_uncacheable: [volatile_sets]u8 = @splat(0),
+    /// A file (`id`, from device and inode) and one version of it (`version`, from the whole
+    /// key), both SipHash under a key drawn at `init`. Nobody outside the helper knows the key,
+    /// so nobody can pick a version that hashes like a cached one. An `id` of 0 is an empty way.
+    const Entry = extern struct { id: u64, version: u64 };
+
+    busy: std.atomic.Value(bool),
+    key: [16]u8,
+    entries: [sets][ways]Entry,
+    next_way: [sets]u8,
+    uncacheable: [volatile_sets][ways]u64,
+    next_uncacheable: [volatile_sets]u8,
+
+    /// An empty cache under a fresh random key. `vc` is large: allocate it, never build it on
+    /// a stack.
+    pub fn init(vc: *VerdictCache, io: Io) void {
+        vc.busy = .init(false);
+        io.random(&vc.key);
+        vc.reset();
+    }
+
+    fn reset(vc: *VerdictCache) void {
+        @memset(std.mem.asBytes(&vc.entries), 0);
+        @memset(&vc.next_way, 0);
+        @memset(std.mem.asBytes(&vc.uncacheable), 0);
+        @memset(&vc.next_uncacheable, 0);
+    }
 
     fn acquire(vc: *VerdictCache) void {
         while (vc.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
@@ -233,60 +251,91 @@ pub const VerdictCache = struct {
         vc.busy.store(false, .release);
     }
 
+    const Sip = std.crypto.auth.siphash.SipHash64(2, 4);
+
+    fn idOf(vc: *const VerdictCache, k: FileKey) u64 {
+        var buf: [17]u8 = undefined;
+        buf[0] = 'i';
+        std.mem.writeInt(i64, buf[1..9], k.dev, .little);
+        std.mem.writeInt(u64, buf[9..17], k.ino, .little);
+        return Sip.toInt(&buf, &vc.key) | 1;
+    }
+
+    fn versionOf(vc: *const VerdictCache, k: FileKey) u64 {
+        var buf: [57]u8 = undefined;
+        buf[0] = 'v';
+        const fields = [_]i64{ k.dev, @bitCast(k.ino), k.size, k.mtime[0], k.mtime[1], k.ctime[0], k.ctime[1] };
+        for (fields, 0..) |f, i| std.mem.writeInt(i64, buf[1 + 8 * i ..][0..8], f, .little);
+        return Sip.toInt(&buf, &vc.key);
+    }
+
+    /// The set a file's versions live in.
+    pub fn setOf(vc: *const VerdictCache, k: FileKey) usize {
+        return @intCast(vc.idOf(k) % sets);
+    }
+
     pub fn contains(vc: *VerdictCache, k: FileKey) bool {
+        const id = vc.idOf(k);
+        const version = vc.versionOf(k);
         vc.acquire();
         defer vc.release();
-        for (vc.entries[k.hash() % sets]) |e| if (e) |x| if (x.eql(k)) return true;
+        for (vc.entries[id % sets]) |e| if (e.id == id and e.version == version) return true;
         return false;
     }
 
     /// Keep a clean version. True when that pushed out another file's clean version.
     pub fn insert(vc: *VerdictCache, k: FileKey) bool {
+        const id = vc.idOf(k);
+        const version = vc.versionOf(k);
         vc.acquire();
         defer vc.release();
-        if (vc.isUncacheable(k)) return false;
-        const set = k.hash() % sets;
-        for (&vc.entries[set]) |*e| if (e.* == null or e.*.?.dev == k.dev and e.*.?.ino == k.ino) {
-            e.* = k;
+        if (vc.isUncacheable(id)) return false;
+        const set = id % sets;
+        for (&vc.entries[set]) |*e| if (e.id == 0 or e.id == id) {
+            e.* = .{ .id = id, .version = version };
             return false;
         };
-        vc.entries[set][vc.next_way[set]] = k;
+        vc.entries[set][vc.next_way[set]] = .{ .id = id, .version = version };
         vc.next_way[set] = (vc.next_way[set] + 1) % ways;
         return true;
     }
 
     /// Drop every version of the file.
     pub fn forget(vc: *VerdictCache, k: FileKey) void {
+        const id = vc.idOf(k);
         vc.acquire();
         defer vc.release();
-        vc.forgetLocked(k);
+        vc.forgetLocked(id);
     }
 
-    fn forgetLocked(vc: *VerdictCache, k: FileKey) void {
-        for (&vc.entries[k.hash() % sets]) |*e| if (e.*) |x| if (x.dev == k.dev and x.ino == k.ino) {
-            e.* = null;
+    fn forgetLocked(vc: *VerdictCache, id: u64) void {
+        for (&vc.entries[id % sets]) |*e| if (e.id == id) {
+            e.* = .{ .id = 0, .version = 0 };
         };
     }
 
     /// Forget the file and keep it out until the table needs its slot for another.
     pub fn markUncacheable(vc: *VerdictCache, k: FileKey) void {
+        const id = vc.idOf(k);
         vc.acquire();
         defer vc.release();
-        vc.forgetLocked(k);
-        if (vc.isUncacheable(k)) return;
-        const set = k.hash() % volatile_sets;
-        vc.uncacheable[set][vc.next_uncacheable[set]] = .{ @bitCast(k.dev), k.ino };
+        vc.forgetLocked(id);
+        if (vc.isUncacheable(id)) return;
+        const set = id % volatile_sets;
+        vc.uncacheable[set][vc.next_uncacheable[set]] = id;
         vc.next_uncacheable[set] = (vc.next_uncacheable[set] + 1) % ways;
     }
 
-    fn isUncacheable(vc: *const VerdictCache, k: FileKey) bool {
-        const id: [2]u64 = .{ @bitCast(k.dev), k.ino };
-        for (vc.uncacheable[k.hash() % volatile_sets]) |e| if (e) |x| if (x[0] == id[0] and x[1] == id[1]) return true;
+    fn isUncacheable(vc: *const VerdictCache, id: u64) bool {
+        for (vc.uncacheable[id % volatile_sets]) |x| if (x == id) return true;
         return false;
     }
 
+    /// Drop every entry, keeping the key.
     pub fn clear(vc: *VerdictCache) void {
-        vc.* = .{};
+        vc.acquire();
+        defer vc.release();
+        vc.reset();
     }
 };
 
@@ -1941,7 +1990,7 @@ test "endpoint security verdict cache answers repeat opens and never outlives th
     defer mock.deinit();
     const vc = try gpa.create(VerdictCache);
     defer gpa.destroy(vc);
-    vc.* = .{};
+    vc.init(io);
     var proc: Processor = .{ .opts = .{ .excludes = &.{} }, .self_pid = 1, .backend = mock.backend(), .cache = vc };
 
     // First open scans and keeps the version it read; the next is answered without a scan.
@@ -2011,9 +2060,10 @@ test "endpoint security verdict cache answers repeat opens and never outlives th
 }
 
 test "endpoint security verdict cache evicts within a set and keeps one version per file" {
+    const io = testing.io;
     const vc = try testing.allocator.create(VerdictCache);
     defer testing.allocator.destroy(vc);
-    vc.* = .{};
+    vc.init(io);
     const base: FileKey = .{ .dev = 1, .ino = 1, .size = 10, .mtime = .{ 1, 0 }, .ctime = .{ 1, 0 } };
     try testing.expect(!vc.insert(base));
     var newer = base;
@@ -2028,7 +2078,7 @@ test "endpoint security verdict cache evicts within a set and keeps one version 
     while (found < same_set.len) : (ino += 1) {
         var k = base;
         k.ino = ino;
-        if (k.hash() % VerdictCache.sets == base.hash() % VerdictCache.sets) {
+        if (vc.setOf(k) == vc.setOf(base)) {
             same_set[found] = k;
             found += 1;
         }
@@ -2042,6 +2092,23 @@ test "endpoint security verdict cache evicts within a set and keeps one version 
     try testing.expectEqual(@as(usize, VerdictCache.ways), kept);
     vc.clear();
     try testing.expect(!vc.contains(same_set[VerdictCache.ways]));
+}
+
+test "endpoint security verdict cache keys its hashes per instance" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const a = try gpa.create(VerdictCache);
+    defer gpa.destroy(a);
+    const b = try gpa.create(VerdictCache);
+    defer gpa.destroy(b);
+    a.init(io);
+    b.init(io);
+    const k: FileKey = .{ .dev = 3, .ino = 99, .size = 1, .mtime = .{ 1, 0 }, .ctime = .{ 1, 0 } };
+    try testing.expect(a.idOf(k) != b.idOf(k) or a.versionOf(k) != b.versionOf(k));
+    try testing.expect(!a.insert(k) and a.contains(k) and !b.contains(k));
+    var other = k;
+    other.size = 2;
+    try testing.expect(!a.contains(other));
 }
 
 test "endpoint security keeps a scan stopped by a fixed limit under the version it read" {

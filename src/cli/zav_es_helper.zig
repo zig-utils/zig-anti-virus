@@ -252,11 +252,11 @@ pub fn main(init: std.process.Init) !u8 {
     // Never scan our own log and status files on close.
     try excludes.append(gpa, std.fs.path.dirname(cfg.log) orelse cfg.log);
 
-    // Clean verdicts by file version (4 MiB), so a file the kernel asks about again for
+    // Clean verdicts by file version (8 MiB), so a file the kernel asks about again for
     // another program is answered without a second scan (see `es.VerdictCache`).
     const verdicts = try gpa.create(es.VerdictCache);
     defer gpa.destroy(verdicts);
-    verdicts.* = .{};
+    verdicts.init(io);
 
     var proc: es.Processor = .{
         .opts = .{
